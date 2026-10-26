@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import storage
@@ -69,7 +70,7 @@ def _measure(path, *, deadline):
             'physicalReclaimableBytes': None, 'allocationLimit': 'logical conservative estimate; clone sharing and concurrent growth unknown'}
 
 
-def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=None, estimate_seconds=30, control_context=None):
+def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=None, estimate_seconds=30, control_context=None, result_out=None):
     status_path = state / 'lattice-backup.json'
     status = {'started': time.time(), 'checked_at': time.time(), 'dataRoot': str(data_root), 'phase': 'estimating', 'severity': 'warn', 'headline': 'estimating installed Lattice backup'}
     status.update(control_context or {})
@@ -93,11 +94,15 @@ def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=Non
                       severity='ok' if protection_state == 'protected' else 'warn',
                       headline='installed Lattice backup verified and published; current protection: ' + protection_state)
         storage.atomic_json(status_path, status)
+        if result_out is not None:
+            result_out.update(status)
         return 0
     except storage.InsufficientSpace as error:
         status.update(phase='deferred-space', reason=str(error), ended=time.time(), checked_at=time.time(), severity='warn', headline=str(error))
         storage.atomic_json(status_path, status)
         print(str(error), flush=True)
+        if result_out is not None:
+            result_out.update(status)
         return 0
     except Exception as error:
         status.update(phase='failed', reason=str(error), ended=time.time(), checked_at=time.time(), severity='alert', headline=str(error))
@@ -105,12 +110,20 @@ def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=Non
         raise
 
 
-def main():
+def main(*, result_out=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-root', type=Path, required=True)
     parser.add_argument('--operator-config', type=Path)
     parser.add_argument('--resume-job')
+    parser.add_argument('--reason')
+    parser.add_argument('--invocation-id', default=None)
     args = parser.parse_args()
+    context = {'invocation_id': args.invocation_id or uuid.uuid4().hex, 'dataRoot': str(args.data_root.resolve())}
+    def report(value):
+        value = {**context, **value}
+        storage.atomic_json(storage.STATE / 'lattice-backup.json', value)
+        if result_out is not None:
+            result_out.update(value)
     # The launch agent invokes this with its immutable installed interpreter,
     # so source roots and the backup behavior belong to that exact runtime.
     from lattice.snapshot import SNAPSHOT_CONTENT_FILES, SNAPSHOT_CONTENT_ROOTS
@@ -122,6 +135,9 @@ def main():
     config_path = args.operator_config or args.data_root / 'backup-operator.json'
     try:
         _, config = operator.configuration(config_path)
+        context['configuration_sha256'] = worker._digest(config_path)
+        if args.reason is not None and not args.reason.strip():
+            raise ValueError('backup reason required')
         if Path(config['source']).resolve() != args.data_root.resolve():
             raise ValueError('operator source differs from admitted data root')
         allocation_root = Path(config['control_root'])
@@ -131,18 +147,20 @@ def main():
             raise ValueError('backup control/generation volume differs from the admitted storage volume')
         operator.verifier_module()
     except (FileNotFoundError, operator.VerifierUnavailable) as error:
-        storage.atomic_json(storage.STATE / 'lattice-backup.json', {
+        report({
             'phase': 'deferred-configuration', 'severity': 'warn', 'checked_at': time.time(),
             'dataRoot': str(args.data_root), 'headline': str(error), 'reason': str(error)})
         return 0  # Existing schedule argv remains accepted; activation is explicit.
     except Exception as error:
-        storage.atomic_json(storage.STATE / 'lattice-backup.json', {
+        report({
             'phase': 'failed', 'severity': 'alert', 'checked_at': time.time(),
             'dataRoot': str(args.data_root), 'headline': str(error), 'reason': str(error)})
         raise
     controller = worker.BackupWorker(Path(config['control_root']))
     if args.resume_job:
         retained = worker._read(controller.home(args.resume_job) / 'request.json')
+        if args.reason is not None and args.reason != retained['reason']:
+            raise ValueError('resume reason differs from retained job')
         if retained.get('consumer', {}).get('configuration') != config:
             raise ValueError('resume configuration differs from retained job')
     def invoke(fd):
@@ -151,7 +169,7 @@ def main():
         if args.resume_job:
             admitted = operator.resume(controller.root, args.resume_job, lease_fds=(fd,))
         else:
-            admitted = operator.start(config_path, lease_fds=(fd,), external_paths=(Path(__file__), Path(storage.__file__)))
+            admitted = operator.start(config_path, lease_fds=(fd,), external_paths=(Path(__file__), Path(storage.__file__)), reason=args.reason)
         job_id = admitted['job_id']
         previous_phase = None
         while True:
@@ -171,13 +189,14 @@ def main():
                 if status['state'] == 'complete' and status.get('publication', {}).get('independent_validation'):
                     return {'job_id': job_id, 'control_root': str(controller.root),
                             'state': status['state'], 'generation': status['generation'],
+                            'request_sha256': worker._digest(controller.home(job_id) / 'request.json'),
                             'publication': status['publication'], 'publication_scope': status['publication_scope'],
                             'protection': operator.protection(controller.root, max_age_seconds=config['max_age_seconds'])}
                 raise RuntimeError('backup outcome requires inspection; no automatic retry: ' + status['state'])
             time.sleep(config['worker_limits'].get('poll_seconds', 0.5))
     return execute(args.data_root, SNAPSHOT_CONTENT_FILES, SNAPSHOT_CONTENT_ROOTS, invoke,
                    state=storage.STATE, estimate_seconds=config['worker_limits']['wall_seconds'],
-                   control_context={'control_root': str(controller.root), 'operator_configuration': str(config_path.resolve())})
+                   control_context={**context, 'control_root': str(controller.root), 'operator_configuration': str(config_path.resolve())}, result_out=result_out)
 
 
 if __name__ == '__main__':

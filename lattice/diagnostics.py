@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import tempfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from .snapshot_index import check_resources, current_resources, job_connect, SnapshotIndex, DEFAULT_LIMITS, read_bounded_document, SnapshotResourceRefusal
 from .execution import load_checkpoint
 
 from .canonical import canonical_bytes
-from .recovery_references import referenced_blob_digests
+from .recovery_references import referenced_blob_digests, iter_referenced_blob_digests
 from .snapshot import materialized_snapshot_database, verify_snapshot
 from .store import CHANGE_TABLES, LatticeStore, SCHEMA_VERSION
 
 
 def _connect_read_only(database: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(f"file:{database.resolve(strict=True)}?mode=ro", uri=True)
+    connection = job_connect(f"file:{database.resolve(strict=True)}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys=ON")
     return connection
@@ -44,6 +48,7 @@ def _state_digest(connection: sqlite3.Connection, tables: tuple[str, ...]) -> st
     digest = hashlib.sha256()
 
     def bind(value: Any) -> None:
+        check_resources()
         encoded = canonical_bytes(value)
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
@@ -87,16 +92,18 @@ def _verify_blob(path: Path, expected: str) -> int:
     byte_count = 0
     with path.open("rb") as handle:
         while chunk := handle.read(1024 * 1024):
+            check_resources()
             digest.update(chunk)
             byte_count += len(chunk)
+    check_resources()
     if digest.hexdigest() != expected:
         raise OSError(f"Lattice blob bytes do not match identity: {expected}")
     return byte_count
 
 
-def _read_json_object(path: Path) -> dict[str, Any]:
+def _read_json_object(path: Path, *, limits=DEFAULT_LIMITS) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_bytes())
+        value = json.loads(read_bounded_document(path, limits))
     except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError) as error:
         raise OSError(f"invalid model-run journal JSON: {path}") from error
     if not isinstance(value, dict):
@@ -104,23 +111,39 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     return value
 
 
-def _assess_model_runs(runs_root: Path) -> dict[str, int]:
+def _run_directories(root):
+    with os.scandir(root) as entries:
+        for entry in entries:
+            check_resources()
+            yield Path(entry.path)
+
+
+def _assess_model_runs(runs_root: Path, *, limits=DEFAULT_LIMITS, historical_journals: sqlite3.Connection | None = None) -> dict[str, int]:
     if not runs_root.exists():
-        return {"run_count": 0, "terminal_count": 0, "journal_bytes": 0}
+        return {"run_count": 0, "terminal_count": 0, "journal_bytes": 0, "historical_diagnostic_count": 0}
     if runs_root.is_symlink() or not runs_root.is_dir():
         raise OSError(f"model-run journal root is not a real directory: {runs_root}")
     run_count = 0
     terminal_count = 0
     journal_bytes = 0
-    for run_root in sorted(runs_root.iterdir()):
+    historical_count = 0
+    for run_root in _run_directories(runs_root):
+        check_resources()
         if run_root.is_symlink() or not run_root.is_dir():
             raise OSError(f"model-run journal entry is not a real directory: {run_root}")
-        for child in run_root.rglob("*"):
-            if child.is_symlink() or (not child.is_file() and not child.is_dir()):
-                raise OSError(f"model-run journal contains an unsupported filesystem object: {child}")
-            if child.is_file():
-                journal_bytes += child.stat().st_size
-        start = _read_json_object(run_root / "start.json")
+        with SnapshotIndex(limits=limits) as index:
+            for relative, kind in index.walk(run_root):
+                if kind == 'file':
+                    journal_bytes += (run_root/relative).stat().st_size
+        if historical_journals is not None and historical_journals.execute(
+            'SELECT 1 FROM diagnostic_journals WHERE id=?', (run_root.name,)
+        ).fetchone() is not None:
+            # Only declared membership whose admitted CAS ancestry was verified
+            # may retain an incomplete raw diagnostic tail.
+            historical_count += 1
+            run_count += 1
+            continue
+        start = _read_json_object(run_root / "start.json", limits=limits)
         if start.get("event") != "start" or start.get("invocation_id") != run_root.name:
             raise OSError(f"model-run start record disagrees with its directory identity: {run_root}")
         stdout = run_root / str(start.get("stdout", "stdout.log"))
@@ -128,19 +151,29 @@ def _assess_model_runs(runs_root: Path) -> dict[str, int]:
         progress = run_root / str(start.get("progress", "progress.jsonl"))
         if any(path.is_symlink() or not path.is_file() for path in (stdout, stderr, progress)):
             raise OSError(f"model-run journal is missing a required raw stream: {run_root}")
-        for line_number, line in enumerate(progress.read_text(encoding="utf-8").splitlines(), start=1):
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError as error:
-                raise OSError(f"model-run progress journal has invalid JSON at {progress}:{line_number}") from error
-            if not isinstance(event, dict) or event.get("channel") not in {"stdout", "stderr"} and not str(event.get("channel", "")).startswith("sidecar-"):
-                raise OSError(f"model-run progress journal has an invalid event at {progress}:{line_number}")
+        with progress.open('rb') as lines:
+            line_number = 0
+            while line := lines.readline(limits.document_bytes + 1):
+                line_number += 1
+                if len(line) > limits.document_bytes:
+                    raise SnapshotResourceRefusal('model-run progress row exceeds byte limit')
+                check_resources()
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    raise OSError(f"model-run progress journal has invalid JSON at {progress}:{line_number}") from error
+                if not isinstance(event, dict) or event.get("channel") not in {"stdout", "stderr"} and not str(event.get("channel", "")).startswith("sidecar-"):
+                    raise OSError(f"model-run progress journal has an invalid event at {progress}:{line_number}")
         request = run_root / "request.json"
         checkpoint_path = run_root / "checkpoint.json"
         if request.exists() or checkpoint_path.exists():
             if request.is_symlink() or checkpoint_path.is_symlink() or not request.is_file() or not checkpoint_path.is_file():
                 raise OSError(f"model-run checkpoint pair is incomplete: {run_root}")
             try:
+                # The loader preserves checkpoint identity checks; admit its
+                # input documents before it decodes them.
+                for name in ('request.json', 'checkpoint.json'):
+                    read_bounded_document(run_root/name, limits)
                 checkpoint = load_checkpoint(run_root)
             except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
                 raise OSError(f"model-run checkpoint binding failed: {run_root}") from error
@@ -148,77 +181,134 @@ def _assess_model_runs(runs_root: Path) -> dict[str, int]:
             if not isinstance(observed, dict) or observed.get("stdout_bytes") != stdout.stat().st_size or observed.get("stderr_bytes") != stderr.stat().st_size:
                 raise OSError(f"model-run checkpoint stream counts disagree with raw journals: {run_root}")
             continuation_path = run_root / "continuation.json"
-            continuation = _read_json_object(continuation_path)
+            continuation = _read_json_object(continuation_path, limits=limits)
             binding = continuation.get("generated_object", {}).get("binding") if isinstance(continuation.get("generated_object"), dict) else None
             checkpoint_bytes = (json.dumps(checkpoint, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             if not isinstance(binding, dict) or binding.get("artifact_id") != checkpoint.get("generated_object", {}).get("artifact_id") or binding.get("sha256") != hashlib.sha256(checkpoint_bytes).hexdigest():
                 raise OSError(f"model-run continuation is not bound to the current checkpoint: {run_root}")
         terminal_path = run_root / "terminal.json"
         if terminal_path.exists():
-            terminal = _read_json_object(terminal_path)
+            terminal = _read_json_object(terminal_path, limits=limits)
             if terminal.get("event") != "finish" or terminal.get("invocation_id") != run_root.name or terminal.get("stdout_bytes") != stdout.stat().st_size or terminal.get("stderr_bytes") != stderr.stat().st_size:
                 raise OSError(f"model-run terminal receipt disagrees with raw journals: {run_root}")
             terminal_count += 1
         run_count += 1
-    return {"run_count": run_count, "terminal_count": terminal_count, "journal_bytes": journal_bytes}
+    return {"run_count": run_count, "terminal_count": terminal_count, "journal_bytes": journal_bytes, "historical_diagnostic_count": historical_count}
 
 
-def assess_data_root(data_root: Path, *, database_path: Path | None = None) -> dict[str, Any]:
-    data_root = data_root.expanduser().resolve(strict=True)
-    database = database_path or data_root / "lattice.sqlite3"
-    connection = _connect_read_only(database)
+def _historical_journals(connection: sqlite3.Connection, data_root: Path, journals: sqlite3.Connection, *, limits=DEFAULT_LIMITS) -> bool:
+    """Validate admitted ancestry on this read snapshot, allowing later work.
+
+    HistoricalReceipts checks the publication frontier against retained CAS and
+    immutable ledger prefixes. The strict initial-publication verifier would
+    reject legitimate subsequent commits, so it is not the runtime assessor.
+    """
+    from . import snapshot_verification as verifier
+    journals.execute('CREATE TABLE diagnostic_journals(id TEXT PRIMARY KEY)')
+    pointer = data_root / 'acceptance/historical-restore.json'
+    present = connection.execute('SELECT 1 FROM events WHERE event_type=? LIMIT 1', (verifier.RESTORE_EVENT,)).fetchone()
+    if present is None:
+        if pointer.exists():
+            raise OSError('historical receipt pointer has no ledger authority')
+        return False
+    job = current_resources()
+    limits = verifier.ValidationLimits(document_bytes=limits.document_bytes,
+        row_bytes=limits.row_bytes, path_bytes=limits.path_bytes, path_depth=limits.path_depth,
+        spool_bytes=job.max_spool_bytes if job is not None else verifier.ValidationLimits().spool_bytes)
+    with tempfile.TemporaryDirectory(prefix='lattice-diagnostic-history-', dir=job.directory if job is not None else None) as temporary, closing(verifier.validation_spool(Path(temporary)/'history.sqlite3', limits)) as spool:
+        history = verifier.HistoricalReceipts(connection, data_root, spool, temporary, limits).validate()
     try:
-        _begin_read_snapshot(connection)
-        integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
-        if integrity != "ok":
-            raise OSError(f"SQLite integrity check failed: {integrity}")
-        foreign_keys = [tuple(row) for row in connection.execute("PRAGMA foreign_key_check")]
-        if foreign_keys:
-            raise OSError(f"SQLite foreign-key check failed: {foreign_keys[:5]}")
-        LatticeStore._verify_integrity_chain(connection)
-        schema_version = int(connection.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0])
-        tracked_tables = _tracked_tables(connection)
-        if schema_version >= SCHEMA_VERSION and set(tracked_tables) != set(CHANGE_TABLES):
-            raise OSError(f"current Lattice schema is missing change-ledger contracts: {sorted(set(CHANGE_TABLES) - set(tracked_tables))}")
-        LatticeStore._verify_current_views_against_change_ledger(connection, tracked_tables)
-        state_digest = _state_digest(connection, tracked_tables)
-        refs = _referenced_blobs(connection, data_root / "blobs")
-        present_tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        durable_runs = {
-            "total": int(connection.execute("SELECT COUNT(*) FROM runs").fetchone()[0]) if "runs" in present_tables else 0,
-            "active": int(connection.execute("SELECT COUNT(*) FROM runs WHERE state IN ('running','waiting','stopping')").fetchone()[0]) if "runs" in present_tables else 0,
-            "units": int(connection.execute("SELECT COUNT(*) FROM run_units").fetchone()[0]) if "run_units" in present_tables else 0,
-            "present_artifact_bytes": int(connection.execute("SELECT COALESCE(SUM(byte_count),0) FROM run_artifacts WHERE state='present'").fetchone()[0]) if "run_artifacts" in present_tables else 0,
+        raw = verifier.document(pointer, limits)
+    except FileNotFoundError as error:
+        raise OSError('historical receipt pointer missing') from error
+    if canonical_bytes(history['latest_receipt']) != raw:
+        raise OSError('historical receipt pointer missing/rebound')
+    body = verifier.receipt_body(data_root, history['latest_receipt'], limits)
+    for event in verifier.bounded_rows(connection, 'events', limits, 'WHERE seq<=? AND event_type=? ORDER BY seq', (body['through_seq'], 'attempt.journal')):
+        membership = json.loads(event['payload_json'])
+        if membership.get('evidence_contract') != 'lattice-provider-evidence/1':
+            # Legacy path/request_ref membership does not declare admitted
+            # controls or extents. Keep its ordinary raw-journal validation.
+            continue
+        journal = verifier.path_name(membership.get('journal_id'), limits)
+        if '/' in journal or Path(membership.get('path', '')).name != journal:
+            raise OSError('historical provider journal identity differs')
+        journals.execute('INSERT OR IGNORE INTO diagnostic_journals VALUES(?)', (journal,))
+    return journals.execute('SELECT 1 FROM diagnostic_journals LIMIT 1').fetchone() is not None
+
+
+def assess_data_root(data_root: Path, *, database_path: Path | None = None, limits=DEFAULT_LIMITS) -> dict[str, Any]:
+    with SnapshotIndex(limits=limits) as index:
+        data_root = data_root.expanduser().resolve(strict=True)
+        database = database_path or data_root / "lattice.sqlite3"
+        connection = _connect_read_only(database)
+        try:
+            _begin_read_snapshot(connection)
+            # Check record sizes in SQLite before legacy integrity code decodes row
+            # images. The CASE-based reference iterator separately bounds documents.
+            for (table,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+                quote = lambda name: '"' + name.replace('"', '""') + '"'
+                columns = [row[1] for row in connection.execute('PRAGMA table_info('+quote(table)+')')]
+                size = '+'.join('coalesce(length(CAST('+quote(c)+' AS BLOB)),0)' for c in columns)
+                if connection.execute('SELECT 1 FROM '+quote(table)+' WHERE ('+size+')>? LIMIT 1', (limits.document_bytes,)).fetchone():
+                    raise SnapshotResourceRefusal('diagnostic SQLite row exceeds byte limit: '+table)
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise OSError(f"SQLite integrity check failed: {integrity}")
+            foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchmany(5)
+            if foreign_keys:
+                raise OSError(f"SQLite foreign-key check failed: {foreign_keys[:5]}")
+            LatticeStore._verify_integrity_chain(connection)
+            schema_version = int(connection.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0])
+            tracked_tables = _tracked_tables(connection)
+            if schema_version >= SCHEMA_VERSION and set(tracked_tables) != set(CHANGE_TABLES):
+                raise OSError(f"current Lattice schema is missing change-ledger contracts: {sorted(set(CHANGE_TABLES) - set(tracked_tables))}")
+            LatticeStore._verify_current_views_against_change_ledger(connection, tracked_tables)
+            historical = _historical_journals(connection, data_root, index.connection, limits=limits)
+            state_digest = _state_digest(connection, tracked_tables)
+            index.connection.execute('CREATE TABLE diagnostic_refs(digest TEXT PRIMARY KEY)')
+            for digest in iter_referenced_blob_digests(connection, data_root / 'blobs', limits=limits):
+                index.connection.execute('INSERT INTO diagnostic_refs VALUES(?)', (digest,))
+            present_tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            durable_runs = {
+                "total": int(connection.execute("SELECT COUNT(*) FROM runs").fetchone()[0]) if "runs" in present_tables else 0,
+                "active": int(connection.execute("SELECT COUNT(*) FROM runs WHERE state IN ('running','waiting','stopping')").fetchone()[0]) if "runs" in present_tables else 0,
+                "units": int(connection.execute("SELECT COUNT(*) FROM run_units").fetchone()[0]) if "run_units" in present_tables else 0,
+                "present_artifact_bytes": int(connection.execute("SELECT COALESCE(SUM(byte_count),0) FROM run_artifacts WHERE state='present'").fetchone()[0]) if "run_artifacts" in present_tables else 0,
+            }
+            active_work = {
+                "attempts": int(connection.execute("SELECT COUNT(*) FROM attempts WHERE state IN ('leased','running')").fetchone()[0]),
+                "runs": durable_runs["active"],
+                "commands": int(connection.execute("SELECT COUNT(*) FROM workflow_commands WHERE state='running'").fetchone()[0]),
+                "imports": int(connection.execute("SELECT COUNT(*) FROM conversation_imports WHERE state='running'").fetchone()[0]),
+                "leases": int(connection.execute("SELECT COUNT(*) FROM leases WHERE state='active'").fetchone()[0]),
+            }
+        finally:
+            # Release the pinned snapshot as soon as the last SQL read is done. The blob
+            # and model-run journal hashing below is filesystem work that can take many
+            # minutes on a live root and must not hold the WAL checkpoint mark.
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+        blob_count = blob_bytes = 0
+        for (digest,) in index.connection.execute('SELECT digest FROM diagnostic_refs ORDER BY digest'):
+            blob_bytes += _verify_blob(data_root/'blobs'/digest[:2]/digest, digest)
+            blob_count += 1
+        model_runs = _assess_model_runs(data_root / "model-runs", limits=limits,
+            historical_journals=index.connection if historical else None)
+        return {
+            "data_root": str(data_root),
+            "database": str(database),
+            "schema_version": schema_version,
+            "expected_schema_version": SCHEMA_VERSION,
+            "state_digest": state_digest,
+            "tracked_table_count": len(tracked_tables),
+            "referenced_blob_count": blob_count,
+            "referenced_blob_bytes": blob_bytes,
+            "model_runs": model_runs,
+            "durable_runs": durable_runs,
+            "active_work": active_work,
         }
-        active_work = {
-            "attempts": int(connection.execute("SELECT COUNT(*) FROM attempts WHERE state IN ('leased','running')").fetchone()[0]),
-            "runs": durable_runs["active"],
-            "commands": int(connection.execute("SELECT COUNT(*) FROM workflow_commands WHERE state='running'").fetchone()[0]),
-            "imports": int(connection.execute("SELECT COUNT(*) FROM conversation_imports WHERE state='running'").fetchone()[0]),
-            "leases": int(connection.execute("SELECT COUNT(*) FROM leases WHERE state='active'").fetchone()[0]),
-        }
-    finally:
-        # Release the pinned snapshot as soon as the last SQL read is done. The blob
-        # and model-run journal hashing below is filesystem work that can take many
-        # minutes on a live root and must not hold the WAL checkpoint mark.
-        if connection.in_transaction:
-            connection.rollback()
-        connection.close()
-    blob_bytes = sum(_verify_blob(data_root / "blobs" / digest[:2] / digest, digest) for digest in sorted(refs))
-    model_runs = _assess_model_runs(data_root / "model-runs")
-    return {
-        "data_root": str(data_root),
-        "database": str(database),
-        "schema_version": schema_version,
-        "expected_schema_version": SCHEMA_VERSION,
-        "state_digest": state_digest,
-        "tracked_table_count": len(tracked_tables),
-        "referenced_blob_count": len(refs),
-        "referenced_blob_bytes": blob_bytes,
-        "model_runs": model_runs,
-        "durable_runs": durable_runs,
-        "active_work": active_work,
-    }
 
 
 def latest_backup(backups: Path) -> Path | None:
@@ -228,10 +318,11 @@ def latest_backup(backups: Path) -> Path | None:
     return candidates[0] if candidates else None
 
 
-def assess_backup(snapshot_root: Path) -> dict[str, Any]:
-    manifest = verify_snapshot(snapshot_root)
+def assess_backup(snapshot_root: Path, *, limits=None) -> dict[str, Any]:
+    limits = limits or DEFAULT_LIMITS
+    manifest = verify_snapshot(snapshot_root, materialize_inventory=False, limits=limits)
     with materialized_snapshot_database(snapshot_root, manifest) as database:
-        data = assess_data_root(snapshot_root, database_path=database)
+        data = assess_data_root(snapshot_root, database_path=database, limits=limits)
     data["database"] = str(snapshot_root / manifest.get("database", {}).get("path", "lattice.sqlite3"))
     expected = manifest.get("state_digest")
     if expected is not None and data["state_digest"] != expected:

@@ -84,8 +84,10 @@ def configuration(path):
     return path, value
 
 
-def start(config_path, *, lease_fds=(), external_paths=()):
+def start(config_path, *, lease_fds=(), external_paths=(), reason=None):
     path, config = configuration(config_path)
+    if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+        raise ValueError('backup reason required')
     module = verifier_module()  # Absence is a visible assembly deferral, before launch.
     validation_limits = {**asdict(InventoryLimits(**config.get('row_limits', {}))),
                          'spool_bytes': CaptureLimits(**config['capture_limits']).max_spool_bytes}
@@ -103,7 +105,7 @@ def start(config_path, *, lease_fds=(), external_paths=()):
     controller = worker.BackupWorker(Path(config['control_root']))
     job = controller.submit(Path(config['source']), limits=worker.WorkerLimits(**config['worker_limits']),
         capture_limits=CaptureLimits(**config['capture_limits']), row_limits=InventoryLimits(**config.get('row_limits', {})),
-        reason=config['reason'], source_revision=config.get('source_revision'), consumer=consumer, inherited_fds=descriptors)
+        reason=config['reason'] if reason is None else reason, source_revision=config.get('source_revision'), consumer=consumer, inherited_fds=descriptors)
     return {'job_id': job, 'control_root': str(controller.root), 'state': 'submitted',
             'request': str(controller.home(job) / 'request.json')}
 

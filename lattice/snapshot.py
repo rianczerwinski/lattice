@@ -47,6 +47,7 @@ def _sha256_file(path: Path) -> tuple[str, int]:
             check_resources()
             digest.update(chunk)
             byte_count += len(chunk)
+    check_resources()
     after = path.stat()
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) or byte_count != after.st_size:
         raise OSError(f"snapshot source changed while hashing: {path}")
@@ -125,7 +126,7 @@ def copy_exact_tree(source: Path, destination: Path, *, capture=None, deferred_b
             elif (deferred_blobs is not None and len(relative.parts) == 2
                     and len(child.name) == 64 and all(c in "0123456789abcdef" for c in child.name)
                     and relative.parts[0] == child.name[:2]):
-                deferred_blobs.append((child, target))
+                deferred_blobs.execute('INSERT INTO deferred VALUES(?,?)', (str(child),str(target)))
             elif capture is None:
                 _copy_regular(child, target)
             else:
@@ -135,7 +136,7 @@ def copy_exact_tree(source: Path, destination: Path, *, capture=None, deferred_b
 class _CaptureProgress:
     """Recoverable unpublished copies; a checkpoint amortizes drive-cache flushes."""
 
-    def __init__(self, staging: Path, source: Path):
+    def __init__(self, staging: Path, source: Path, *, work=None):
         self.staging = staging
         self.path = staging.with_name(staging.name + ".progress.json")
         if self.path.exists():
@@ -149,11 +150,13 @@ class _CaptureProgress:
         self.started = time.monotonic()
         self.last_checkpoint = self.started
         self.directories: set[Path] = {staging, staging.parent}
-        # Source digests taken while the write guard held, keyed by the relative
-        # path shared by source and staging. Kept in memory on purpose: a resumed
-        # attempt re-hashes every retained unit against its own new generation,
-        # so a prior attempt's digests are never trusted or persisted.
+        # The operation-local index is rebuilt on each attempt, never trusted
+        # as recovery evidence. Compatibility helpers may supply no index.
+        self.work = work
         self.source_hashes: dict[str, tuple[str, int]] = {}
+        if work is not None:
+            work.execute('CREATE TABLE source_hashes(path TEXT PRIMARY KEY,sha TEXT,size INTEGER)')
+            work.execute('CREATE TABLE deferred(source TEXT PRIMARY KEY,target TEXT)')
         self.volume_sync = _sync_volume(staging)
         self.state = {"source_data_root": str(source), "staging": str(staging), "pid": os.getpid(),
                       "started_at": stamp(), "phase": "capturing", "completed_files": 0,
@@ -216,7 +219,10 @@ class _CaptureProgress:
             # A killed copy is repaired by exact comparison on the next attempt.
             target.unlink(missing_ok=True)
             _copy_regular(source, target, durable=False, prove_bytes=False)
-        self.source_hashes[relative] = identity
+        if self.work is None:
+            self.source_hashes[relative] = identity
+        else:
+            self.work.execute('INSERT INTO source_hashes VALUES(?,?,?)', (relative,*identity))
         os.chmod(target, 0o600)
         if not self.volume_sync:
             with target.open("rb") as handle:
@@ -228,7 +234,7 @@ class _CaptureProgress:
         self.state["completed_files"] += 1
         self.state["reused_files"] += int(reused)
         self.state["completed_bytes"] += target.stat().st_size
-        if time.monotonic() - self.last_checkpoint >= 1:
+        if self.state["completed_files"] % 64 == 0 or time.monotonic() - self.last_checkpoint >= 1:
             self.checkpoint()
 
     def prove_staged(self, inventory: Iterable[dict[str, Any]]) -> None:
@@ -239,16 +245,24 @@ class _CaptureProgress:
         performs. Missing, tampered, or torn staged files all fail here.
         """
 
+        for _item in self.iter_proven(inventory):
+            pass
+
+    def iter_proven(self, inventory):
         proven = 0
+        work = getattr(self, 'work', None)
         for item in inventory:
-            identity = self.source_hashes.get(item["path"])
+            identity = (work.execute('SELECT sha,size FROM source_hashes WHERE path=?', (item['path'],)).fetchone()
+                        if work is not None else self.source_hashes.get(item['path']))
             if identity is not None:
                 if (item["sha256"], item["byte_count"]) != identity:
                     raise OSError(f"snapshot staged bytes disagree with the locked source: {item['path']}")
                 proven += 1
+            yield item
         # Inventory rows come from unique filesystem paths. Avoid building a
         # second archive-sized mapping merely to prove membership.
-        if proven != len(self.source_hashes):
+        expected = work.execute('SELECT count(*) FROM source_hashes').fetchone()[0] if work is not None else len(self.source_hashes)
+        if proven != expected:
             raise OSError("snapshot staged bytes disagree with the locked source: missing file")
 
 
@@ -274,7 +288,7 @@ def iter_inventory(root: Path, *, limits: InventoryLimits = DEFAULT_LIMITS) -> I
 
 
 def _inventory(root: Path) -> list[dict[str, Any]]:
-    """Unbounded compatibility wrapper; capture still requires this list."""
+    """Unbounded compatibility wrapper; capture and preparation use iter_inventory."""
     return list(iter_inventory(root))
 
 
@@ -416,10 +430,10 @@ def _snapshot_guard(data_root: Path, source: Path, *, require_idle: bool) -> Ite
 def _backup_database(source: Path, destination: Path) -> None:
     """Back up through a reader separate from the write-reserving guard."""
 
-    reader = sqlite3.connect(source, timeout=30)
-    target = sqlite3.connect(destination)
+    reader = job_connect(source, timeout=30)
+    target = job_connect(destination)
     try:
-        reader.backup(target)
+        reader.backup(target, pages=128, progress=lambda *_: check_resources())
         target.commit()
     finally:
         target.close()
@@ -430,7 +444,7 @@ def _backup_database(source: Path, destination: Path) -> None:
 
 
 def _validate_database_integrity(database: Path) -> None:
-    check = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    check = job_connect(f"file:{database}?mode=ro", uri=True)
     try:
         result = check.execute("PRAGMA integrity_check").fetchone()[0]
         if result != "ok":
@@ -535,8 +549,15 @@ def create_snapshot(
     state_digest: str | None,
     require_idle: bool = True,
     resume: Path | None = None,
+    limits: InventoryLimits | None = None,
 ) -> Path:
     """Serialize captures; resume retained copies without trusting their old state."""
+    if limits is None:
+        if current_resources() is not None:
+            from .migration_permit import current_preparation_limits
+            limits = InventoryLimits(document_bytes=current_preparation_limits().row_bytes)
+        else:
+            limits = DEFAULT_LIMITS
     data_root = data_root.expanduser().resolve(strict=True)
     descriptor = os.open(data_root / "snapshot-maintenance.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -546,14 +567,14 @@ def create_snapshot(
             raise RuntimeError("another snapshot is active; inspect backups/*.progress.json") from error
         return _create_snapshot(data_root, backup_root=backup_root, reason=reason,
                                 source_revision=source_revision, schema_version=schema_version,
-                                state_digest=state_digest, require_idle=require_idle, resume=resume)
+                                state_digest=state_digest, require_idle=require_idle, resume=resume, limits=limits)
     finally:
         os.close(descriptor)
 
 
 def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
                      source_revision: str | None, schema_version: int | None,
-                     state_digest: str | None, require_idle: bool, resume: Path | None) -> Path:
+                     state_digest: str | None, require_idle: bool, resume: Path | None, limits: InventoryLimits) -> Path:
     """Publish one complete snapshot only after its database and file inventory verify."""
 
     data_root = data_root.expanduser().resolve(strict=True)
@@ -599,9 +620,13 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
     else:
         staging = Path(tempfile.mkdtemp(prefix=".lattice-snapshot-", dir=backup_root))
     os.chmod(staging, 0o700)
-    progress = _CaptureProgress(staging, data_root)
+    work_index = SnapshotIndex(limits=limits)
     try:
-        deferred_blobs: list[tuple[Path, Path]] = []
+        progress = _CaptureProgress(staging, data_root, work=work_index.connection)
+    except BaseException:
+        work_index.close()
+        raise
+    try:
         with _snapshot_guard(data_root, database, require_idle=require_idle) as active_work:
             capture_started = time.monotonic()
             # A resumed capture gets one new consistent database generation.
@@ -633,20 +658,21 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
                     if not source.is_dir():
                         raise OSError(f"snapshot content root is not a directory: {source}")
                     copy_exact_tree(source, staging / name, capture=progress,
-                                    deferred_blobs=deferred_blobs if name == "blobs" else None)
+                                    deferred_blobs=work_index.connection if name == "blobs" else None)
         progress.checkpoint(phase="copying-immutable-blobs", active=None, writer_reservation_seconds=time.monotonic() - capture_started)
         # The captured database and mutable journals now belong to one generation.
         # BlobStore publishes immutable SHA-addressed files; their names bind the
         # remaining bytes independently of later live writes. Keep the locked
         # census fixed, and reject missing/changed blobs rather than mixing data.
-        for source, target in deferred_blobs:
+        for source, target in work_index.connection.execute('SELECT source,target FROM deferred ORDER BY source'):
+            source, target = Path(source), Path(target)
             progress.copy(source, target, expected_sha=source.name)
         progress.checkpoint(phase="validating", active=None)
         # Integrity scans and compression also run outside the live write lock.
         if state_digest is not None or source_revision is None:
             from .diagnostics import assess_data_root
 
-            captured = assess_data_root(staging)
+            captured = assess_data_root(staging, limits=limits)
             if source_revision is None or source_revision == state_digest:
                 source_revision = captured["state_digest"]
             schema_version = captured["schema_version"]
@@ -661,11 +687,8 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
         )
         (staging / SNAPSHOT_DATABASE).unlink()
         progress.checkpoint(phase="inventory")
-        inventory = _inventory(staging)
-        # One hash pass over the staging tree proves every captured file against
-        # the digest recorded under the guard, then feeds the inventory unchanged.
-        progress.prove_staged(inventory)
-        inventory_descriptor = _write_inventory(staging, inventory)
+        # Exhaust the source-proof stream before a manifest can be published.
+        inventory_descriptor = _write_inventory(staging, progress.iter_proven(iter_inventory(staging, limits=limits)), limits=limits)
         manifest = {
             "generated_object": generated_object(
                 kind="lattice-backup",
@@ -693,7 +716,7 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
             handle.write(raw)
             handle.flush()
             _sync_file(handle.fileno())
-        verify_snapshot(staging)
+        verify_snapshot(staging, materialize_inventory=False, limits=limits)
         _sync_tree_directories(staging)
         with manifest_path.open("rb") as handle:
             _sync_file(handle.fileno())
@@ -709,6 +732,8 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
             error.add_note(f"Failure status could not be persisted: {checkpoint_error}")
         error.add_note(f"Completed copies retained at {staging}; resume with lattice backup --resume '{staging}'")
         raise
+    finally:
+        work_index.close()
 
 
 def verify_snapshot(snapshot_root: Path, *, materialize_inventory: bool = True, limits: InventoryLimits = DEFAULT_LIMITS) -> dict[str, Any]:
@@ -775,14 +800,14 @@ def verify_snapshot(snapshot_root: Path, *, materialize_inventory: bool = True, 
     return {**manifest, "inventory": inventory} if inventory is not None else manifest
 
 
-def restore_snapshot(snapshot_root: Path, destination: Path) -> dict[str, Any]:
+def restore_snapshot(snapshot_root: Path, destination: Path, *, limits: InventoryLimits = DEFAULT_LIMITS, materialize_inventory: bool = True) -> dict[str, Any]:
     """Publish a crash-durable independent restore of the verified snapshot."""
 
-    return _restore_snapshot(snapshot_root, destination, durable=True)
+    return _restore_snapshot(snapshot_root, destination, durable=True, limits=limits, materialize_inventory=materialize_inventory)
 
 
 @contextmanager
-def temporary_restored_snapshot(snapshot_root: Path) -> Iterator[Path]:
+def temporary_restored_snapshot(snapshot_root: Path, *, limits: InventoryLimits = DEFAULT_LIMITS) -> Iterator[Path]:
     """Yield a verified independent test copy, disposable when this scope ends.
 
     A migration rehearsal needs exact bytes and isolated writes, but no published
@@ -792,19 +817,19 @@ def temporary_restored_snapshot(snapshot_root: Path) -> Iterator[Path]:
 
     with tempfile.TemporaryDirectory(prefix="lattice-upgrade-migration-") as temporary:
         root = Path(temporary) / "data"
-        _restore_snapshot(snapshot_root, root, durable=False)
+        _restore_snapshot(snapshot_root, root, durable=False, limits=limits)
         yield root
 
 
-def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool) -> dict[str, Any]:
+def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool, limits: InventoryLimits = DEFAULT_LIMITS, materialize_inventory: bool = False) -> dict[str, Any]:
     snapshot_root = snapshot_root.expanduser().resolve(strict=True)
     destination = destination.expanduser().resolve()
     if destination == snapshot_root or destination.is_relative_to(snapshot_root):
         raise OSError("restore destination cannot live inside its immutable snapshot")
-    manifest = verify_snapshot(snapshot_root)
+    manifest = verify_snapshot(snapshot_root, materialize_inventory=False, limits=limits)
     if manifest.get("contract_version") == "LatticeBackup/5.0":
         from .historical_restore import restore_online
-        return restore_online(snapshot_root, destination, manifest, durable=durable)
+        return restore_online(snapshot_root, destination, manifest, durable=durable, limits=limits)
     if destination.exists():
         raise FileExistsError(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -812,7 +837,7 @@ def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool) 
     os.chmod(staging, 0o700)
     try:
         compressed = manifest.get("contract_version") in {"LatticeBackup/3.0", "LatticeBackup/4.0"}
-        for item in manifest["inventory"]:
+        for item in iter_snapshot_inventory(snapshot_root, manifest, limits=limits):
             if compressed and item["path"] == COMPRESSED_SNAPSHOT_DATABASE:
                 continue
             _copy_regular(snapshot_root / item["path"], staging / item["path"], durable=durable)
@@ -823,26 +848,27 @@ def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool) 
                 staging / SNAPSHOT_DATABASE,
                 manifest["database"],
             )
-            expected_files = {
-                item["path"]: item
-                for item in manifest["inventory"]
-                if item["path"] != COMPRESSED_SNAPSHOT_DATABASE
-            }
-            actual_files = {
-                item["path"]: item
-                for item in _inventory(staging)
-                if item["path"] != SNAPSHOT_DATABASE
-            }
-            if actual_files != expected_files:
-                raise OSError("restored Lattice files do not reproduce the snapshot inventory")
-        elif _inventory(staging) != manifest["inventory"]:
-            raise OSError("restored Lattice files do not reproduce the snapshot inventory")
+        # Compare complete membership using the same bounded disk join as
+        # verification; compression changes only the database payload name.
+        with SnapshotIndex(limits=limits) as index:
+            for item in iter_snapshot_inventory(snapshot_root, manifest, limits=limits):
+                if not compressed or item['path'] != COMPRESSED_SNAPSHOT_DATABASE:
+                    index.add('declared', item)
+            for item in iter_inventory(staging, limits=limits):
+                if not compressed or item['path'] != SNAPSHOT_DATABASE:
+                    index.add('actual', item)
+            index.prove_membership()
+        result = manifest
+        if materialize_inventory:
+            # Preserve the public legacy return shape; preparation callers opt
+            # into the descriptor, so this allocation is outside their path.
+            result = {**manifest, 'inventory': list(iter_snapshot_inventory(snapshot_root, manifest, limits=limits))}
         if durable:
             _sync_tree_directories(staging)
         os.replace(staging, destination)
         if durable:
             _sync_directory(destination.parent)
-        return manifest
+        return result
     except BaseException:
         if staging.exists():
             shutil.rmtree(staging)

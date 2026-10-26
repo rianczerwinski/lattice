@@ -11,6 +11,11 @@ from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
+import math
+import threading
+import tempfile
+from contextvars import ContextVar
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -32,13 +37,62 @@ class PreparationLimits:
     qualified_entries: int = 1_000_000
 
     def __post_init__(self):
-        if self.seconds <= 0 or any(type(v) is not int or v <= 0 for v in
-                                  (self.spool_bytes, self.row_bytes, self.files, self.watch_files, self.qualified_entries)):
-            raise ValueError('preparation limits must be positive')
+        if (type(self.seconds) not in (int, float) or not 0 < self.seconds <= threading.TIMEOUT_MAX
+            or not math.isfinite(self.seconds)
+            or any(type(v) is not int or not 0 < v <= 2**63-1 for v in
+                   (self.spool_bytes, self.row_bytes, self.files, self.watch_files, self.qualified_entries))):
+            raise ValueError('preparation limits require finite positive numbers within socket/SQLite bounds')
+
+    @classmethod
+    def from_mapping(cls, value):
+        if type(value) is not dict or set(value)-set(cls.__dataclass_fields__):
+            raise ValueError('preparation limits must be an object with known numeric fields')
+        return cls(**value)
+
+    def identity(self):
+        return dict(limits=vars(self), sha256=hashlib.sha256(canonical_bytes(vars(self))).hexdigest())
+
+
+_ACTIVE_LIMITS = ContextVar('installer_preparation_limits', default=PreparationLimits())
+
+
+def current_preparation_limits():
+    return _ACTIVE_LIMITS.get()
+
+
+@contextmanager
+def preparation_scope(limits):
+    if not isinstance(limits, PreparationLimits):
+        raise ValueError('expected validated PreparationLimits')
+    from .snapshot_index import JobResources, current_resources, SnapshotResourceRefusal
+    previous = current_resources()
+    deadline = time.monotonic() + limits.seconds
+    if previous is not None and previous.deadline is not None:
+        deadline = min(deadline, previous.deadline)
+    temporary = tempfile.TemporaryDirectory(prefix="lattice-preparation-")
+    job = JobResources(directory=temporary.name, max_spool_bytes=limits.spool_bytes, deadline=deadline)
+    token = _ACTIVE_LIMITS.set(limits)
+    try:
+        with job.activate():
+            job.poll(force=True)
+            yield limits
+            job.poll(force=True)
+    except SnapshotResourceRefusal as error:
+        raise PreparationDeferred(str(error)) from error
+    finally:
+        _ACTIVE_LIMITS.reset(token)
+        temporary.cleanup()
 
 
 class PreparationDeferred(OSError):
     """Budget exhausted; no cutover is authorized by partial evidence."""
+
+
+def preparation_deadline(seconds=None):
+    from .snapshot_index import current_resources
+    job = current_resources()
+    local = time.monotonic() + (current_preparation_limits().seconds if seconds is None else seconds)
+    return min(local, job.deadline) if job is not None and job.deadline is not None else local
 
 
 def remaining_seconds(deadline):
@@ -81,8 +135,13 @@ class PreparationBudget:
     def add(self, path):
         if Path(path) not in self.paths:
             self.paths.append(Path(path))
+            from .snapshot_index import current_resources
+            if job := current_resources():
+                job.register(path, sqlite=True)
 
     def check(self):
+        from .snapshot_index import check_resources
+        check_resources()
         total = 0
         for path in self.paths:
             for suffix in ('', '-journal', '-wal', '-shm'):
@@ -99,10 +158,14 @@ def quote(name):
 
 
 def file_digest(path):
+    from .snapshot_index import check_resources
+    check_resources()
     result = hashlib.sha256()
     with Path(path).open('rb') as stream:
         while raw := stream.read(1024 * 1024):
+            check_resources()
             result.update(raw)
+    check_resources()
     return result.hexdigest()
 
 
@@ -120,29 +183,50 @@ def inert_status(path, value):
 def files(root):
     """Yield unique lexical paths under cooperative immutable ownership.
 
-    The three fixed roots are disjoint. os.walk visits each directory entry
-    once; symlink refusal prevents traversal aliases. Hard links are distinct
-    lexical members. Concurrent uncooperative writers are outside this proof.
+    The three fixed roots are disjoint. Scoped installer work uses a disk queue;
+    unscoped compatibility callers retain os.walk's per-directory lists and no
+    extra disk allocation. Both visit lexical entries once and refuse symlink
+    aliases. Hard links are distinct members. Concurrent uncooperative writers
+    are outside this proof.
     """
-    for name in ('operator-token', 'blobs', 'model-runs'):
-        start = root / name
-        if not start.exists():
-            continue
-        if start.is_symlink():
-            raise OSError('migration source contains a symlink: ' + str(start))
-        if start.is_file():
-            yield start
-        else:
-            # os.walk's per-directory names are not a history-sized row buffer.
-            for directory, directories, names in os.walk(start, followlinks=False):
-                for child in directories:
-                    if (Path(directory) / child).is_symlink():
-                        raise OSError('migration source contains a directory symlink')
-                for child in names:
-                    path = Path(directory) / child
-                    if path.is_symlink() or not path.is_file():
-                        raise OSError('migration source contains an unsupported file')
-                    yield path
+    from .snapshot_index import SnapshotIndex, check_resources, current_resources
+    if current_resources() is None:
+        # Compatibility callers have no auxiliary-spool allowance. Preserve
+        # their allocation-free disk behavior and per-directory os.walk lists.
+        for name in ('operator-token', 'blobs', 'model-runs'):
+            start = root / name
+            if not start.exists():
+                continue
+            if start.is_symlink():
+                raise OSError('migration source contains a symlink: ' + str(start))
+            if start.is_file():
+                yield start
+            else:
+                # os.walk's per-directory names are not a history-sized row buffer.
+                for directory, directories, names in os.walk(start, followlinks=False):
+                    for child in directories:
+                        if (Path(directory) / child).is_symlink():
+                            raise OSError('migration source contains a directory symlink')
+                    for child in names:
+                        path = Path(directory) / child
+                        if path.is_symlink() or not path.is_file():
+                            raise OSError('migration source contains an unsupported file')
+                        yield path
+        return
+    with SnapshotIndex() as index:
+        for name in ('operator-token', 'blobs', 'model-runs'):
+            start = root / name
+            check_resources()
+            if start.is_symlink():
+                raise OSError('migration source contains a symlink: ' + str(start))
+            if not start.exists():
+                continue
+            if start.is_file():
+                yield start
+            else:
+                for relative, kind in index.walk(start):
+                    if kind == 'file':
+                        yield start / relative
 
 
 class Preservation:
@@ -173,15 +257,17 @@ class Preservation:
                 hashed_bytes=self.bytes, elapsed_seconds=elapsed, limits=vars(self.limits)))
 
     def _progress(self):
+        from .snapshot_index import SnapshotResourceRefusal
         try:
             self.budget.check()
             remaining_seconds(self.started + self.limits.seconds)
             return 0
-        except PreparationDeferred:
+        except (PreparationDeferred, SnapshotResourceRefusal):
             return 1
 
     def open(self, *, readonly=False):
-        db = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True) if readonly else sqlite3.connect(self.path)
+        from .snapshot_index import job_connect
+        db = job_connect(self.path.as_uri() + '?mode=ro', uri=True) if readonly else job_connect(self.path)
         db.execute('PRAGMA cache_size=-2048')
         db.execute('PRAGMA temp_store=FILE')
         db.execute('PRAGMA mmap_size=0')
@@ -199,6 +285,15 @@ class Preservation:
         self.tick()
         return raw
 
+    def select_rows(self, db, table, columns, keys):
+        size = '+'.join('coalesce(length(CAST('+quote(c)+' AS BLOB)),0)' for c in columns)
+        selected = ','.join('CASE WHEN ('+size+')<=? THEN '+quote(c)+' END' for c in columns)
+        query = 'SELECT ('+size+'),'+selected+' FROM '+quote(table)+' ORDER BY '+','.join(map(quote, keys))
+        for row in db.execute(query, (self.limits.row_bytes,)*len(columns)):
+            if row[0] > self.limits.row_bytes:
+                raise PreparationDeferred('migration preservation row budget exhausted')
+            yield row[1:]
+
     def capture(self, root):
         root = Path(root).resolve(strict=True)
         if self.path.exists():
@@ -207,8 +302,9 @@ class Preservation:
         # Reserve privately before sqlite opens, avoiding umask-dependent rows.
         descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(descriptor)
+        from .snapshot_index import job_connect
         try:
-            with closing(self.open()) as spool, closing(sqlite3.connect((root/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
+            with closing(self.open()) as spool, closing(job_connect((root/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
                 db.execute('BEGIN')
                 spool.executescript('''CREATE TABLE contracts(name TEXT PRIMARY KEY,columns_json TEXT,keys_json TEXT,prefix INTEGER);
                     CREATE TABLE originals(name TEXT,ordinal INTEGER,row BLOB,PRIMARY KEY(name,ordinal));
@@ -225,7 +321,7 @@ class Preservation:
                     if not keys:
                         raise OSError('migration preservation table has no primary key: ' + table)
                     spool.execute('INSERT INTO contracts VALUES(?,?,?,?)', (table,json.dumps(columns),json.dumps(keys),int(table in streams)))
-                    for ordinal,row in enumerate(db.execute('SELECT * FROM '+quote(table)+' ORDER BY '+','.join(map(quote,keys)))):
+                    for ordinal,row in enumerate(self.select_rows(db, table, columns, keys)):
                         spool.execute('INSERT INTO originals VALUES(?,?,?)', (table,ordinal,self.encode(row)))
                     self.tick()
                     spool.commit()
@@ -261,14 +357,14 @@ class Preservation:
         self.phase = 'verifying-canonical-outcome'
         try:
             root = Path(root).resolve(strict=True)
-            with closing(self.open(readonly=True)) as spool, closing(sqlite3.connect((root/'lattice.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
+            from .snapshot_index import job_connect
+            with closing(self.open(readonly=True)) as spool, closing(job_connect((root/'lattice.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
                 db.execute('BEGIN')
                 for name,columns_json,keys_json,prefix in spool.execute('SELECT * FROM contracts ORDER BY name'):
                     columns,keys = json.loads(columns_json),json.loads(keys_json)
                     original = iter(spool.execute('SELECT row FROM originals WHERE name=? ORDER BY ordinal',(name,)))
                     wanted = next(original, None)
-                    query = 'SELECT '+','.join(map(quote,columns))+' FROM '+quote(name)+' ORDER BY '+','.join(map(quote,keys))
-                    actual = iter(db.execute(query))
+                    actual = iter(self.select_rows(db, name, columns, keys))
                     if prefix:
                         for raw, in (() if wanted is None else _prepend(wanted,original)):
                             row = next(actual,None)

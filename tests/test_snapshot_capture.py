@@ -373,15 +373,15 @@ def test_staged_corruption_after_lock_release_is_rejected(tmp_path, monkeypatch,
     """A staged unit that drifts from the locked source digest must not publish."""
     root = mutable_tree(tmp_path)
     force_copy_fallback(monkeypatch, fallback)
-    native = snapshot._inventory
+    native = snapshot.iter_inventory
     tampered = []
-    def tamper_then_inventory(staging):
+    def tamper_then_inventory(staging, **kwargs):
         target = staging / "durable-runs" / "run.jsonl"
         assert target.read_bytes() == ORIGINAL_RUN
         target.write_bytes(same_size_mutation(ORIGINAL_RUN))  # same size: size is not identity
         tampered.append(target)
-        return native(staging)
-    monkeypatch.setattr(snapshot, "_inventory", tamper_then_inventory)
+        return native(staging, **kwargs)
+    monkeypatch.setattr(snapshot, "iter_inventory", tamper_then_inventory)
     with pytest.raises(OSError, match="disagree with the locked source: durable-runs/run.jsonl"):
         capture(root)
     assert len(tampered) == 1
@@ -499,10 +499,10 @@ def test_corrupt_copy_is_compared_to_source_not_to_itself(tmp_path, monkeypatch)
 @pytest.mark.oracle
 def test_missing_staged_file_is_rejected_before_publication(tmp_path, monkeypatch):
     root = mutable_tree(tmp_path)
-    native = snapshot._inventory
-    def missing(staging):
-        (staging / "durable-runs" / "run.jsonl").unlink()
-        return native(staging)
-    monkeypatch.setattr(snapshot, "_inventory", missing)
+    native = snapshot.iter_inventory
+    def missing(staging, **kwargs):
+        (staging / "durable-runs" / "run.jsonl").rename(staging.parent/'retained-missing-run.jsonl')
+        return native(staging, **kwargs)
+    monkeypatch.setattr(snapshot, "iter_inventory", missing)
     with pytest.raises(OSError, match="disagree with the locked source: missing file"):
         capture(root)

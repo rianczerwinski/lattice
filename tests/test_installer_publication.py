@@ -228,7 +228,8 @@ def die(_):
   LatticeStore(LatticeConfig(data_root=root,axisvi_root=None)).create_project(ProjectCreate(title='candidate work must survive'))
  os._exit(91)
 install.install_launchd=die
-install.perform_upgrade(target,rollback_snapshot=None,verify_candidate=install.verify_candidate_backup,before_cutover=lambda:None)
+from lattice.migration_permit import PreparationLimits
+install.perform_upgrade(target,rollback_snapshot=None,verify_candidate=install.verify_candidate_backup,before_cutover=lambda:None,preparation_limits=PreparationLimits(files=900000,seconds=1200))
 '''
     command = [sys.executable,'-B','-c',script,str(root),str(target),str(admitted)]
     result = subprocess.run(command,cwd=install.SOURCE_ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
@@ -237,6 +238,10 @@ install.perform_upgrade(target,rollback_snapshot=None,verify_candidate=install.v
     assert result.returncode == 91, result.stdout.decode()
     record = install.read_maintenance_record()
     assert record['phase'] == 'launching'
+    from lattice.migration_permit import PreparationLimits
+    assert record['preparation']==PreparationLimits(files=900000,seconds=1200).identity()
+    with pytest.raises(install.MaintenanceRecoveryRefused,match='differ'):
+        install.recover_maintenance(preparation_limits=PreparationLimits())
     def unreachable(*_args,**_kwargs):
         raise RuntimeError('synthetic candidate unreachable')
     monkeypatch.setattr(install,'verify_live_service',unreachable)

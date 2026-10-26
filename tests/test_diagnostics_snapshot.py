@@ -329,9 +329,9 @@ def test_candidate_releases_the_snapshot_before_hashing_blobs_and_journals(ledge
             events.append("blob")
         return real_verify_blob(path, expected)
 
-    def model_runs(runs_root: Path) -> dict[str, int]:
+    def model_runs(runs_root: Path, **kwargs) -> dict[str, int]:
         events.append("model-runs")
-        return real_model_runs(runs_root)
+        return real_model_runs(runs_root, **kwargs)
 
     monkeypatch.setattr(candidate, "_connect_read_only", recording)
     monkeypatch.setattr(candidate, "_verify_blob", verify_blob)

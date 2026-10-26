@@ -83,8 +83,8 @@ class PublicationState:
     backup_loaded: bool
 
 
-def run(arguments: list[str], *, cwd: Path = SOURCE_ROOT, env: dict[str, str] | None = None, capture: bool = False, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[bytes]:
-    result = subprocess.run(arguments, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None, check=False, pass_fds=pass_fds)
+def run(arguments: list[str], *, cwd: Path = SOURCE_ROOT, env: dict[str, str] | None = None, capture: bool = False, pass_fds: tuple[int, ...] = (), timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
+    result = subprocess.run(arguments, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None, check=False, pass_fds=pass_fds, timeout=timeout)
     if result.returncode != 0:
         detail = ""
         if capture:
@@ -94,10 +94,14 @@ def run(arguments: list[str], *, cwd: Path = SOURCE_ROOT, env: dict[str, str] | 
 
 
 def exact_sha256(path: Path) -> str:
+    from lattice.snapshot_index import check_resources
+    check_resources()
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while chunk := handle.read(1024 * 1024):
+            check_resources()
             digest.update(chunk)
+    check_resources()
     return digest.hexdigest()
 
 
@@ -175,12 +179,19 @@ def sync_directory(path: Path) -> None:
 
 
 def sync_tree(root: Path) -> None:
-    for path in sorted((item for item in root.rglob("*") if item.is_file() and not item.is_symlink()), key=str):
-        with path.open("rb") as handle:
-            sync_file(handle.fileno())
-    directories = [item for item in root.rglob("*") if item.is_dir() and not item.is_symlink()]
-    for path in sorted(directories, key=lambda item: len(item.parts), reverse=True):
-        sync_directory(path)
+    from lattice.snapshot_index import SnapshotIndex, check_resources
+    with SnapshotIndex() as index:
+        for relative, kind in index.walk(root):
+            check_resources()
+            if kind == 'file':
+                with (root/relative).open('rb') as handle:
+                    sync_file(handle.fileno())
+        # Queue insertion order is parent-before-child; reverse it for fsync.
+        for relative, kind in index.walk(root, ordered=True):
+            pass
+        for relative, in index.connection.execute("SELECT path FROM entries WHERE kind='directory' ORDER BY sort_key DESC"):
+            check_resources()
+            sync_directory(root/relative)
     sync_directory(root)
 
 
@@ -410,8 +421,14 @@ def migrate_legacy_data(legacy_root: Path) -> None:
     from lattice.config import LatticeConfig
     from lattice.store import LatticeStore, SCHEMA_VERSION
 
-    source_report = assess_data_root(legacy_root)
-    baseline = capture_migration_baseline(legacy_root)
+    from lattice.migration_permit import Preservation, current_preparation_limits
+    from lattice.snapshot_index import current_resources
+    limits = current_preparation_limits()
+    source_report = assess_data_root(legacy_root, limits=preparation_inventory_limits())
+    job = current_resources()
+    if job is None:
+        raise RuntimeError('legacy import requires a preparation resource scope')
+    baseline = Preservation(job.directory / 'legacy-originals.sqlite3', limits=limits).capture(legacy_root)
     temporary_backup = Path(tempfile.mkdtemp(prefix=".lattice-legacy-snapshot-", dir=legacy_root.parent))
     DEFAULT_DATA_ROOT.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     migration_wrapper = Path(tempfile.mkdtemp(prefix=".lattice-migration-", dir=DEFAULT_DATA_ROOT.parent))
@@ -424,17 +441,20 @@ def migrate_legacy_data(legacy_root: Path) -> None:
             source_revision=source_report["state_digest"],
             schema_version=source_report["schema_version"],
             state_digest=source_report["state_digest"],
+            limits=preparation_inventory_limits(),
         )
-        restore_snapshot(snapshot, staged_root)
-        restored_report = assess_data_root(staged_root)
+        restore_snapshot(snapshot, staged_root, limits=preparation_inventory_limits(), materialize_inventory=False)
+        restored_report = assess_data_root(staged_root, limits=preparation_inventory_limits())
         if restored_report["state_digest"] != source_report["state_digest"]:
             raise OSError("legacy Lattice copy changed logical state before migration")
         LatticeStore(LatticeConfig(data_root=staged_root, axisvi_root=AXISVI_ROOT))
-        target_report = assess_data_root(staged_root)
+        target_report = assess_data_root(staged_root, limits=preparation_inventory_limits())
         if target_report["schema_version"] != SCHEMA_VERSION:
             raise OSError(f"staged Lattice migration ended at schema {target_report['schema_version']}, expected {SCHEMA_VERSION}")
-        verify_migration_baseline(staged_root, baseline)
+        baseline.verify(staged_root, catalog={})
         sync_tree(staged_root)
+        from lattice.snapshot_index import check_resources
+        check_resources()
         os.replace(staged_root, DEFAULT_DATA_ROOT)
         sync_directory(DEFAULT_DATA_ROOT.parent)
     finally:
@@ -652,18 +672,17 @@ def database_generation_at(database: Path) -> tuple[str, int]:
 def independent_database_report(root: Path, *, database: Path | None = None) -> dict:
     """Check canonical SQL/CAS without treating raw diagnostic tails as history."""
     from lattice.diagnostics import _state_digest, _tracked_tables
-    from lattice.migration_permit import PreparationLimits
+    from lattice.migration_permit import current_preparation_limits, preparation_deadline
     from lattice.snapshot_verification import schema_and_ledger, required_objects, validation_spool, ValidationLimits
     from lattice.store import SCHEMA_VERSION
 
-    budget = PreparationLimits()
+    budget = current_preparation_limits()
     limits = ValidationLimits(spool_bytes=budget.spool_bytes, document_bytes=budget.row_bytes)
-    started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='lattice-installer-check-') as temporary:
-        with closing(sqlite3.connect((database or root/'lattice.sqlite3').as_uri()+'?mode=ro',uri=True)) as db, closing(validation_spool(Path(temporary)/'spool.sqlite3',limits)) as spool:
+        from lattice.snapshot_index import job_connect
+        with closing(job_connect((database or root/'lattice.sqlite3').as_uri()+'?mode=ro',uri=True)) as db, closing(validation_spool(Path(temporary)/'spool.sqlite3',limits)) as spool:
             db.row_factory = sqlite3.Row
             db.execute('BEGIN')
-            db.set_progress_handler(lambda: int(time.monotonic()-started > budget.seconds),1000)
             version = db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0]
             _,counts = schema_and_ledger(db,spool,dict(schema_version=version),limits)
             required_objects(db,spool,root,limits,membership=False)
@@ -941,7 +960,7 @@ def backup_before_upgrade() -> Path | None:
         if not (DEFAULT_DATA_ROOT / "lattice.sqlite3").is_file():
             return None
         snapshot = create_online_snapshot(DEFAULT_DATA_ROOT, reason=reason)
-        verify_snapshot_v5(snapshot)
+        verify_snapshot_v5(snapshot, limits=preparation_validation_limits())
         return snapshot
 
     current_cli = CURRENT_LINK / ".venv" / "bin" / "lattice"
@@ -979,13 +998,13 @@ def reuse_rollback_snapshot(snapshot: Path) -> Path:
     manifest = json.loads((snapshot / 'snapshot.json').read_bytes())
     if manifest.get('contract_version') == 'LatticeBackup/5.0':
         from lattice.snapshot_verification import verify_snapshot_v5
-        verify_snapshot_v5(snapshot)
+        verify_snapshot_v5(snapshot, limits=preparation_validation_limits())
         verify_rollback_snapshot_current(snapshot)
         # The final exclusion still refuses active work. A v5 capture is valid
         # while work runs and must never use legacy raw journals as authority.
         return snapshot
-    saved = assess_backup(snapshot)
-    current = assess_data_root(DEFAULT_DATA_ROOT)
+    saved = assess_backup(snapshot, limits=preparation_inventory_limits())
+    current = assess_data_root(DEFAULT_DATA_ROOT, limits=preparation_inventory_limits())
     if any(current["active_work"].values()):
         raise RuntimeError("cannot reuse rollback snapshot while durable work is active")
     if (saved["state_digest"], saved["schema_version"]) != (current["state_digest"], current["schema_version"]):
@@ -994,20 +1013,38 @@ def reuse_rollback_snapshot(snapshot: Path) -> Path:
     return snapshot
 
 
+def preparation_inventory_limits():
+    from lattice.migration_permit import current_preparation_limits, preparation_deadline
+    from lattice.snapshot_index import InventoryLimits
+    return InventoryLimits(document_bytes=current_preparation_limits().row_bytes)
+
+
+def preparation_validation_limits():
+    from lattice.migration_permit import current_preparation_limits, preparation_deadline
+    from lattice.snapshot_verification import ValidationLimits
+    selected = current_preparation_limits()
+    return ValidationLimits(spool_bytes=selected.spool_bytes, document_bytes=selected.row_bytes)
+
+
 def verify_candidate_backup(target: Path, snapshot: Path | None) -> None:
     """Reject a runtime that cannot verify the backup needed for its rollback."""
 
     if snapshot is None:
         return
+    from lattice.migration_permit import current_preparation_limits, preparation_deadline, remaining_seconds
+    timeout = remaining_seconds(preparation_deadline())
     run([
         str(target / ".venv" / "bin" / "python"),
         "-c",
         "import sys,json; from pathlib import Path; from lattice.diagnostics import assess_backup; "
-        "from lattice.snapshot_verification import verify_snapshot_v5; root=Path(sys.argv[1]); "
+        "from lattice.snapshot_verification import verify_snapshot_v5,ValidationLimits; root=Path(sys.argv[1]); "
+        "from lattice.migration_permit import preparation_scope,PreparationLimits; "
         "manifest=json.loads((root/'snapshot.json').read_bytes()); "
-        "verify_snapshot_v5(root) if manifest.get('contract_version')=='LatticeBackup/5.0' else assess_backup(root)",
-        str(snapshot),
-    ], cwd=target, capture=True)
+        "selected=json.loads(sys.argv[2]); "
+        "\nwith preparation_scope(PreparationLimits(spool_bytes=selected['spool_bytes'],row_bytes=selected['document_bytes'],seconds=float(sys.argv[3]))):\n "
+        "verify_snapshot_v5(root,limits=ValidationLimits(**selected)) if manifest.get('contract_version')=='LatticeBackup/5.0' else assess_backup(root,limits=__import__('lattice.snapshot_index',fromlist=['InventoryLimits']).InventoryLimits(document_bytes=selected['document_bytes']))",
+        str(snapshot), json.dumps(dict(spool_bytes=current_preparation_limits().spool_bytes, document_bytes=current_preparation_limits().row_bytes)), str(timeout),
+    ], cwd=target, capture=True, timeout=timeout)
 
 
 def verify_candidate_workflow_packs(target: Path) -> None:
@@ -1043,14 +1080,14 @@ def rehearse_candidate_initialization(target: Path, snapshot: Path, root: Path, 
     while the child retains BEGIN IMMEDIATE through initialization.
     """
     from lattice.canonical import canonical_bytes
-    from lattice.migration_permit import destination_identity, PreparationLimits, remaining_seconds, receive_permit_message
+    from lattice.migration_permit import destination_identity, current_preparation_limits, preparation_deadline, remaining_seconds, receive_permit_message
     from lattice.store import SCHEMA_VERSION
     binding = destination_identity(root)
     if root.resolve() == DEFAULT_DATA_ROOT.resolve() or root.resolve() == snapshot.resolve() or root.resolve().is_relative_to(snapshot.resolve()):
         raise RollbackSnapshotStale('rehearsal requires an isolated restore destination')
     identity = CutoverIdentity(root/'lattice.sqlite3')
     parent, child = socket.socketpair()
-    deadline = time.monotonic()+PreparationLimits().seconds
+    deadline = preparation_deadline()
     command = [str(target/'.venv/bin/python'), '-B', '-c',
         'import sys;from pathlib import Path;from lattice import LatticeStore,LatticeConfig;'
         'from lattice.migration_permit import MigrationPermit;'
@@ -1111,20 +1148,21 @@ def qualify_candidate_migration(target: Path, snapshot: Path | None) -> None:
     from lattice.canonical import canonical_bytes, generated_object
 
     print("Restoring temporary migration rehearsal copy", flush=True)
-    with temporary_restored_snapshot(snapshot) as root:
+    with temporary_restored_snapshot(snapshot, limits=preparation_inventory_limits()) as root:
         print("Checking restored state integrity", flush=True)
         online = json.loads((snapshot/'snapshot.json').read_bytes()).get('contract_version') == 'LatticeBackup/5.0'
-        captured = independent_database_report(root) if online else assess_data_root(root)
+        captured = independent_database_report(root) if online else assess_data_root(root, limits=preparation_inventory_limits())
         print("Capturing original rows and immutable-file identities", flush=True)
         from lattice.migration_permit import Preservation
         evidence = DEFAULT_DATA_ROOT / "acceptance" / "migration-rehearsals" / uuid.uuid4().hex
-        before = Preservation(evidence / "originals.sqlite3").capture(root)
+        from lattice.migration_permit import current_preparation_limits, preparation_deadline
+        before = Preservation(evidence / "originals.sqlite3", limits=current_preparation_limits()).capture(root)
         catalog = candidate_provider_profile_catalog(target)
         command = rehearse_candidate_initialization(target, snapshot, root, evidence)
         print("Checking preserved rows, history and immutable files", flush=True)
         before.verify(root, catalog=catalog)
         print("Checking migrated state integrity", flush=True)
-        report = independent_database_report(root) if online else assess_data_root(root)
+        report = independent_database_report(root) if online else assess_data_root(root, limits=preparation_inventory_limits())
         if report["schema_version"] != report["expected_schema_version"]:
             raise RuntimeError("candidate migration did not reach the supported schema")
         receipt = {
@@ -1139,6 +1177,7 @@ def qualify_candidate_migration(target: Path, snapshot: Path | None) -> None:
             "after": {"state_digest": report["state_digest"], "schema_version": report["schema_version"]},
             "preserved_rows": before.counts(),
             "candidate_provider_profile_catalog": catalog,
+            "preparation": current_preparation_limits().identity(),
             "preservation_spool": str(before.path),
             "preserved_file_count": before.file_count,
             "copy_retention": "disposable: reproduce by restoring the referenced snapshot",
@@ -1158,11 +1197,11 @@ def restore_upgrade_database(snapshot: Path) -> None:
     from lattice.diagnostics import assess_data_root
     from lattice.snapshot import materialized_snapshot_database, verify_snapshot
 
-    manifest = verify_snapshot(snapshot)
+    manifest = verify_snapshot(snapshot, materialize_inventory=False, limits=preparation_inventory_limits())
     online = manifest.get('contract_version') == 'LatticeBackup/5.0'
     if online:
         from lattice.snapshot_verification import verify_snapshot_v5
-        verify_snapshot_v5(snapshot)
+        verify_snapshot_v5(snapshot, limits=preparation_validation_limits())
     with materialized_snapshot_database(snapshot, manifest) as source:
         expected_generation = database_generation_at(source) if online else (manifest['state_digest'], int(manifest['schema_version']))
         descriptor, name = tempfile.mkstemp(prefix=".lattice-rollback-", dir=DEFAULT_DATA_ROOT)
@@ -1189,7 +1228,7 @@ def restore_upgrade_database(snapshot: Path) -> None:
                 prepared = independent_database_report(DEFAULT_DATA_ROOT, database=staged)
                 prepared_generation = prepared['state_digest'], prepared['schema_version']
             if not online:
-                prepared = assess_data_root(DEFAULT_DATA_ROOT, database_path=staged)
+                prepared = assess_data_root(DEFAULT_DATA_ROOT, database_path=staged, limits=preparation_inventory_limits())
                 prepared_generation = prepared['state_digest'], prepared['schema_version']
             if prepared_generation != expected_generation:
                 raise RuntimeError("rollback staging did not reproduce pre-upgrade state; active database retained")
@@ -1218,7 +1257,7 @@ def restore_upgrade_database(snapshot: Path) -> None:
         restored = independent_database_report(DEFAULT_DATA_ROOT)
         restored_generation = restored['state_digest'], restored['schema_version']
     if not online:
-        restored = assess_data_root(DEFAULT_DATA_ROOT)
+        restored = assess_data_root(DEFAULT_DATA_ROOT, limits=preparation_inventory_limits())
         restored_generation = restored['state_digest'], restored['schema_version']
     if restored_generation != expected_generation:
         raise RuntimeError("rollback database did not reproduce pre-upgrade state; prior runtime remains stopped")
@@ -1625,9 +1664,14 @@ def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: P
     }
     retained = read_maintenance_record()
     if retained is not None and retained.get("target") == str(target) and retained.get("prior") == record["prior"]:
-        for key in ("admission", "migration_evidence"):
+        for key in ("admission", "migration_evidence", "preparation"):
             if key in retained:
                 record[key] = retained[key]
+    from lattice.migration_permit import current_preparation_limits, preparation_deadline
+    accepted = current_preparation_limits().identity()
+    if "preparation" in record and record["preparation"] != accepted:
+        raise MaintenanceRecoveryRefused("preparation limits differ from retained maintenance input")
+    record["preparation"] = accepted
     record.update(extra or {})
     write_atomic(maintenance_record_path(), json.dumps(record, sort_keys=True, indent=1).encode(), mode=0o600)
     return record
@@ -1874,7 +1918,20 @@ def installer_maintenance_client():
     return LatticeClient(service.loopback_url, ensure_cli_token(config.operator_token), f"127.0.0.1:{service.port}")
 
 
-def recover_maintenance() -> bool:
+def recover_maintenance(*, preparation_limits=None) -> bool:
+    from lattice.migration_permit import PreparationLimits, preparation_scope
+    record = read_maintenance_record()
+    retained = record.get('preparation') if record else None
+    accepted = PreparationLimits.from_mapping(retained['limits']) if retained else PreparationLimits()
+    if retained is not None and accepted.identity() != retained:
+        raise MaintenanceRecoveryRefused('retained preparation identity differs')
+    if preparation_limits is not None and preparation_limits != accepted and record is not None:
+        raise MaintenanceRecoveryRefused('explicit preparation limits differ from retained recovery input')
+    with preparation_scope(accepted):
+        return _recover_maintenance()
+
+
+def _recover_maintenance() -> bool:
     """Consume an interrupted maintenance record. Caller holds `maintenance_lock`.
 
     Returns True when a record was found and resolved. A candidate that answers
@@ -2001,22 +2058,32 @@ class ScheduledSources:
 
 def scheduled_components(target: Path) -> dict:
     """Resolve only a committed candidate-owned generation; never development paths."""
-    target = target.resolve(strict=True)
-    receipt = json.loads((target / 'scheduled-backup.json').read_bytes())
-    if (receipt['contract_version'] != 'LatticeScheduledComponents/1.0'
-            or receipt['runtime'] != str(target)
-            or receipt['data_root'] != str(DEFAULT_DATA_ROOT.resolve())
-            or receipt['runtime_manifest_sha256'] != exact_sha256(target / 'runtime.json')
-            or receipt['interpreter_sha256'] != exact_sha256(target / '.venv/bin/python')):
-        raise RuntimeError('scheduled runtime identity differs')
-    home = target / 'scheduled-backup' / receipt['generation']
-    if home.resolve(strict=True) != home or home.parent != target / 'scheduled-backup':
-        raise RuntimeError('scheduled generation is redirected')
-    for name in ('lattice_backup.py', 'storage.py', 'operator.json'):
-        path = home / name
-        if path.is_symlink() or exact_sha256(path) != receipt['files'][name]:
-            raise RuntimeError('scheduled component identity differs: ' + name)
-    return dict(receipt, home=home)
+    from lattice.scheduled_settings import resolve
+    selected = resolve(target, data_root=DEFAULT_DATA_ROOT)
+    receipt = json.loads((selected.runtime / 'scheduled-backup.json').read_bytes())
+    return dict(receipt, home=selected.home)
+
+
+def selected_scheduled_sources(wrapper, storage, configuration):
+    """Reuse the installed receipt only when no replacement flags were supplied."""
+    supplied = (wrapper, storage, configuration)
+    if all(value is not None for value in supplied):
+        from lattice.backup_operator import configuration as read_configuration
+        for path, ceiling in zip(supplied, (4 * 1024 * 1024, 4 * 1024 * 1024, 128 * 1024)):
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > ceiling:
+                raise ValueError('scheduled input missing, redirected or oversized: ' + str(path))
+        _, operator = read_configuration(configuration)
+        if Path(operator['source']).resolve() != DEFAULT_DATA_ROOT.resolve() or operator['volume_reservation_required'] is not True:
+            raise ValueError('scheduled configuration must bind this data root and require volume reservation')
+        return ScheduledSources(*supplied)
+    if any(value is not None for value in supplied):
+        raise ValueError('supply all three: --scheduled-wrapper, --scheduled-storage and --backup-operator-config')
+    from lattice.scheduled_settings import resolve
+    try:
+        selected = resolve(CURRENT_LINK, data_root=DEFAULT_DATA_ROOT)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        raise ValueError('installed scheduled configuration unavailable; first setup requires --scheduled-wrapper, --scheduled-storage and --backup-operator-config: ' + str(error)) from error
+    return ScheduledSources(selected.wrapper, selected.storage, selected.configuration)
 
 
 def prepare_scheduled_components(target: Path, sources: ScheduledSources | None) -> dict:
@@ -2285,6 +2352,7 @@ class QualifiedInputs:
                     break
                 size += len(chunk)
                 self.hashed_bytes += len(chunk)
+                self.tick()
                 digest.update(chunk)
             after = os.fstat(fd)
             if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns) != (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns) or size != info.st_size:
@@ -2496,8 +2564,8 @@ class PublicationPermit:
 
     def run(self, writer_descriptor):
         from lattice.canonical import canonical_bytes
-        from lattice.migration_permit import remaining_seconds, receive_permit_message
-        deadline = time.monotonic()+self.limits.seconds
+        from lattice.migration_permit import remaining_seconds, receive_permit_message, preparation_deadline
+        deadline = preparation_deadline(self.limits.seconds)
         parent,child = socket.socketpair()
         command = [str(self.target/'.venv/bin/python'),'-B','-c',
             'import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; '
@@ -2540,7 +2608,7 @@ class PublicationPermit:
         self.verify_lease()
         self.inputs.verify()
         self.baseline.verify(DEFAULT_DATA_ROOT,catalog=self.catalog)
-        limits = ValidationLimits(spool_bytes=self.limits.spool_bytes)
+        limits = ValidationLimits(spool_bytes=self.limits.spool_bytes, document_bytes=self.limits.row_bytes)
         with closing(sqlite3.connect((DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro',uri=True)) as db, closing(validation_spool(self.home/'outcome.sqlite3',limits)) as spool:
             db.row_factory = sqlite3.Row
             db.execute('BEGIN')
@@ -2596,7 +2664,15 @@ def release_publication_admission(target, version):
             time.sleep(0.25)
 
 
-def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate: Callable[[Path, Path | None], None], before_cutover: Callable[[], None], scheduled_sources: ScheduledSources | None = None) -> None:
+def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate, before_cutover, scheduled_sources=None, preparation_limits=None):
+    from lattice.migration_permit import PreparationLimits, preparation_scope
+    limits = preparation_limits if preparation_limits is not None else PreparationLimits()
+    with preparation_scope(limits):
+        return _perform_upgrade(target, rollback_snapshot=rollback_snapshot, verify_candidate=verify_candidate,
+                                before_cutover=before_cutover, scheduled_sources=scheduled_sources)
+
+
+def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate: Callable[[Path, Path | None], None], before_cutover: Callable[[], None], scheduled_sources: ScheduledSources | None = None) -> None:
     """Build first; hold admissions through capture, qualification and publication.
 
     Drain/freeze precede the verified rollback generation. Reads stay available
@@ -2604,11 +2680,13 @@ def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_cand
     needed. Old binaries without the endpoint retain the quiet-caller bootstrap
     limit and final active-work/writer refusal. Normal backups are unchanged.
     """
-    from lattice.migration_permit import PreparationLimits
-    limits = PreparationLimits()
+    from lattice.migration_permit import current_preparation_limits, preparation_deadline
+    limits = current_preparation_limits()
     prior = capture_publication_state()
     input_home = DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
     inputs = QualifiedInputs(limits=limits,home=input_home)
+    write_atomic(input_home/'preparation.json', json.dumps(limits.identity(),sort_keys=True).encode(),mode=0o600)
+    inputs.file(input_home/'preparation.json')
     identity = None
     try:
         scheduled = prepare_scheduled_components(target, scheduled_sources)
@@ -2666,7 +2744,9 @@ def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_cand
                     inputs.verify()
                     if capture_publication_state() != prior:
                         raise RollbackSnapshotStale('publication controls changed; service was not stopped')
-                    extra = {} if permit is None else {'migration_evidence':str(permit.home)}
+                    extra = {'preparation':limits.identity()}
+                    if permit is not None:
+                        extra['migration_evidence'] = str(permit.home)
                     write_maintenance_record(phase='stopped',prior=prior,snapshot=snapshot,target=target,
                         target_version=installed_runtime_version(target),extra=extra)
                     print('Stopping service for cutover',flush=True)
@@ -2705,25 +2785,36 @@ def main() -> None:
     parser.add_argument('--scheduled-wrapper', type=Path)
     parser.add_argument('--scheduled-storage', type=Path)
     parser.add_argument('--backup-operator-config', type=Path)
+    parser.add_argument('--preparation-limits', type=Path, help='JSON object of bounded per-install preparation limits; omitted fields retain defaults')
     args = parser.parse_args()
+    from lattice.migration_permit import PreparationLimits
+    try:
+        preparation_limits = None if args.preparation_limits is None else PreparationLimits.from_mapping(json.loads(args.preparation_limits.read_bytes()))
+    except (OSError, ValueError, TypeError) as error:
+        parser.error(f'invalid --preparation-limits: {error}')
+    if not args.recover:
+        try:
+            scheduled_sources = selected_scheduled_sources(args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config)
+        except ValueError as error:
+            parser.error(str(error))
     with maintenance_lock(), cancellation_scope():
         # Interrupted state is consumed explicitly before any new attempt captures
         # a "prior" publication; a retry never records an outage as the baseline.
-        recovered = recover_maintenance()
+        recovered = recover_maintenance(preparation_limits=preparation_limits)
         if args.recover:
             print("Recovered interrupted maintenance" if recovered else "No interrupted maintenance recorded", flush=True)
             return
-        if not all((args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config)):
-            parser.error('installation requires --scheduled-wrapper, --scheduled-storage and --backup-operator-config')
         lattice_revision = git_revision(SOURCE_ROOT) if args.skip_tests else verify_source()
-        migrate_legacy_data(args.legacy_data_root.expanduser().resolve())
+        from lattice.migration_permit import preparation_scope
+        with preparation_scope(preparation_limits or PreparationLimits()):
+            migrate_legacy_data(args.legacy_data_root.expanduser().resolve())
         target = install_runtime(lattice_revision)
 
         def revision_unchanged() -> None:
             if git_revision(SOURCE_ROOT) != lattice_revision:
                 raise RuntimeError("source revision changed before runtime publication")
 
-        perform_upgrade(target, rollback_snapshot=args.rollback_snapshot, verify_candidate=default_candidate_verification, before_cutover=revision_unchanged, scheduled_sources=ScheduledSources(args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config))
+        perform_upgrade(target, rollback_snapshot=args.rollback_snapshot, verify_candidate=default_candidate_verification, before_cutover=revision_unchanged, scheduled_sources=scheduled_sources, preparation_limits=preparation_limits)
     print(f"Installed Lattice runtime {target.name}")
     print(f"CLI: {SHIM}")
     print(f"State: {DEFAULT_DATA_ROOT}")

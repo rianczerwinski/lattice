@@ -5,14 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import replace
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -25,18 +26,17 @@ from .client import LatticeClient
 from .contracts import ExternalOperationWithdrawalRequestV1, ExecutionSubmissionV1, HistoricalExecutionImportV1, InvocationBatchCreateV1, InvocationBatchPreviewV1
 from .__about__ import __version__
 from .config import LatticeConfig
-from .diagnostics import assess_backup, assess_data_root, latest_backup
+from .diagnostics import assess_data_root
 from .outport import OutportService, outport_executable, resolve_lattice_service
 from .runtime_attestation import tree_inventory, validate_tree_set, validate_provider_attestations
 from .runtime_identity import latest_closure_state
 from .security import ensure_cli_token
 from .server import create_app
-from .snapshot import create_snapshot, restore_snapshot
+from .snapshot import create_snapshot, restore_snapshot, verify_snapshot
 
 
 LAUNCHD_LABEL = "com.axisvi.lattice"
 BACKUP_LAUNCHD_LABEL = "com.axisvi.lattice.backup"
-BACKUP_FRESH_SECONDS = 36 * 60 * 60
 
 
 def _version() -> str:
@@ -198,16 +198,17 @@ def _adapter_status(service: OutportService | None = None, cli_token: str | None
     return {provider: {"model": item["model_code"], "cli": item["official_cli"], "profiles": item["qualified_profiles"]} for provider, item in sorted(required.items())}
 
 
-def _backup_status(config: LatticeConfig) -> dict[str, Any]:
-    snapshot = latest_backup(config.backups)
-    if snapshot is None:
-        raise RuntimeError("no verified Lattice backup exists")
-    report = assess_backup(snapshot)
-    generated = time.mktime(time.strptime(report["generated_at"], "%Y%m%dT%H%M%S"))
-    age_seconds = max(0, int(time.time() - generated))
-    if age_seconds > BACKUP_FRESH_SECONDS:
-        raise RuntimeError(f"latest verified backup is stale by policy: {age_seconds} seconds old")
-    return {**report, "age_seconds": age_seconds}
+def _backup_status(config: LatticeConfig, *, require_protected: bool = True) -> dict[str, Any]:
+    from .backup_recovery import settings
+    from .backup_operator import protection
+    operator = settings(data_root=config.data_root)
+    result = protection(Path(operator['control_root']), max_age_seconds=operator['max_age_seconds'])
+    publication = result.get('latest_verified_publication')
+    if publication and publication.get('source') != str(config.data_root.resolve()):
+        raise RuntimeError('backup protection source differs from configured source')
+    if require_protected and result['status'] != 'protected':
+        raise RuntimeError('backup protection: ' + json.dumps(result))
+    return result
 
 
 def _database_status(config: LatticeConfig) -> dict[str, Any]:
@@ -310,11 +311,84 @@ def command_status(args: argparse.Namespace) -> int:
         health = {"error": str(error)}
         running = False
     result = {"identity": service.__dict__, "running": running, "health": health, "data_root": str(config.data_root), "version": _version()}
+    try:
+        result['backup_protection'] = _backup_status(config, require_protected=False)
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        result['backup_protection'] = {'status': 'unavailable', 'error': str(error), 'recovery_boundary_age_seconds': None}
     _emit(result, as_json=args.json)
     return 0 if running else 1
 
 
 def command_backup(args: argparse.Namespace) -> int:
+    # Launch the immutable wrapper in its pinned interpreter. Its worker owns
+    # the reservation through publication and independent verification.
+    from .scheduled_settings import resolve
+    config = LatticeConfig.from_environment()
+    if args.to or args.resume:
+        raise ValueError('--to and --resume PATH require backup-legacy; normal backup uses configured resources and --resume-job')
+    selected = resolve(Path(args.runtime) if args.runtime else None, data_root=config.data_root)
+    if args.action in {'status', 'cancel'}:
+        if not args.job:
+            raise ValueError('--job is required for status/cancel')
+        from .backup_worker import BackupWorker
+        _emit(getattr(BackupWorker(Path(selected.operator['control_root'])), args.action)(args.job), as_json=args.json)
+        return 0
+    if args.job:
+        raise ValueError('--job requires status/cancel; use --resume-job for exact resumption')
+    # Completion authority is this call, never the shared schedule status file.
+    import uuid
+    from .backup_worker import _digest, _read
+    invocation_id = uuid.uuid4().hex
+    program = """import importlib.util,json,runpy,sys
+from pathlib import Path
+home=Path(sys.argv[1]); spec=importlib.util.spec_from_file_location('storage',home/'storage.py')
+storage=importlib.util.module_from_spec(spec); sys.modules['storage']=storage; spec.loader.exec_module(storage)
+sys.argv=[str(home/'lattice_backup.py'),*sys.argv[2:]]
+wrapper=runpy.run_path(str(home/'lattice_backup.py'))
+result={}
+code=wrapper['main'](result_out=result)
+print(json.dumps(result))
+sys.exit(code)
+"""
+    argv = [str(selected.runtime / '.venv/bin/python'), '-B', '-c', program, str(selected.home),
+            '--data-root', str(config.data_root), '--operator-config', str(selected.configuration), '--invocation-id', invocation_id]
+    if args.reason is not None:
+        argv += ['--reason', args.reason]
+    if args.resume_job:
+        argv += ['--resume-job', args.resume_job]
+    result = subprocess.run(argv, cwd=selected.runtime, capture_output=True, text=True, check=False,
+        env={'LATTICE_DATA_DIR': str(config.data_root), 'LATTICE_RUNTIME_ID': selected.runtime.name, 'PATH': os.defpath, 'PYTHONDONTWRITEBYTECODE': '1'})
+    if result.returncode:
+        raise RuntimeError('installed backup wrapper failed: ' + result.stderr.strip())
+    if not result.stdout.strip():
+        raise RuntimeError('installed backup wrapper returned no completion receipt')
+    receipt = strict_json_loads(result.stdout.strip().splitlines()[-1])
+    if (receipt.get('invocation_id') != invocation_id
+            or receipt.get('configuration_sha256') != _digest(selected.configuration)
+            or receipt.get('dataRoot') != str(config.data_root.resolve())):
+        raise RuntimeError('backup invocation binding differs')
+    job = receipt.get('job') or {}
+    publication = job.get('publication') or {}
+    if receipt.get('phase') != 'complete' or job.get('state') != 'complete' or not publication.get('independent_validation'):
+        raise RuntimeError('backup did not publish an independently verified generation: ' + str(receipt))
+    from .backup_worker import BackupWorker
+    request_path = BackupWorker(Path(selected.operator['control_root'])).home(job['job_id']) / 'request.json'
+    request = _read(request_path)
+    if (job.get('request_sha256') != _digest(request_path)
+            or request['job_id'] != job['job_id']
+            or request['source'] != str(config.data_root.resolve())
+            or request.get('consumer', {}).get('configuration') != selected.operator
+            or (args.reason is not None and request['reason'] != args.reason)
+            or publication.get('job_id') != job['job_id']
+            or publication.get('source') != request['source']
+            or publication.get('source_identity') != request['source_identity']):
+        raise RuntimeError('backup request binding differs')
+    _emit({'snapshot': publication['path'], 'artifact_id': publication['artifact_id'],
+           'state_digest': publication.get('state_digest'), **job, 'protection': receipt['protection']}, as_json=args.json)
+    return 0
+
+
+def command_backup_legacy(args: argparse.Namespace) -> int:
     config = LatticeConfig.from_environment()
     snapshot = create_snapshot(
         config.data_root,
@@ -337,15 +411,44 @@ def command_backup(args: argparse.Namespace) -> int:
 
 def command_restore(args: argparse.Namespace) -> int:
     config = LatticeConfig.from_environment()
-    snapshot = Path(args.snapshot).expanduser() if args.snapshot else latest_backup(config.backups)
-    if snapshot is None:
-        raise RuntimeError("no Lattice snapshot is available to restore")
     destination = Path(args.to).expanduser()
-    manifest = restore_snapshot(snapshot, destination)
-    report = assess_data_root(destination)
-    if manifest.get("state_digest") is not None and report["state_digest"] != manifest["state_digest"]:
-        raise OSError("restored Lattice state does not match its snapshot")
-    _emit({"destination": str(destination.resolve()), "source_snapshot": str(snapshot.resolve()), "artifact_id": manifest["generated_object"]["artifact_id"], "state_digest": report["state_digest"]}, as_json=args.json)
+    from .backup_recovery import settings, limits as recovery_limits, discover
+    operator = None
+    runtime = Path(args.runtime) if args.runtime else None
+    if args.operator_config or runtime is not None or not args.snapshot:
+        operator = settings(data_root=config.data_root, runtime=runtime, operator_config=args.operator_config, bind_source=not bool(args.snapshot))
+    inventory_limits, limits = recovery_limits(operator)
+    selected = None
+    if args.snapshot:
+        snapshot = Path(args.snapshot).expanduser()
+    else:
+        selected = discover(source=config.data_root, backups=config.backups, operator=operator)
+        snapshot = Path(selected['path'])
+    header = verify_snapshot(snapshot, materialize_inventory=False, limits=inventory_limits)
+    online = header.get("contract_version") == "LatticeBackup/5.0"
+    if online:
+        from .snapshot_verification import verify_snapshot_v5
+        verify_snapshot_v5(snapshot, limits=limits)
+    if online and operator is not None:
+        from .historical_restore import restore_online
+        manifest = restore_online(snapshot, destination, header, limits=inventory_limits)
+    else:
+        manifest = restore_snapshot(snapshot, destination)
+    if online:
+        from .snapshot_verification import ValidationLimits, document, verify_historical_restore
+        # Detachment deliberately changes admitted rows. Validate its receipt in
+        # one pinned read boundary; interval diagnostic tails are not authority.
+        with closing(sqlite3.connect((destination.resolve() / "lattice.sqlite3").as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.execute("BEGIN")
+            report = verify_historical_restore(connection, destination.resolve() / "blobs",
+                pointer=document(destination / "acceptance/historical-restore.json", limits), limits=limits)
+        result = {"state_digest": None, "validation": report}
+    else:
+        report = assess_data_root(destination)
+        if manifest.get("state_digest") is not None and report["state_digest"] != manifest["state_digest"]:
+            raise OSError("restored Lattice state does not match its snapshot")
+        result = {"state_digest": report["state_digest"]}
+    _emit({"destination": str(destination.resolve()), "source_snapshot": str(snapshot.resolve()), "artifact_id": manifest["generated_object"]["artifact_id"], **result, 'recovery_boundary': selected}, as_json=args.json)
     return 0
 
 
@@ -577,14 +680,27 @@ def parser() -> argparse.ArgumentParser:
 
     backup = subparsers.add_parser("backup", help="create and verify a consistent Lattice snapshot")
     backup.add_argument("--to", help="backup directory; defaults to the canonical data root")
-    backup.add_argument("--reason", default="operator-request")
+    backup.add_argument("--reason", help="capture metadata; resource settings remain installed")
     backup.add_argument("--resume", help="reuse an exact unpublished capture; matching retained captures otherwise resume automatically")
     backup.add_argument("--json", action="store_true")
+    backup.add_argument('--runtime', help='installed runtime containing scheduled-backup.json')
+    backup.add_argument('--action', choices=('start', 'status', 'cancel'), default='start')
+    backup.add_argument('--job', help='exact job for status/cancel')
+    backup.add_argument('--resume-job', help='resume exact retained worker job')
     backup.set_defaults(handler=command_backup)
+
+    legacy = subparsers.add_parser('backup-legacy', help='guarded offline maintenance capture')
+    legacy.add_argument('--to')
+    legacy.add_argument('--reason', default='operator-maintenance')
+    legacy.add_argument('--resume', help='exact unpublished legacy capture PATH')
+    legacy.add_argument('--json', action='store_true')
+    legacy.set_defaults(handler=command_backup_legacy)
 
     restore = subparsers.add_parser("restore", help="restore a verified snapshot into a new directory")
     restore.add_argument("snapshot", nargs="?", help="snapshot directory; defaults to the newest canonical backup")
     restore.add_argument("--to", required=True, help="new, nonexistent destination directory")
+    restore.add_argument("--runtime", help="installed runtime supplying recovery settings")
+    restore.add_argument("--operator-config", help="explicit operator configuration supplying recovery verifier limits")
     restore.add_argument("--json", action="store_true")
     restore.set_defaults(handler=command_restore)
 

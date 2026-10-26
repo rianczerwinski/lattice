@@ -25,6 +25,7 @@ import sqlite3
 import stat
 import tempfile
 
+from lattice.snapshot_index import check_resources, job_connect
 from lattice.canonical import canonical_bytes, strict_json_loads, validate_generated_object_envelope
 from lattice.run_protocol import MAX_WORKER_EVENT_BYTES, WORKER_EVENT_ADAPTER
 from lattice.store import DDL, SCHEMA_VERSION
@@ -92,6 +93,7 @@ def fail(message):
 
 
 def digest(raw):
+    check_resources()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -120,8 +122,10 @@ def file_identity(path):
     h, size = hashlib.sha256(), 0
     with regular(path) as stream:
         while raw := stream.read(1024 * 1024):
+            check_resources()
             h.update(raw)
             size += len(raw)
+    check_resources()
     return h.hexdigest(), size
 
 
@@ -143,11 +147,13 @@ def stream_rows(root, name, descriptor, limits, *, source_path=None):
     h, size, count = hashlib.sha256(), 0, 0
     with regular(source_path if source_path is not None else root / name) as source:
         while raw := source.readline(limits.row_bytes + 1):
+            check_resources()
             if len(raw) > limits.row_bytes or not raw.endswith(b'\n'):
                 fail('stream row resource limit/LF: ' + name)
             value = strict_json_loads(raw[:-1])
             if canonical_bytes(value) + b'\n' != raw or not isinstance(value, dict):
                 fail('noncanonical stream row: ' + name)
+            check_resources()
             h.update(raw)
             size += len(raw)
             count += 1
@@ -618,6 +624,7 @@ class Admissions:
                     fail('accepted prefix gap/overlap')
                 elif not provider and (receipt.get('channel') != channel or not 0 < len(raw) <= 65536):
                     fail('durable stream contract differs')
+                check_resources()
                 h.update(raw)
                 self.expect({'kind':'chunk','table':table,'id':identity,'channel':channel,'event_seq':event_seq,'offset':offset,'receipt':receipt})
                 offset += len(raw)
@@ -737,7 +744,7 @@ def receipt_manifest(root, body, limits):
 
 
 def validation_spool(path, limits):
-    db = sqlite3.connect(path)
+    db = job_connect(path, spool=True)
     db.execute('PRAGMA cache_size=-2048')
     db.execute('PRAGMA temp_store=FILE')
     db.execute('PRAGMA mmap_size=0')

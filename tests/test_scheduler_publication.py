@@ -15,7 +15,7 @@ from test_migration_permit import candidate
 @pytest.fixture
 def scheduled(candidate, tmp_path, monkeypatch):
     frozen = Path(__file__).parent / 'fixtures/scheduled_storage'
-    expected = {'lattice_backup.py': 'a08b874335c016632bad81b76ccbe5e9cc5eda4487910625c1099ce1f263fef0',
+    expected = {'lattice_backup.py': '06c9daa8ae3ad6f1df958cdf7c29ce1e37d80597d5f6c9d6178f41a6f1c8525e',
                 'storage.py': 'c7bc3e54dfdb95dae35022a467fa737c7c70602f333fab9b479b530fd73b4594'}
     source = tmp_path / 'development'
     source.mkdir()

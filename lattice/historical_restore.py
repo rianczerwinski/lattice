@@ -377,6 +377,10 @@ def _prove_restored_payload(snapshot_root, stage, manifest, reference, sources, 
 
 def restore_online(snapshot_root, destination, manifest, *, durable=True, limits=DEFAULT_LIMITS):
     """Serialize one destination generation; retain failure/status externally."""
+    snapshot_root = Path(snapshot_root).expanduser().resolve(strict=True)
+    destination = Path(destination).expanduser().resolve()
+    if destination == snapshot_root or destination.is_relative_to(snapshot_root):
+        raise OSError('restore destination cannot live inside its immutable snapshot')
     manifest_sha = hashlib.sha256(canonical_bytes(manifest)).hexdigest()
     work = destination.with_name('.' + destination.name + '.restore-' + manifest_sha + '.work')
     destination.parent.mkdir(parents=True, exist_ok=True)
