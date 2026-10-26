@@ -155,7 +155,6 @@ def test_unsupported_verifier_defers_before_request_or_launch(tmp_path, assembly
 
 
 def test_real_store_with_supplied_independent_verifier(lattice_env, tmp_path, monkeypatch):
-    monkeypatch.delitem(sys.modules, 'lattice.snapshot_verification', raising=False)
     root = lattice_env['config'].data_root
     path = config(tmp_path, root)
     result = operator.start(path)

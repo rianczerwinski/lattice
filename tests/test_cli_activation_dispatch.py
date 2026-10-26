@@ -81,10 +81,19 @@ def test_normal_backup_refuses_legacy_resource_flags(lattice_env, monkeypatch):
         args.handler(args)
 
 
-def test_explicit_restore_limits_without_original_source(lattice_env, tmp_path, monkeypatch):
-    from lattice import snapshot, snapshot_verification as verifier
+def test_explicit_restore_limits_without_original_source(lattice_env, tmp_path, monkeypatch, capsys):
+    import importlib
+    import lattice
+    from lattice import snapshot
+    from lattice.snapshot_index import SnapshotResourceRefusal
+    verifier = importlib.import_module('lattice.snapshot_verification')
+    # Prior operator-test teardown must leave both import paths consistent.
+    assert lattice.snapshot_verification is verifier
     provider(lattice_env, empty=True)
     saved = snapshot.create_online_snapshot(lattice_env['config'].data_root, reason='limits')
+    saved = saved.rename(tmp_path/'captured')
+    lattice_env['config'].data_root.rename(tmp_path/'offline-original')
+    assert not lattice_env['config'].data_root.exists()
     _, home = installed(tmp_path, tmp_path/'missing-original', monkeypatch)
     path=home/'operator.json'
     config=json.loads(path.read_bytes())
@@ -95,11 +104,25 @@ def test_explicit_restore_limits_without_original_source(lattice_env, tmp_path, 
     for name in ('verify_snapshot_v5','verify_historical_restore'):
         original=getattr(verifier,name)
         def check(*a,_original=original,**k):
-            seen.append(k['limits'].document_bytes)
+            seen.append(k.get('limits', verifier.ValidationLimits()).document_bytes)
             return _original(*a,**k)
         monkeypatch.setattr(verifier,name,check)
     args=cli.parser().parse_args(['restore',str(saved),'--to',str(tmp_path/'recovered'),'--operator-config',str(path),'--json'])
     assert args.handler(args)==0
+    assert seen==[20*1024*1024,20*1024*1024]
+    result = json.loads(capsys.readouterr().out)
+    assert result['validation']['restore_verified'] is True
+    assert result['artifact_id'] == json.loads((saved/'snapshot.json').read_bytes())['generated_object']['artifact_id']
+    assert (tmp_path/'recovered/acceptance/historical-restore.json').is_file()
+
+    # A real configured refusal must precede destination publication. Successful
+    # routing alone cannot establish that an explicit budget is enforced.
+    config['row_limits']['document_bytes'] = 1
+    path.write_text(json.dumps(config))
+    args.to = str(tmp_path/'over-budget')
+    with pytest.raises(SnapshotResourceRefusal, match='document exceeds byte limit'):
+        args.handler(args)
+    assert not (tmp_path/'over-budget').exists()
     assert seen==[20*1024*1024,20*1024*1024]
 
 
