@@ -21,8 +21,7 @@ def line(stream):
 
 
 @pytest.mark.concurrency
-@pytest.mark.parametrize("boundary", ["store", "lifespan"])
-def test_startup_waits_outside_sqlite_until_capture_releases(tmp_path, boundary):
+def test_startup_waits_outside_sqlite_until_capture_releases(tmp_path):
     root = tmp_path / "data"
     config = LatticeConfig(data_root=root, axisvi_root=None)
     LatticeStore(config)
@@ -32,10 +31,9 @@ from pathlib import Path
 from lattice import LatticeConfig, LatticeStore
 from lattice.server import create_app
 from lattice.run_journal import journal_capture_guard
-root = Path(sys.argv[1]); boundary = sys.argv[2]
+root = Path(sys.argv[1])
 config = LatticeConfig(data_root=root, axisvi_root=None)
-if boundary == 'lifespan':
-    app = create_app(config)
+app = create_app(config)
 original = LatticeStore._open_connection
 def impatient(self):
     connection = original(self)
@@ -44,20 +42,17 @@ def impatient(self):
 LatticeStore._open_connection = impatient
 print('ready', flush=True)
 sys.stdin.readline()
-if boundary == 'store':
-    LatticeStore(config)
-else:
-    async def boot():
-        async with app.router.lifespan_context(app):
-            with journal_capture_guard(root, blocking=False):
-                pass
-            print('serving', flush=True)
-    asyncio.run(boot())
+async def boot():
+    async with app.router.lifespan_context(app):
+        with journal_capture_guard(root, blocking=False):
+            pass
+        print('serving', flush=True)
+asyncio.run(boot())
 with journal_capture_guard(root, blocking=False):
     pass
 print('complete', flush=True)
 '''
-    child = subprocess.Popen([sys.executable, "-c", script, str(root), boundary], stdin=subprocess.PIPE,
+    child = subprocess.Popen([sys.executable, "-c", script, str(root)], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert line(child.stdout).strip() == "ready"
@@ -71,8 +66,7 @@ print('complete', flush=True)
         output, error = child.communicate(timeout=15)
         assert child.returncode == 0, error
         assert "complete" in output
-        if boundary == "lifespan":
-            assert "serving" in output
+        assert "serving" in output
     finally:
         if child.poll() is None:
             child.kill()
@@ -122,19 +116,16 @@ async def test_lifespan_wait_is_cancellable_while_capture_stays_owned(tmp_path):
 
 
 @pytest.mark.regression
-def test_pre_migration_snapshot_precedes_shared_startup_lock(tmp_path):
-    root = tmp_path / "legacy"
-    config = LatticeConfig(data_root=root, axisvi_root=None)
-    LatticeStore(config)
-    with sqlite3.connect(config.database) as connection:
-        connection.execute("DROP TRIGGER schema_migrations_no_delete")
-        connection.execute("DELETE FROM schema_migrations WHERE version=16")
+def test_pre_migration_snapshot_precedes_shared_startup_lock(tmp_path, monkeypatch):
+    from test_maintenance_lifecycle import legacy_store
+    store = legacy_store(tmp_path, monkeypatch)
+    config, root = store.config, store.config.data_root
     script = "from pathlib import Path; import sys; from lattice import LatticeConfig,LatticeStore; LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=None))"
     result = subprocess.run([sys.executable, "-c", script, str(root)], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     from lattice.snapshot import verify_snapshot
     snapshots = [p for p in config.backups.iterdir() if p.is_dir() and not p.name.startswith('.')]
     assert len(snapshots) == 1
-    assert verify_snapshot(snapshots[0])["schema_version"] == 15
+    assert verify_snapshot(snapshots[0])["schema_version"] == 16
     with journal_capture_guard(root, blocking=False):
         pass

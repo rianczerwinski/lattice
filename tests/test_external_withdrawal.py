@@ -318,6 +318,8 @@ def test_independent_verifier_rejects_rebound_lifecycle_lies(lattice_env, mutati
 
 
 def test_v16_migration_preserves_rows_history_constraints_and_old_runtime_barrier(tmp_path, monkeypatch):
+    from pathlib import Path
+    import re
     import lattice.store as module
     from lattice.config import LatticeConfig
     from lattice.contracts import ProviderRoute, AttemptState
@@ -340,6 +342,8 @@ def test_v16_migration_preserves_rows_history_constraints_and_old_runtime_barrie
         rows = [tuple(row) for row in conn.execute("SELECT * FROM external_operations ORDER BY operation_key")]
         history = [tuple(row) for row in conn.execute("SELECT * FROM events ORDER BY seq")]
         ledger = [tuple(row) for row in conn.execute("SELECT * FROM ledger_changes ORDER BY seq")]
+        integrity = [tuple(row) for row in conn.execute("SELECT * FROM append_integrity ORDER BY seq")]
+        versions = [tuple(row) for row in conn.execute("SELECT * FROM schema_migrations ORDER BY version")]
         assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 16
     # Fail inside the DDL transaction and prove rollback, before the real migration.
     original_check = module.LatticeStore._verify_current_views_against_change_ledger
@@ -355,16 +359,60 @@ def test_v16_migration_preserves_rows_history_constraints_and_old_runtime_barrie
     with old._connect() as conn:
         assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 16
         assert "withdrawn" not in conn.execute("SELECT sql FROM sqlite_master WHERE name='external_operations'").fetchone()[0]
-    # Pre-migration snapshot copying is separately owned; this test exercises the migration itself.
-    monkeypatch.setattr(module, "pre_migration_snapshot_if_needed", lambda *args, **kwargs: None)
-    migrated = LatticeStore(config)
-    restarted = LatticeStore(config)
-    with restarted._connect() as conn:
         assert [tuple(row) for row in conn.execute("SELECT * FROM external_operations ORDER BY operation_key")] == rows
         assert [tuple(row) for row in conn.execute("SELECT * FROM events ORDER BY seq")] == history
         assert [tuple(row) for row in conn.execute("SELECT * FROM ledger_changes ORDER BY seq")] == ledger
+        assert [tuple(row) for row in conn.execute("SELECT * FROM append_integrity ORDER BY seq")] == integrity
+        assert [tuple(row) for row in conn.execute("SELECT * FROM schema_migrations ORDER BY version")] == versions
+    # Pre-migration snapshot copying is separately owned; this test exercises the migration itself.
+    monkeypatch.setattr(module, "pre_migration_snapshot_if_needed", lambda *args, **kwargs: None)
+    migrated = LatticeStore(config)
+    with migrated._connect() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT * FROM external_operations ORDER BY operation_key")] == rows
+        actual_events = list(conn.execute("SELECT * FROM events ORDER BY seq"))
+        assert [tuple(row) for row in actual_events[:len(history)]] == history
+        # Migration may append exactly one qualification receipt. Original event
+        # bytes remain exact; arbitrary new history is not a permitted extension.
+        assert len(actual_events) == len(history) + 1
+        receipt = dict(actual_events[-1])
+        assert receipt['seq'] == history[-1][0] + 1
+        assert receipt['project_id'] is None
+        assert (receipt['event_type'], receipt['subject_type'], receipt['subject_id']) == (
+            'store.open-contract', 'store-schema', 'ordinary-open')
+        assert re.fullmatch(r'evt_[0-9a-f]{32}', receipt['event_id'])
+        assert re.fullmatch(r'[0-9]{8}T[0-9]{6}', receipt['occurred_at'])
+        # Derive the expected binding from the source bytes and SQLite catalog,
+        # independently of the receipt producer and its digest helpers.
+        definitions = [list(row) for row in conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name")]
+        for definition in definitions:
+            kind, name, table, sql = definition
+            if kind == 'table' and sql and sql.startswith(f'CREATE TABLE "{name}"('):
+                definition[3] = sql.replace(f'CREATE TABLE "{name}"(', f'CREATE TABLE {name}(', 1)
+        expected = {'schema_version': 17,
+            'code_sha256': hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest(),
+            'schema_sha256': hashlib.sha256(canonical_bytes(definitions)).hexdigest()}
+        assert receipt['payload_json'].encode() == canonical_bytes(expected)
+        assert receipt['payload_sha256'] == hashlib.sha256(receipt['payload_json'].encode()).hexdigest()
+        assert [tuple(row) for row in conn.execute("SELECT * FROM ledger_changes ORDER BY seq")] == ledger
+        actual_integrity = list(conn.execute("SELECT * FROM append_integrity ORDER BY seq"))
+        assert [tuple(row) for row in actual_integrity[:len(integrity)]] == integrity
+        assert len(actual_integrity) == len(integrity) + 1
+        assert (actual_integrity[-1]['stream'], actual_integrity[-1]['source_seq']) == ('event', receipt['seq'])
+        migrated._verify_integrity_chain(conn)
+        actual_versions = list(conn.execute("SELECT * FROM schema_migrations ORDER BY version"))
+        assert [tuple(row) for row in actual_versions[:len(versions)]] == versions
+        assert len(actual_versions) == len(versions) + 1
+        assert actual_versions[-1]['version'] == 17
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert len(list(conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'ledger_external_operations_%'"))) == 3
+    restarted = LatticeStore(config)
+    assert restarted.open_validation['mode'] == 'history-validated'
+    with restarted._connect() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT * FROM external_operations ORDER BY operation_key")] == rows
+        assert [tuple(row) for row in conn.execute("SELECT * FROM events ORDER BY seq")] == [tuple(row) for row in actual_events]
+        assert [tuple(row) for row in conn.execute("SELECT * FROM ledger_changes ORDER BY seq")] == ledger
+        assert [tuple(row) for row in conn.execute("SELECT * FROM append_integrity ORDER BY seq")] == [tuple(row) for row in actual_integrity]
+        assert [tuple(row) for row in conn.execute("SELECT * FROM schema_migrations ORDER BY version")] == [tuple(row) for row in actual_versions]
     with pytest.raises(OSError, match="newer than runtime"):
         pre_migration_snapshot_if_needed(config.data_root, target_schema_version=16)
     withdraw(migrated, pending)

@@ -51,7 +51,35 @@ def _claude_head(path: Path, session_id: str, workspace: str):
     return {'head_uuid':messages[-1]['uuid'],'history_sha256':sha256_bytes(canonical_bytes(messages)),'message_count':len(messages)}
 
 
-def capture_boundary(store, invocation, runtime_receipt):
+def _check_indexed_evidence(store, invocation, session):
+    """Eligibility is derived from retained streams, independently of head timing."""
+    from .observations import ObservationStore
+    with store._connect() as conn:
+        attempts = [row[0] for row in conn.execute('SELECT attempt_id FROM attempts WHERE invocation_id=?',(invocation['invocation_id'],))]
+    for attempt_id in attempts:
+        status = ObservationStore(store).index_status(attempt_id)
+        if status['state'] != 'complete':
+            raise ValueError('Native recovery requires a complete observation index; index is '+status['state']+'. Raw admitted evidence remains retained.')
+    with store._connect() as conn:
+        observations = [json.loads(row[0]) for row in conn.execute("SELECT e.payload_json FROM events e JOIN attempts a ON a.attempt_id=e.subject_id WHERE e.subject_type='attempt' AND a.invocation_id=? AND e.event_type='attempt.observation' ORDER BY e.seq", (invocation['invocation_id'],))]
+    route = invocation['route']
+    identities = {(record.get('session_id'),record.get('model')) for event in observations for record in event['records'] if record['kind']=='session'}
+    if identities != {(session,route['model'])}:
+        raise ValueError('Exposed native session/model identity is absent, ambiguous, or differs from the exact route.')
+    records = [record for event in observations for record in event['records']]
+    if any(record['kind']=='compaction' for record in records):
+        raise ValueError('Selected native boundary compacted its context.')
+    if any(record['kind']=='model' and record['model']!=route['model'] and not re.fullmatch(re.escape(route['model'])+r'-\d{8}',str(record['model'])) for record in records):
+        raise ValueError('Selected native boundary switched its model.')
+
+
+def capture_head(store, invocation, runtime_receipt):
+    """Capture timing-sensitive session facts without granting eligibility.
+
+    The fixed head is never recaptured later to make a pending boundary pass.
+    Completeness/model/compaction are checked against terminal evidence by
+    eligibility(), retaining independent qualification and head-change gates.
+    """
     route=invocation['route']
     if route['provider']!='anthropic' or route['execution_profile'] not in ('workspace-agent','native-continuation'):
         return {'eligible_evidence':False,'reason':'This route did not create qualified persistent Claude state.'}
@@ -59,29 +87,31 @@ def capture_boundary(store, invocation, runtime_receipt):
     if not isinstance(session,str) or re.fullmatch(r'[0-9a-fA-F-]{36}',session) is None:
         return {'eligible_evidence':False,'reason':'No observed native session UUID.'}
     try:
-        with store._connect() as conn:
-            observations = [json.loads(row[0]) for row in conn.execute("SELECT e.payload_json FROM events e JOIN attempts a ON a.attempt_id=e.subject_id WHERE a.invocation_id=? AND e.event_type='attempt.observation' ORDER BY e.seq", (invocation['invocation_id'],))]
-        identities = {(record.get('session_id'),record.get('model')) for event in observations for record in event['records'] if record['kind']=='session'}
-        if identities != {(session,route['model'])}:
-            raise ValueError('Exposed native session/model identity is absent, ambiguous, or differs from the exact route.')
-        records = [record for event in observations for record in event['records']]
-        if any(record['kind']=='compaction' for record in records):
-            raise ValueError('Selected native boundary compacted its context.')
-        if any(record['kind']=='model' and record['model']!=route['model'] and not re.fullmatch(re.escape(route['model'])+r'-\d{8}',str(record['model'])) for record in records):
-            raise ValueError('Selected native boundary switched its model.')
-        # Claude's local project-session layout is checked by live qualification;
-        # use only an exact observed UUID, never recursive profile copying.
         root=Path.home()/'.claude'/'projects'
         paths=list(root.glob('*/'+session+'.jsonl'))
         if len(paths)!=1 or paths[0].is_symlink():
             raise ValueError('native session path is absent or ambiguous')
         head=_claude_head(paths[0],session,route['workspace'])
         binary=Path(runtime_receipt['binary']).resolve(strict=True)
-        return {'eligible_evidence':True,'session_id':session,'path':str(paths[0].resolve()),
+        return {'eligible_evidence':False,'head_captured':True,
+                'reason':'Native eligibility awaits verification against terminal admitted evidence.',
+                'session_id':session,'path':str(paths[0].resolve()),
                 'data_root':str(store.config.data_root.resolve()),'route_sha256':route_identity(route),
                 'binary':str(binary),'binary_sha256':_digest(binary)[0],**head}
     except (OSError,ValueError,KeyError,TypeError) as error:
         return {'eligible_evidence':False,'reason':str(error)}
+
+
+def capture_boundary(store, invocation, runtime_receipt):
+    """Strict synchronous evidence check for callers requiring it immediately."""
+    evidence = capture_head(store, invocation, runtime_receipt)
+    if not evidence.get('head_captured'):
+        return evidence
+    try:
+        _check_indexed_evidence(store, invocation, evidence['session_id'])
+        return {**evidence, 'eligible_evidence':True, 'reason':'Native evidence is complete; independent qualification is still required.'}
+    except (OSError,ValueError,KeyError,TypeError) as error:
+        return {**evidence,'reason':str(error)}
 
 
 def qualification(store, route, binary_sha256, boundary):
@@ -115,6 +145,9 @@ def qualification(store, route, binary_sha256, boundary):
 
 
 def eligibility(store, invocation):
+    from .historical_restore import is_historical
+    if is_historical(store, 'invocations', invocation['invocation_id']):
+        return {'eligible': False, 'reason': 'Historical restore requires portable continuation; retained native qualifications cannot authorize it.'}
     route=invocation['route']
     attempts=invocation.get('attempts',[])
     if not attempts:
@@ -124,13 +157,18 @@ def eligibility(store, invocation):
     evidence=receipt.get('conversation_native_boundary') or {}
     def refused(reason):
         return {'eligible':False,'reason':reason}
-    if not evidence.get('eligible_evidence'):
+    if not (evidence.get('head_captured') or evidence.get('eligible_evidence')):
         return refused(evidence.get('reason','Native state was not bound at the execution boundary.'))
     if evidence['data_root']!=str(store.config.data_root.resolve()):
         return refused('Restored state requires independent native-state qualification at this data root.')
     if evidence['route_sha256']!=route_identity(route):
         return refused('Native authority or model binding changed.')
     try:
+        with store._connect() as conn:
+            active = conn.execute("SELECT 1 FROM attempts WHERE invocation_id=? AND state IN ('leased','running') LIMIT 1", (invocation['invocation_id'],)).fetchone()
+        if active:
+            return refused('Native eligibility requires terminal admitted evidence.')
+        _check_indexed_evidence(store, invocation, evidence['session_id'])
         binary=shutil.which(route['harness'])
         if binary is None or str(Path(binary).resolve())!=evidence['binary'] or _digest(Path(binary))[0]!=evidence['binary_sha256']:
             return refused('Native executable changed since the boundary.')

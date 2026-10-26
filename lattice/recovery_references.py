@@ -12,7 +12,10 @@ import hashlib
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+from .canonical import strict_json_loads
+from .snapshot_index import DEFAULT_LIMITS, InventoryLimits, SnapshotIndex, SnapshotResourceRefusal, read_bounded_document
 
 
 BLOB_PREFIXES = ("lattice:blob/", "loom:blob/")
@@ -34,38 +37,26 @@ def collect_blob_refs(value: Any, refs: set[str]) -> None:
             collect_blob_refs(child, refs)
 
 
-def _structured_blob(blobs: Path, digest: str) -> Any:
+def _structured_blob(blobs: Path, digest: str, limits: InventoryLimits = DEFAULT_LIMITS, resolver=None) -> Any:
     if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
         raise OSError(f"invalid structured Lattice blob identity: {digest}")
-    path = blobs / digest[:2] / digest
+    path = resolver(digest) if resolver else blobs / digest[:2] / digest
     if path.is_symlink() or not path.is_file():
         raise OSError(f"missing blob required by Lattice state: {digest}")
     try:
-        raw = path.read_bytes()
+        raw = read_bounded_document(path, limits)
     except FileNotFoundError as error:
         raise OSError(f"missing blob required by Lattice state: {digest}") from error
     # Hash the exact bytes we interpret, before trusting any dependency they name.
     if hashlib.sha256(raw).hexdigest() != digest:
         raise OSError(f"Lattice blob bytes do not match identity: {digest}")
     try:
-        return json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        return strict_json_loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
         raise OSError(f"structured Lattice blob is not valid JSON: {digest}") from error
 
 
-def referenced_blob_digests(connection: sqlite3.Connection, blobs: Path) -> set[str]:
-    """Enumerate recovery dependencies without opening, migrating or writing a DB.
-
-    The caller owns connection lifetime and transaction consistency. Optional
-    tables are absent in historical schemas. Both tuple and sqlite3.Row results
-    work, including on a sealed, immutable read-only database image. Opaque leaf
-    existence/hash validation remains the copying or diagnostic consumer's job.
-    """
-    refs: set[str] = set()
-    structured: set[str] = set()
-    native_proofs: set[str] = set()
-    present_tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    for table, column in (
+DIRECT_COLUMNS = (
         ("context_blocks", "content_sha256"),
         ("invocations", "compiled_prompt_sha256"),
         ("attempts", "output_sha256"),
@@ -74,14 +65,9 @@ def referenced_blob_digests(connection: sqlite3.Connection, blobs: Path) -> set[
         ("conversation_imports", "result_sha256"),
         ("workflow_transitions", "payload_sha256"),
         ("workflow_instances", "pack_definition_sha256"),
-    ):
-        if table not in present_tables:
-            continue
-        values = {str(row[0]) for row in connection.execute(f'SELECT "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL')}
-        refs.update(values)
-        if table in {"workflow_commands", "conversation_imports", "workflow_transitions"}:
-            structured.update(values)
-    for table, column in (
+)
+
+JSON_COLUMNS = (
         ("invocations", "manifest_json"),
         ("artifacts", "generated_json"),
         ("context_blocks", "transformation_json"),
@@ -98,41 +84,103 @@ def referenced_blob_digests(connection: sqlite3.Connection, blobs: Path) -> set[
         ("conversation_executions", "recovery_json"),
         ("conversation_checkpoints", "content_json"),
         ("provider_qualifications", "receipt_json"),
-    ):
-        if table not in present_tables:
-            continue
-        for row in connection.execute(f'SELECT "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL'):
-            value = json.loads(row[0])
-            collect_blob_refs(value, refs)
-            if table == "provider_qualifications" and isinstance(value, dict) and value.get("contract_version") == "ConversationRecoveryQualification/1.0":
-                evidence = value.get("evidence_refs", {})
-                if isinstance(evidence, dict):
-                    for boundary in ("completed", "interrupted"):
-                        proof_ref = evidence.get(boundary)
-                        if isinstance(proof_ref, str):
-                            collect_blob_refs(proof_ref, native_proofs)
-    if "workflow_triggers" in present_tables:
-        for row in connection.execute("SELECT result_ref FROM workflow_triggers WHERE result_ref IS NOT NULL"):
-            collect_blob_refs(row[0], refs)
-    if "run_artifacts" in present_tables:
-        for row in connection.execute("SELECT storage_locator,record_json,regeneration_json FROM run_artifacts WHERE state='present'"):
-            collect_blob_refs(row[0], refs)
-            collect_blob_refs(json.loads(row[1]), refs)
-            if row[2] is not None:
-                collect_blob_refs(json.loads(row[2]), refs)
-    for digest in sorted(structured | native_proofs):
-        value = _structured_blob(blobs, digest)
-        if digest in structured:
-            collect_blob_refs(value, refs)
-        if digest in native_proofs:
-            if not isinstance(value, dict):
-                raise OSError(f"structured Lattice native proof is not an object: {digest}")
-            for part in ("first", "continued"):
-                journal = value.get(part, {})
-                if not isinstance(journal, dict):
-                    raise OSError(f"structured Lattice native proof journal is not an object: {digest}/{part}")
-                for channel in ("request", "prompt", "stdout", "terminal", "checkpoint"):
-                    leaf_ref = journal.get(channel)
-                    if isinstance(leaf_ref, str):
-                        collect_blob_refs(leaf_ref, refs)
-    return refs
+)
+
+def _blob_refs(value: Any) -> Iterator[str]:
+    # Decoded documents are byte/structure admitted before this bounded-depth walk.
+    if isinstance(value, str):
+        for prefix in BLOB_PREFIXES:
+            if value.startswith(prefix):
+                digest = value[len(prefix):]
+                if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+                    yield digest
+                return
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _blob_refs(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _blob_refs(child)
+
+
+def _admitted_values(connection, table, column, limits, where=""):
+    # octet_length uses SQLite record metadata (Column P5=192 on the exercised
+    # runtime); CASE prevents fetching an oversized value into either adapter.
+    # CASE prevents Python's SQLite adapter from allocating an oversized value.
+    query = f'SELECT octet_length("{column}"), CASE WHEN octet_length("{column}")<=? THEN "{column}" END FROM "{table}" WHERE "{column}" IS NOT NULL {where}'
+    for size, value in connection.execute(query, (limits.document_bytes,)):
+        if size > limits.document_bytes:
+            raise SnapshotResourceRefusal(f"snapshot SQLite document exceeds byte limit: {table}.{column}")
+        yield value
+
+
+def iter_referenced_blob_digests(connection: sqlite3.Connection, blobs: Path, *,
+                                 limits: InventoryLimits = DEFAULT_LIMITS,
+                                 spool_directory: Path | None = None, blob_resolver=None) -> Iterator[str]:
+    """Bounded deduplicated closure from a caller-owned sealed SQLite connection.
+
+    Only recognized structured roots are interpreted. Exhaust before relying on
+    closure. This disposable reference spool does not modify the source database.
+    """
+    def present(table):
+        return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+    with SnapshotIndex(directory=spool_directory, limits=limits) as index:
+        db = index.connection
+        db.execute("CREATE TABLE refs(digest TEXT PRIMARY KEY, structured INTEGER DEFAULT 0, native INTEGER DEFAULT 0)")
+        def add(digest, structured=0, native=0):
+            if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise OSError("invalid recovery blob identity")
+            db.execute("INSERT INTO refs VALUES(?,?,?) ON CONFLICT(digest) DO UPDATE SET structured=max(structured,excluded.structured),native=max(native,excluded.native)", (digest, structured, native))
+        def collect(value, native=0):
+            for digest in _blob_refs(value):
+                add(digest, native=native)
+        for table, column in DIRECT_COLUMNS:
+            if present(table):
+                for value in _admitted_values(connection, table, column, limits):
+                    add(value, structured=int(table in {"workflow_commands", "conversation_imports", "workflow_transitions"}))
+        for table, column in JSON_COLUMNS:
+            if not present(table):
+                continue
+            for raw in _admitted_values(connection, table, column, limits):
+                value = strict_json_loads(raw)
+                collect(value)
+                if table == "provider_qualifications" and isinstance(value, dict) and value.get("contract_version") == "ConversationRecoveryQualification/1.0":
+                    evidence = value.get("evidence_refs", {})
+                    if isinstance(evidence, dict):
+                        for boundary in ("completed", "interrupted"):
+                            proof = evidence.get(boundary)
+                            if isinstance(proof, str):
+                                collect(proof, native=1)
+        from .historical_restore import receipt_blob_dependencies
+        for digest in receipt_blob_dependencies(connection, blobs, limits=limits, blob_resolver=blob_resolver):
+            add(digest)
+        if present("workflow_triggers"):
+            for value in _admitted_values(connection, "workflow_triggers", "result_ref", limits):
+                collect(value)
+        if present("run_artifacts"):
+            for column in ("storage_locator", "record_json", "regeneration_json"):
+                for raw in _admitted_values(connection, "run_artifacts", column, limits, "AND state='present'"):
+                    collect(raw if column == "storage_locator" else strict_json_loads(raw))
+        for digest, structured, native in db.execute("SELECT digest,structured,native FROM refs WHERE structured=1 OR native=1 ORDER BY digest"):
+            value = _structured_blob(blobs, digest, limits, blob_resolver)
+            if structured:
+                collect(value)
+            if native:
+                if not isinstance(value, dict):
+                    raise OSError(f"structured Lattice native proof is not an object: {digest}")
+                for part in ("first", "continued"):
+                    journal = value.get(part, {})
+                    if not isinstance(journal, dict):
+                        raise OSError(f"structured Lattice native proof journal is not an object: {digest}/{part}")
+                    for channel in ("request", "prompt", "stdout", "terminal", "checkpoint"):
+                        leaf = journal.get(channel)
+                        if isinstance(leaf, str):
+                            collect(leaf)
+        for row in db.execute("SELECT digest FROM refs ORDER BY digest"):
+            yield row[0]
+
+
+def referenced_blob_digests(connection: sqlite3.Connection, blobs: Path) -> set[str]:
+    """Unbounded compatibility result; online capture uses the iterator directly."""
+    return set(iter_referenced_blob_digests(connection, blobs))

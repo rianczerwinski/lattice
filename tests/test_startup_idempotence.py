@@ -66,7 +66,7 @@ def test_repeated_boot_of_current_schema_appends_nothing(tmp_path, monkeypatch):
 
 @pytest.mark.regression
 def test_backfill_still_resolves_once_and_then_stays_quiet(tmp_path, monkeypatch):
-    """Behaviour preserved: a resolvable row is backfilled on the next boot, exactly once."""
+    """Explicit startup reconciliation resolves a row once; ordinary opening stays read-only."""
     config = LatticeConfig(data_root=tmp_path / "data", axisvi_root=None)
     store = LatticeStore(config)
     project = store.create_project(ProjectCreate(title="Resolvable", purpose="", workflow_pack="quaternary"))
@@ -83,7 +83,9 @@ def test_backfill_still_resolves_once_and_then_stays_quiet(tmp_path, monkeypatch
     assert entry_seq is not None
 
     before = heads(config)
-    LatticeStore(config)
+    reopened = LatticeStore(config)
+    assert heads(config) == before, 'ordinary open must not repair application rows'
+    reopened.reconcile_workflow_instances({'quaternary': 'initial'})
     with closing(sqlite3.connect(config.database)) as connection, connection:
         row = connection.execute(
             "SELECT current_blackboard_block_id,state_entry_seq FROM workflow_instances WHERE project_id=?", (project["project_id"],)
@@ -96,7 +98,8 @@ def test_backfill_still_resolves_once_and_then_stays_quiet(tmp_path, monkeypatch
 
     quiet = heads(config)
     LatticeStore(config)
-    assert heads(config) == quiet, "once resolved, further boots append nothing"
+    reopened.reconcile_workflow_instances({'quaternary': 'initial'})
+    assert heads(config) == quiet, "once resolved, further opening/reconciliation appends nothing"
 
 
 @pytest.mark.regression

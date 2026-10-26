@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -747,14 +748,30 @@ def test_negative_control_rebuild_rejects_active_durable_work(lattice_env, tmp_p
     lattice_env["store"].finish_attempt(attempt["attempt_id"], state=AttemptState.interrupted, error_text="test cleanup")
 
 
+@contextmanager
+def suspended_integrity_fixture_trigger(conn, name):
+    """Plant one row fault while restoring the exact qualified schema."""
+    schema = LatticeStore._schema_digest(conn)
+    definition = conn.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?", (name,)).fetchone()[0]
+    conn.execute(f'DROP TRIGGER "{name}"')
+    try:
+        yield
+    finally:
+        conn.execute(definition)
+    assert conn.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?", (name,)).fetchone()[0] == definition
+    assert LatticeStore._schema_digest(conn) == schema
+
+
 @pytest.mark.oracle
 def test_negative_control_missing_change_cannot_reproduce_state_digest(lattice_env, tmp_path) -> None:
     completed_invocation(lattice_env, "must be journaled", "terminal value")
     with sqlite3.connect(lattice_env["config"].database) as conn:
-        conn.execute("DROP TRIGGER ledger_changes_no_delete")
-        conn.execute("DELETE FROM ledger_changes WHERE seq=(SELECT MAX(seq) FROM ledger_changes)")
+        with suspended_integrity_fixture_trigger(conn, "ledger_changes_no_delete"):
+            assert conn.execute("DELETE FROM ledger_changes WHERE seq=(SELECT MAX(seq) FROM ledger_changes)").rowcount == 1
     destination = tmp_path / "truncated" / "lattice.sqlite3"
 
+    with pytest.raises(OSError, match="append history failed source coverage"):
+        lattice_env["store"].state_digest()
     with pytest.raises(OSError, match="append history failed source coverage"):
         lattice_env["store"].rebuild_database(destination)
     assert not destination.parent.exists()
@@ -764,21 +781,29 @@ def test_negative_control_missing_change_cannot_reproduce_state_digest(lattice_e
 def test_negative_control_missing_historical_event_cannot_reproduce_state_digest(lattice_env, tmp_path) -> None:
     completed_invocation(lattice_env, "event must survive", "terminal value")
     with sqlite3.connect(lattice_env["config"].database) as conn:
-        conn.execute("DROP TRIGGER events_no_delete")
-        conn.execute("DELETE FROM events WHERE event_type='invocation.imported'")
+        with suspended_integrity_fixture_trigger(conn, "events_no_delete"):
+            assert conn.execute("DELETE FROM events WHERE event_type='invocation.imported'").rowcount == 1
     destination = tmp_path / "truncated-event" / "lattice.sqlite3"
 
+    with pytest.raises(OSError, match="append history failed source coverage"):
+        lattice_env["store"].state_digest()
     with pytest.raises(OSError, match="append history failed source coverage"):
         lattice_env["store"].rebuild_database(destination)
     assert not destination.parent.exists()
 
 
 @pytest.mark.oracle
-def test_negative_control_current_view_cannot_diverge_from_append_history(lattice_env) -> None:
+@pytest.mark.parametrize("source_changed", [False, True], ids=["ordinary-open", "changed-source"])
+def test_negative_control_current_view_cannot_diverge_from_append_history(lattice_env, monkeypatch, source_changed) -> None:
     with sqlite3.connect(lattice_env["config"].database) as conn:
-        conn.execute("DROP TRIGGER ledger_projects_update")
-        conn.execute("UPDATE projects SET title='unrecorded mutation' WHERE project_id=?", (lattice_env["project"]["project_id"],))
+        with suspended_integrity_fixture_trigger(conn, "ledger_projects_update"):
+            assert conn.execute("UPDATE projects SET title='unrecorded mutation' WHERE project_id=?", (lattice_env["project"]["project_id"],)).rowcount == 1
 
+    with lattice_env["store"]._connect() as conn:
+        with pytest.raises(OSError, match="current view diverges"):
+            lattice_env["store"]._verify_current_views_against_change_ledger(conn)
+    if source_changed:
+        monkeypatch.setattr(LatticeStore, "_open_code_digest", staticmethod(lambda: "changed-source-fixture"))
     with pytest.raises(OSError, match="current view diverges"):
         LatticeStore(lattice_env["config"])
 
@@ -797,12 +822,17 @@ def test_compound_primary_identity_survives_canonical_json_key_order(lattice_env
 
 
 @pytest.mark.regression
-def test_negative_control_startup_does_not_normalize_a_missing_integrity_record(lattice_env) -> None:
+@pytest.mark.parametrize("source_changed", [False, True], ids=["ordinary-open", "changed-source"])
+def test_negative_control_startup_does_not_normalize_a_missing_integrity_record(lattice_env, monkeypatch, source_changed) -> None:
     completed_invocation(lattice_env, "chain record", "must remain detectable")
     with sqlite3.connect(lattice_env["config"].database) as conn:
-        conn.execute("DROP TRIGGER append_integrity_no_delete")
-        conn.execute("DELETE FROM append_integrity WHERE seq=(SELECT MAX(seq) FROM append_integrity)")
+        with suspended_integrity_fixture_trigger(conn, "append_integrity_no_delete"):
+            assert conn.execute("DELETE FROM append_integrity WHERE seq=(SELECT MAX(seq) FROM append_integrity)").rowcount == 1
 
+    with pytest.raises(OSError, match="append history failed source coverage"):
+        lattice_env["store"].state_digest()
+    if source_changed:
+        monkeypatch.setattr(LatticeStore, "_open_code_digest", staticmethod(lambda: "changed-source-fixture"))
     with pytest.raises(OSError, match="append history failed source coverage"):
         LatticeStore(lattice_env["config"])
 

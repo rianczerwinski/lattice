@@ -230,7 +230,7 @@ async def test_process_failure_keeps_its_cause(approval_env, monkeypatch, tmp_pa
 @pytest.mark.regression
 @pytest.mark.parametrize("fault", ["journal", "input-limit"])
 async def test_permission_response_write_failure_is_not_operator_cancellation(approval_env, monkeypatch, tmp_path, fault):
-    from lattice.execution import sdk_transport
+    from lattice.execution import sdk_transport, provider_evidence
     attempt, approval, _, kwargs = prepare(approval_env, monkeypatch, tmp_path)
     task = asyncio.create_task(asyncio.to_thread(adapters.invoke_subscription, profile(), **kwargs))
     try:
@@ -238,7 +238,7 @@ async def test_permission_response_write_failure_is_not_operator_cancellation(ap
         if fault == "journal":
             def broken_write(*args, **kwargs):
                 raise OSError("planted permission response journal failure")
-            monkeypatch.setattr(sdk_transport, "write_all", broken_write)
+            monkeypatch.setattr(provider_evidence, "write_all", broken_write)
         else:
             original_write = sdk_transport.GuardedSDKTransport.write
             async def cap_before_response(wire, data):

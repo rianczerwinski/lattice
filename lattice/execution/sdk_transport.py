@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
-import os
 from pathlib import Path
 import queue
 import subprocess
@@ -19,8 +18,9 @@ from typing import Any
 from claude_agent_sdk import Transport
 
 from ..canonical import strict_json_loads
-from .journal import write_all, write_new_file
-from .process import MAX_MODEL_OUTPUT_BYTES, MAX_PROCESS_INPUT_BYTES, ProcessCancelled, ProcessInputLimit, run_bounded
+from .journal import write_new_file
+from .process import MAX_MODEL_OUTPUT_BYTES, MAX_PROCESS_INPUT_BYTES, OwnerStoppedProcess, ProcessCancelled, ProcessInputLimit, run_bounded
+from .provider_evidence import append_input
 
 
 class GuardedSDKTransport(Transport):
@@ -30,6 +30,7 @@ class GuardedSDKTransport(Transport):
         self, command: list[str], *, cwd: Path, env: Mapping[str, str],
         journal_root: Path, timeout: float, cancel_event: threading.Event,
         on_chunk: Callable[[str, bytes], None] | None = None,
+        on_input_admitted: Callable[[int, bytes], None] | None = None,
         max_input_bytes: int = MAX_PROCESS_INPUT_BYTES,
         max_output_bytes: int = MAX_MODEL_OUTPUT_BYTES,
     ) -> None:
@@ -39,7 +40,10 @@ class GuardedSDKTransport(Transport):
         self.root = journal_root
         self.timeout = timeout
         self.cancel = cancel_event
+        self._process_stop = threading.Event()
+
         self.on_chunk = on_chunk
+        self.on_input_admitted = on_input_admitted
         self.max_input_bytes = max_input_bytes
         self.max_output_bytes = max_output_bytes
         # Limit entry overhead as well as bytes. Reserve one slot for EOF so
@@ -48,6 +52,8 @@ class GuardedSDKTransport(Transport):
         self._write_lock = asyncio.Lock()
         self._received: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
+        self._worker: threading.Thread | None = None
+        self._worker_finished = threading.Event()
         self._input_closed = False
         self._accepted_bytes = 0
         self.result: subprocess.CompletedProcess[str] | None = None
@@ -79,17 +85,29 @@ class GuardedSDKTransport(Transport):
                     self.command, timeout=self.timeout, input_messages=self._inputs,
                     cwd=self.cwd, env=self.env, stdout_journal=self.root / "stdout.log",
                     stderr_journal=self.root / "stderr.log", cancel_event=self.cancel,
+                    owner_stop_event=self._process_stop,
                     on_chunk=observe, max_input_bytes=self.max_input_bytes,
                     max_output_bytes=self.max_output_bytes,
                 )
-                if self.result.returncode:
+                if self.result.returncode and not isinstance(self.result, OwnerStoppedProcess):
                     raise subprocess.CalledProcessError(self.result.returncode, self.command)
             except BaseException as error:
                 self.failure = error
             finally:
-                loop.call_soon_threadsafe(self._received.put_nowait, None)
+                try:
+                    loop.call_soon_threadsafe(self._received.put_nowait, None)
+                finally:
+                    self._worker_finished.set()
 
-        self._task = asyncio.create_task(asyncio.to_thread(run))
+        async def wait_worker():
+            while not self._worker_finished.is_set():
+                await asyncio.sleep(0.01)
+
+        # The real thread has its own completion identity; cancelling the
+        # asyncio waiter must never make an active admission look finished.
+        self._worker = threading.Thread(target=run, name='lattice-sdk-process')
+        self._worker.start()
+        self._task = asyncio.create_task(wait_worker())
 
     async def write(self, data: str) -> None:
         self._require_ready()
@@ -113,17 +131,12 @@ class GuardedSDKTransport(Transport):
             # No await between durable acceptance and enqueue: journal order
             # equals FIFO order, including callbacks waiting under backpressure.
             try:
-                descriptor = os.open(self.root / "stdin.accepted.log", os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
-                try:
-                    write_all(descriptor, raw)
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+                append_input(self.root, self._accepted_bytes, raw, self.on_input_admitted)
+                self._accepted_bytes += len(raw)
+                self._inputs.put_nowait(raw)
             except BaseException as error:
                 self._fail_boundary(error)
                 raise
-            self._accepted_bytes += len(raw)
-            self._inputs.put_nowait(raw)
 
     async def read_messages(self) -> AsyncIterator[dict[str, Any]]:
         pending = bytearray()
@@ -165,12 +178,33 @@ class GuardedSDKTransport(Transport):
                 # existing process runner owns group teardown and its bounds.
                 await asyncio.wait_for(asyncio.shield(self._task), timeout=2)
             except TimeoutError:
-                self.cancel.set()
-                await asyncio.wait_for(asyncio.shield(self._task), timeout=8)
+                self.stop_worker()
+                await asyncio.shield(self._task)
         finally:
             # SDK's AnyIO shield cannot prevent raw asyncio cancellation.
             # The process thread observes this signal even if close is cut off.
-            self.cancel.set()
+            self.stop_worker()
+            # Cancelling an asyncio waiter cannot stop the process worker's
+            # in-flight commit. Join it before the SDK caller can terminalize.
+            # This intentionally inherits the storage/OS stall proof limit.
+            interrupted = None
+            while (not self._worker_finished.is_set() if self._worker is not None else not self._task.done()):
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError as error:
+                    interrupted = error
+            self.join_worker()
+            if interrupted is not None:
+                raise interrupted
+
+    def stop_worker(self) -> None:
+        """End transport production without inventing an operator cancellation."""
+        self._process_stop.set()
+
+    def join_worker(self) -> None:
+        """Synchronous runner boundary, independent of asyncio task state."""
+        if self._worker is not None:
+            self._worker.join()
 
     def is_ready(self) -> bool:
         return self._task is not None and not self._task.done() and not self._input_closed and not self.cancel.is_set()

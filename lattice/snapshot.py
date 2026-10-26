@@ -18,7 +18,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .canonical import canonical_bytes, generated_object, sha256_bytes, stamp, strict_json_loads, validate_generated_object_envelope
 from .durability import sync_directory as _sync_directory
@@ -26,6 +26,7 @@ from .durability import sync_file as _sync_file
 from .durability import sync_tree_directories as _sync_tree_directories
 from .durability import sync_volume as _sync_volume
 from .run_journal import DURABLE_RUNS_DIRECTORY, journal_capture_guard
+from .snapshot_index import DEFAULT_LIMITS, InventoryLimits, SnapshotIndex, SnapshotResourceRefusal, checked_item, read_bounded_document, check_resources, current_resources, resource_file, job_connect
 
 
 SNAPSHOT_MANIFEST = "snapshot.json"
@@ -37,11 +38,13 @@ SNAPSHOT_CONTENT_FILES = (SNAPSHOT_DATABASE, "operator-token")
 
 
 def _sha256_file(path: Path) -> tuple[str, int]:
+    check_resources()
     before = path.stat()
     digest = hashlib.sha256()
     byte_count = 0
     with path.open("rb") as handle:
         while chunk := handle.read(1024 * 1024):
+            check_resources()
             digest.update(chunk)
             byte_count += len(chunk)
     after = path.stat()
@@ -87,7 +90,9 @@ def _copy_regular(source: Path, destination: Path, *, durable: bool = True, prov
     cloned = _try_clone_regular(source, destination)
     if not cloned:
         with source.open("rb") as input_handle, destination.open("xb") as output_handle:
-            shutil.copyfileobj(input_handle, output_handle, length=1024 * 1024)
+            while chunk := input_handle.read(1024 * 1024):
+                check_resources()
+                output_handle.write(chunk)
             output_handle.flush()
             if durable:
                 _sync_file(output_handle.fileno())
@@ -110,15 +115,14 @@ def copy_exact_tree(source: Path, destination: Path, *, capture=None, deferred_b
     if source.is_symlink():
         raise OSError(f"snapshot source directory is a symlink: {source}")
     destination.mkdir(parents=True, exist_ok=capture is not None, mode=0o700)
-    for child in sorted(source.rglob("*")):
-        if child.is_symlink():
-            raise OSError(f"snapshot source contains a symlink: {child}")
-        relative = child.relative_to(source)
-        target = destination / relative
-        if child.is_dir():
-            target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        elif child.is_file():
-            if (deferred_blobs is not None and len(relative.parts) == 2
+    with SnapshotIndex() as index:
+        for relative_name, kind in index.walk(source, ordered=True):
+            relative = Path(relative_name)
+            child = source / relative
+            target = destination / relative
+            if kind == "directory":
+                target.mkdir(parents=True, exist_ok=True, mode=0o700)
+            elif (deferred_blobs is not None and len(relative.parts) == 2
                     and len(child.name) == 64 and all(c in "0123456789abcdef" for c in child.name)
                     and relative.parts[0] == child.name[:2]):
                 deferred_blobs.append((child, target))
@@ -126,8 +130,6 @@ def copy_exact_tree(source: Path, destination: Path, *, capture=None, deferred_b
                 _copy_regular(child, target)
             else:
                 capture.copy(child, target)
-        else:
-            raise OSError(f"snapshot source contains an unsupported filesystem object: {child}")
 
 
 class _CaptureProgress:
@@ -229,7 +231,7 @@ class _CaptureProgress:
         if time.monotonic() - self.last_checkpoint >= 1:
             self.checkpoint()
 
-    def prove_staged(self, inventory: list[dict[str, Any]]) -> None:
+    def prove_staged(self, inventory: Iterable[dict[str, Any]]) -> None:
         """Every captured file's staged bytes must equal the source digest taken under the guard.
 
         The inventory pass already hashes each staged file outside the lock; this
@@ -250,84 +252,135 @@ class _CaptureProgress:
             raise OSError("snapshot staged bytes disagree with the locked source: missing file")
 
 
-def _snapshot_files(root: Path) -> list[Path]:
+def iter_snapshot_files(root: Path, *, limits: InventoryLimits = DEFAULT_LIMITS, ordered: bool = False) -> Iterator[Path]:
+    """Bounded retained-tree census; rejects symlinks and special objects."""
     metadata = {SNAPSHOT_MANIFEST, SNAPSHOT_INVENTORY}
-    return sorted(path for path in root.rglob("*") if path.is_file() and path.relative_to(root).as_posix() not in metadata)
+    with SnapshotIndex(limits=limits) as index:
+        for relative, kind in index.walk(root, ordered=ordered):
+            if kind == "file" and relative not in metadata:
+                yield root / relative
+
+
+def _snapshot_files(root: Path) -> list[Path]:
+    """Unbounded compatibility wrapper; prefer iter_snapshot_files."""
+    return list(iter_snapshot_files(root, ordered=True))
+
+
+def iter_inventory(root: Path, *, limits: InventoryLimits = DEFAULT_LIMITS) -> Iterator[dict[str, Any]]:
+    """Hash retained files in legacy order using a disk-backed sort."""
+    for path in iter_snapshot_files(root, limits=limits, ordered=True):
+        digest, byte_count = _sha256_file(path)
+        yield {"path": path.relative_to(root).as_posix(), "sha256": digest, "byte_count": byte_count, "mode": stat.S_IMODE(path.stat().st_mode)}
 
 
 def _inventory(root: Path) -> list[dict[str, Any]]:
-    items = []
-    for path in _snapshot_files(root):
-        if path.is_symlink():
-            raise OSError(f"snapshot contains a symlink: {path}")
-        digest, byte_count = _sha256_file(path)
-        items.append({"path": path.relative_to(root).as_posix(), "sha256": digest, "byte_count": byte_count, "mode": stat.S_IMODE(path.stat().st_mode)})
-    return items
+    """Unbounded compatibility wrapper; capture still requires this list."""
+    return list(iter_inventory(root))
 
 
-def _write_inventory(root: Path, items: list[dict[str, Any]]) -> dict[str, Any]:
-    """Keep large file inventories canonical without one oversized JSON tree."""
-
+def _write_inventory(root: Path, items: Iterable[dict[str, Any]], *, limits: InventoryLimits = DEFAULT_LIMITS) -> dict[str, Any]:
+    """Write canonical bounded rows; accepts a streaming producer."""
     path = root / SNAPSHOT_INVENTORY
     digest = hashlib.sha256()
     byte_count = 0
-    with path.open("xb") as handle:
+    item_count = 0
+    with resource_file(path), path.open("xb") as handle:
         os.chmod(path, 0o600)
         for item in items:
+            check_resources()
+            checked_item(item, limits)
             row = canonical_bytes(item) + b"\n"
+            if len(row) > limits.row_bytes:
+                raise SnapshotResourceRefusal("snapshot inventory row exceeds byte limit")
             handle.write(row)
             digest.update(row)
             byte_count += len(row)
+            item_count += 1
         handle.flush()
         _sync_file(handle.fileno())
-    return {"path": SNAPSHOT_INVENTORY, "encoding": "canonical-jsonl-v1", "sha256": digest.hexdigest(), "byte_count": byte_count, "item_count": len(items)}
+    return {"path": SNAPSHOT_INVENTORY, "encoding": "canonical-jsonl-v1", "sha256": digest.hexdigest(), "byte_count": byte_count, "item_count": item_count}
 
 
-def _read_inventory(snapshot_root: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
+def iter_snapshot_inventory(snapshot_root: Path, manifest: dict[str, Any] | None = None, *, limits: InventoryLimits = DEFAULT_LIMITS) -> Iterator[dict[str, Any]]:
+    """Stream validated unique rows; exhaust before trusting stream descriptors.
+
+    Backup/1–3 retain their inline-array format and bounded document admission.
+    Duplicate detection uses disposable disk state, never a Python path set.
+    """
+    with SnapshotIndex(limits=limits) as index:
+        for item in _iter_inventory_rows(snapshot_root, manifest, limits=limits):
+            index.add("declared", item)
+            yield item
+
+
+def _iter_inventory_rows(snapshot_root: Path, manifest: dict[str, Any] | None = None, *, limits: InventoryLimits = DEFAULT_LIMITS) -> Iterator[dict[str, Any]]:
+    """Iterate Backup/1–4 rows with bounded reads and exact stream checks.
+
+    Exhaust the iterator before trusting its descriptor hash/count. Legacy
+    Backup/1–3 arrays are already materialized by their manifest format and are
+    subject to the document byte limit when loaded here.
+    """
+    if manifest is None:
+        manifest = strict_json_loads(read_bounded_document(snapshot_root / SNAPSHOT_MANIFEST, limits))
+    if not isinstance(manifest, dict):
+        raise OSError("Lattice snapshot manifest is malformed")
+    if manifest.get("contract_version") not in {"LatticeBackup/1.0", "LatticeBackup/2.0", "LatticeBackup/3.0", "LatticeBackup/4.0", "LatticeBackup/5.0"}:
+        raise OSError("Lattice snapshot inventory uses an unsupported backup format")
     value = manifest.get("inventory")
-    if manifest.get("contract_version") != "LatticeBackup/4.0":
+    if manifest.get("contract_version") not in {"LatticeBackup/4.0", "LatticeBackup/5.0"}:
         if not isinstance(value, list) or not value:
             raise OSError("Lattice snapshot inventory is missing")
-        return value
+        for item in value:
+            yield checked_item(item, limits)
+        return
     required = {"path", "encoding", "sha256", "byte_count", "item_count"}
     if (
-        not isinstance(value, dict)
-        or set(value) != required
+        not isinstance(value, dict) or set(value) != required
         or value.get("path") != SNAPSHOT_INVENTORY
         or value.get("encoding") != "canonical-jsonl-v1"
-        or not isinstance(value.get("sha256"), str)
-        or len(value["sha256"]) != 64
-        or not isinstance(value.get("byte_count"), int)
-        or value["byte_count"] <= 0
-        or not isinstance(value.get("item_count"), int)
-        or value["item_count"] <= 0
+        or not isinstance(value.get("sha256"), str) or len(value["sha256"]) != 64
+        or any(c not in "0123456789abcdef" for c in value["sha256"])
+        or type(value.get("byte_count")) is not int or value["byte_count"] <= 0
+        or type(value.get("item_count")) is not int or value["item_count"] <= 0
     ):
         raise OSError("Lattice snapshot inventory descriptor is malformed")
     path = snapshot_root / SNAPSHOT_INVENTORY
-    try:
-        resolved = path.resolve(strict=True)
-    except FileNotFoundError as error:
-        raise OSError("Lattice snapshot inventory stream is missing") from error
-    if snapshot_root not in resolved.parents or path.is_symlink() or not path.is_file():
-        raise OSError("Lattice snapshot inventory stream escaped its root")
-    digest, byte_count = _sha256_file(path)
-    if digest != value["sha256"] or byte_count != value["byte_count"]:
-        raise OSError("Lattice snapshot inventory stream disagrees with its descriptor")
-    items = []
+    if path.is_symlink() or not path.is_file():
+        raise OSError("Lattice snapshot inventory stream is missing or escaped its root")
+    digest = hashlib.sha256()
+    byte_count = 0
+    item_count = 0
     with path.open("rb") as handle:
-        for raw in handle:
+        if os.fstat(handle.fileno()).st_size != value["byte_count"]:
+            raise OSError("Lattice snapshot inventory stream disagrees with its descriptor")
+        while raw := handle.readline(limits.row_bytes + 1):
+            check_resources()
+            if len(raw) > limits.row_bytes:
+                raise SnapshotResourceRefusal("snapshot inventory row exceeds byte limit")
             if not raw.endswith(b"\n"):
                 raise OSError("Lattice snapshot inventory stream has an unterminated row")
+            digest.update(raw)
+            byte_count += len(raw)
+            item_count += 1
+            if byte_count > value["byte_count"] or item_count > value["item_count"]:
+                raise OSError("Lattice snapshot inventory stream disagrees with its descriptor")
             try:
                 item = strict_json_loads(raw[:-1])
-            except ValueError as error:
+                encoded = canonical_bytes(item) + b"\n"
+            except (ValueError, UnicodeError) as error:
                 raise OSError("Lattice snapshot inventory stream contains invalid canonical JSON") from error
-            if canonical_bytes(item) + b"\n" != raw:
+            if encoded != raw:
                 raise OSError("Lattice snapshot inventory stream contains a noncanonical row")
-            items.append(item)
-    if len(items) != value["item_count"]:
+            yield checked_item(item, limits)
+    if byte_count != value["byte_count"] or digest.hexdigest() != value["sha256"]:
+        raise OSError("Lattice snapshot inventory stream disagrees with its descriptor")
+    if item_count != value["item_count"]:
         raise OSError("Lattice snapshot inventory stream item count differs")
-    return items
+
+
+def _read_inventory(snapshot_root: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Unbounded compatibility wrapper; prefer iter_snapshot_inventory."""
+    return list(iter_snapshot_inventory(snapshot_root, manifest))
 
 
 def _active_work(connection: sqlite3.Connection) -> dict[str, int]:
@@ -421,9 +474,10 @@ def _decompress_database(source: Path, destination: Path, descriptor: dict[str, 
         raise OSError("compressed snapshot database identity is malformed")
     digest = hashlib.sha256()
     byte_count = 0
-    with gzip.open(source, "rb") as input_handle, destination.open("xb") as output_handle:
+    with resource_file(destination), gzip.open(source, "rb") as input_handle, destination.open("xb") as output_handle:
         os.chmod(destination, 0o600)
         while chunk := input_handle.read(1024 * 1024):
+            check_resources()
             byte_count += len(chunk)
             if byte_count > expected_bytes:
                 raise OSError("compressed snapshot database exceeds its declared size")
@@ -448,25 +502,27 @@ def materialized_snapshot_database(snapshot_root: Path, manifest: dict[str, Any]
     if manifest.get("contract_version") not in {"LatticeBackup/3.0", "LatticeBackup/4.0"}:
         inventory = manifest.get("inventory", [])
         declared = {item["path"] for item in inventory} if isinstance(inventory, list) else set()
-        with tempfile.TemporaryDirectory(prefix="lattice-snapshot-database-") as temporary_root:
+        with tempfile.TemporaryDirectory(prefix="lattice-snapshot-database-", dir=current_resources().directory if current_resources() else None) as temporary_root:
             database = Path(temporary_root) / SNAPSHOT_DATABASE
-            _copy_regular(snapshot_root / SNAPSHOT_DATABASE, database, durable=False)
-            for suffix in ("-wal", "-shm", "-journal"):
-                name = SNAPSHOT_DATABASE + suffix
-                source = snapshot_root / name
-                if name in declared:
-                    _copy_regular(source, database.with_name(name), durable=False)
-                elif source.exists() or source.is_symlink():
-                    raise OSError(f"snapshot has an undeclared database sidecar: {name}")
-            yield database
+            with resource_file(database, sqlite=True):
+                _copy_regular(snapshot_root / SNAPSHOT_DATABASE, database, durable=False)
+                for suffix in ("-wal", "-shm", "-journal"):
+                    name = SNAPSHOT_DATABASE + suffix
+                    source = snapshot_root / name
+                    if name in declared:
+                        _copy_regular(source, database.with_name(name), durable=False)
+                    elif source.exists() or source.is_symlink():
+                        raise OSError(f"snapshot has an undeclared database sidecar: {name}")
+                yield database
         return
     descriptor = manifest.get("database")
     if not isinstance(descriptor, dict) or set(descriptor) != {"path", "encoding", "sha256", "byte_count"} or descriptor.get("path") != COMPRESSED_SNAPSHOT_DATABASE or descriptor.get("encoding") != "gzip":
         raise OSError("compressed snapshot database descriptor is malformed")
-    with tempfile.TemporaryDirectory(prefix="lattice-snapshot-database-") as temporary_root:
+    with tempfile.TemporaryDirectory(prefix="lattice-snapshot-database-", dir=current_resources().directory if current_resources() else None) as temporary_root:
         database = Path(temporary_root) / SNAPSHOT_DATABASE
-        _decompress_database(snapshot_root / COMPRESSED_SNAPSHOT_DATABASE, database, descriptor)
-        yield database
+        with resource_file(database, sqlite=True):
+            _decompress_database(snapshot_root / COMPRESSED_SNAPSHOT_DATABASE, database, descriptor)
+            yield database
 
 
 def create_snapshot(
@@ -536,9 +592,10 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
         known = {*SNAPSHOT_CONTENT_ROOTS, *SNAPSHOT_CONTENT_FILES, COMPRESSED_SNAPSHOT_DATABASE, SNAPSHOT_INVENTORY, SNAPSHOT_MANIFEST,
                  ".capture-database", ".capture-database-journal", ".capture-database-wal", ".capture-database-shm",
                  "lattice.sqlite3-wal", "lattice.sqlite3-shm"}
-        for path in staging.rglob("*"):
-            if path.is_symlink() or path.relative_to(staging).parts[0] not in known:
-                raise OSError(f"unrecognized or redirected resumed snapshot entry: {path}")
+        with SnapshotIndex() as census:
+            for relative, _kind in census.walk(staging):
+                if relative.split("/", 1)[0] not in known:
+                    raise OSError(f"unrecognized or redirected resumed snapshot entry: {relative}")
     else:
         staging = Path(tempfile.mkdtemp(prefix=".lattice-snapshot-", dir=backup_root))
     os.chmod(staging, 0o700)
@@ -554,13 +611,17 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
             for name in (".capture-database", ".capture-database-journal", ".capture-database-wal", ".capture-database-shm", "lattice.sqlite3-wal", "lattice.sqlite3-shm", COMPRESSED_SNAPSHOT_DATABASE, SNAPSHOT_INVENTORY, SNAPSHOT_MANIFEST):
                 (staging / name).unlink(missing_ok=True)
             total = sum((data_root / name).is_file() for name in SNAPSHOT_CONTENT_FILES[1:])
-            total += sum(len(files) for name in SNAPSHOT_CONTENT_ROOTS for _, _, files in os.walk(data_root / name))
+            with SnapshotIndex() as census:
+                for name in SNAPSHOT_CONTENT_ROOTS:
+                    source = data_root / name
+                    if source.exists() or source.is_symlink():
+                        total += sum(kind == "file" for _, kind in census.walk(source))
             progress.checkpoint(total_files=total, active=SNAPSHOT_DATABASE)
             _backup_database(database, staging / ".capture-database")
             os.replace(staging / ".capture-database", staging / SNAPSHOT_DATABASE)
-            for path in staging.rglob("*"):
+            for path in iter_snapshot_files(staging):
                 relative = path.relative_to(staging)
-                if path.is_file() and relative.parts[0] in {*SNAPSHOT_CONTENT_ROOTS, *SNAPSHOT_CONTENT_FILES[1:]} and not (data_root / relative).exists():
+                if relative.parts[0] in {*SNAPSHOT_CONTENT_ROOTS, *SNAPSHOT_CONTENT_FILES[1:]} and not (data_root / relative).exists():
                     path.unlink()
             for name in SNAPSHOT_CONTENT_FILES[1:]:
                 source = data_root / name
@@ -650,12 +711,23 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
         raise
 
 
-def verify_snapshot(snapshot_root: Path) -> dict[str, Any]:
+def verify_snapshot(snapshot_root: Path, *, materialize_inventory: bool = True, limits: InventoryLimits = DEFAULT_LIMITS) -> dict[str, Any]:
+    """Verify via bounded spool joins; default result preserves the legacy list.
+
+    Pass materialize_inventory=False for bounded Backup/4 verification and the
+    original descriptor result. Backup/1–3 manifests contain inline arrays.
+    """
     snapshot_root = snapshot_root.expanduser().resolve(strict=True)
     manifest_path = snapshot_root / SNAPSHOT_MANIFEST
-    raw = manifest_path.read_bytes()
+    raw = read_bounded_document(manifest_path, limits)
     manifest = strict_json_loads(raw)
     contract_version = manifest.get("contract_version") if isinstance(manifest, dict) else None
+    if contract_version == "LatticeBackup/5.0":
+        from .snapshot_capture import verify_online_snapshot
+        result = verify_online_snapshot(snapshot_root, manifest, limits=limits)
+        # Backup/5 is descriptor-returning even for legacy default callers.
+        # Restore/startup receipts require a separately qualified consumer.
+        return result
     if not isinstance(manifest, dict) or canonical_bytes(manifest) != raw or contract_version not in {"LatticeBackup/1.0", "LatticeBackup/2.0", "LatticeBackup/3.0", "LatticeBackup/4.0"}:
         raise OSError("Lattice snapshot manifest is not exact canonical supported LatticeBackup JSON")
     envelope = manifest.get("generated_object")
@@ -678,37 +750,29 @@ def verify_snapshot(snapshot_root: Path) -> dict[str, Any]:
     expected_source_keys = {"ref", "revision", "sha256"} if contract_version in {"LatticeBackup/2.0", "LatticeBackup/3.0", "LatticeBackup/4.0"} else {"ref", "revision"}
     if not isinstance(sources, list) or len(sources) != 1 or not isinstance(sources[0], dict) or set(sources[0]) != expected_source_keys or sources[0].get("sha256") is not None or not isinstance(sources[0].get("revision"), str) or not sources[0]["revision"]:
         raise OSError("Lattice snapshot generated-object source is malformed")
-    inventory = _read_inventory(snapshot_root, manifest)
-    declared: dict[str, dict[str, Any]] = {}
-    for item in inventory:
-        if not isinstance(item, dict) or set(item) != {"path", "sha256", "byte_count", "mode"} or not isinstance(item["path"], str) or item["path"] in declared:
-            raise OSError("Lattice snapshot inventory is malformed")
-        path = snapshot_root / item["path"]
-        try:
-            resolved = path.resolve(strict=True)
-        except FileNotFoundError as error:
-            raise OSError(f"Lattice snapshot inventory file is missing: {item['path']}") from error
-        if snapshot_root not in resolved.parents or path.is_symlink() or not path.is_file():
-            raise OSError(f"Lattice snapshot inventory escaped its root: {item['path']}")
-        digest, byte_count = _sha256_file(path)
-        if digest != item["sha256"] or byte_count != item["byte_count"] or stat.S_IMODE(path.stat().st_mode) != item["mode"]:
-            raise OSError(f"Lattice snapshot file disagrees with its inventory: {item['path']}")
-        declared[item["path"]] = item
-    actual = {path.relative_to(snapshot_root).as_posix() for path in _snapshot_files(snapshot_root)}
-    if actual != set(declared):
-        raise OSError(f"Lattice snapshot carries undeclared or missing files: declared={sorted(declared)}, actual={sorted(actual)}")
-    expected_database_path = COMPRESSED_SNAPSHOT_DATABASE if contract_version in {"LatticeBackup/3.0", "LatticeBackup/4.0"} else SNAPSHOT_DATABASE
-    if expected_database_path not in declared:
-        raise OSError("snapshot database payload is missing")
+    inventory = [] if materialize_inventory else None
+    with SnapshotIndex(limits=limits) as index:
+        for item in _iter_inventory_rows(snapshot_root, manifest, limits=limits):
+            index.add("declared", item)
+            if inventory is not None:
+                inventory.append(item)
+        for path in iter_snapshot_files(snapshot_root, limits=limits):
+            digest, byte_count = _sha256_file(path)
+            index.add("actual", {"path": path.relative_to(snapshot_root).as_posix(), "sha256": digest,
+                                 "byte_count": byte_count, "mode": stat.S_IMODE(path.stat().st_mode)})
+        index.prove_membership()
+        expected_database_path = COMPRESSED_SNAPSHOT_DATABASE if contract_version in {"LatticeBackup/3.0", "LatticeBackup/4.0"} else SNAPSHOT_DATABASE
+        if index.connection.execute("SELECT 1 FROM declared WHERE path=?", (expected_database_path,)).fetchone() is None:
+            raise OSError("snapshot database payload is missing")
     with materialized_snapshot_database(snapshot_root, manifest) as database:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        connection = job_connect(f"file:{database}?mode=ro", uri=True)
         try:
             result = connection.execute("PRAGMA integrity_check").fetchone()[0]
             if result != "ok":
                 raise OSError(f"Lattice snapshot SQLite integrity check failed: {result}")
         finally:
             connection.close()
-    return {**manifest, "inventory": inventory}
+    return {**manifest, "inventory": inventory} if inventory is not None else manifest
 
 
 def restore_snapshot(snapshot_root: Path, destination: Path) -> dict[str, Any]:
@@ -738,6 +802,9 @@ def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool) 
     if destination == snapshot_root or destination.is_relative_to(snapshot_root):
         raise OSError("restore destination cannot live inside its immutable snapshot")
     manifest = verify_snapshot(snapshot_root)
+    if manifest.get("contract_version") == "LatticeBackup/5.0":
+        from .historical_restore import restore_online
+        return restore_online(snapshot_root, destination, manifest, durable=durable)
     if destination.exists():
         raise FileExistsError(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -749,6 +816,7 @@ def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool) 
             if compressed and item["path"] == COMPRESSED_SNAPSHOT_DATABASE:
                 continue
             _copy_regular(snapshot_root / item["path"], staging / item["path"], durable=durable)
+            os.chmod(staging / item["path"], item["mode"])
         if compressed:
             _decompress_database(
                 snapshot_root / COMPRESSED_SNAPSHOT_DATABASE,
@@ -805,3 +873,9 @@ def pre_migration_snapshot_if_needed(data_root: Path, *, target_schema_version: 
         state_digest=None,
         require_idle=True,
     )
+
+
+def create_online_snapshot(*args, **kwargs):
+    """Explicit online capture opt-in; guarded create_snapshot is unchanged."""
+    from .snapshot_capture import create_online_snapshot as capture
+    return capture(*args, **kwargs)

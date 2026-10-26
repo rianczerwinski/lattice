@@ -35,6 +35,15 @@ class LatticeClient:
         host = f"127.0.0.1:{service.port}" if service is not None else urllib.parse.urlsplit(base_url).netloc
         return cls(base_url.rstrip("/"), ensure_cli_token(config.operator_token), host)
 
+    def maintenance_status(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/maintenance")
+
+    def maintenance_transition(self, request) -> dict[str, Any]:
+        from .contracts import MaintenanceTransitionV1
+        value = request if isinstance(request, MaintenanceTransitionV1) else MaintenanceTransitionV1.model_validate(request)
+        excluded = {"restore_receipt", "source_identity"} if value.action != "adopt-restore" else set()
+        return self._request("POST", "/api/v1/maintenance", value.model_dump(mode="json", exclude=excluded))
+
     def conversation_create(self, request) -> dict:
         payload=request.model_dump(mode="json") if hasattr(request,"model_dump") else request
         return self._request("POST","/api/v1/conversations",payload)

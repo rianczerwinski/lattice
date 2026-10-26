@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from .canonical import sha256_bytes
-from .durability import sync_directory, sync_file
+from .durability import sync_checkpoint, sync_directory, sync_file
 
 
 class BlobStore:
@@ -40,6 +40,9 @@ class BlobStore:
         if path.exists():
             if path.read_bytes() != content:
                 raise OSError(f"content-address conflict for {digest}")
+            # A concurrent bulk publisher may have linked these bytes but not
+            # reached its barrier. Existence is never a durability receipt.
+            sync_checkpoint(self.root, [path], {self.root, path.parent})
             return digest
         descriptor, temporary_name = tempfile.mkstemp(prefix=f".{digest}.", suffix=".pending", dir=path.parent)
         temporary = Path(temporary_name)
@@ -60,13 +63,88 @@ class BlobStore:
             except FileExistsError:
                 if path.read_bytes() != content:
                     raise OSError(f"content-address conflict for {digest}")
-            sync_directory(path.parent)
+                sync_checkpoint(self.root, [path], {self.root, path.parent})
+            else:
+                sync_directory(path.parent)
         finally:
             existed = temporary.exists()
             temporary.unlink(missing_ok=True)
             if existed:
                 sync_directory(temporary.parent)
         return digest
+
+    def put_many(self, contents, *, cancel_event=None) -> list[str] | None:
+        """Publish at most 128 exact objects through one durability barrier.
+
+        Uses the capture path's existing file/directory and drive-cache flush
+        ordering. A large supported record occupies a batch alone. Linked but
+        uncommitted objects after failure are harmless; no caller may admit
+        references until this method returns. Concurrent single-object puts
+        independently synchronize existing objects before claiming durability.
+        """
+        from .execution.process import MAX_MODEL_OUTPUT_BYTES
+
+        objects = []
+        total = 0
+        largest = 0
+        for content in contents:
+            total += len(content)
+            largest = max(largest, len(content))
+            if len(objects) == 128 or total > max(256 * 1024, largest):
+                raise ValueError('blob publication batch exceeds its count/byte quantum')
+            if largest > MAX_MODEL_OUTPUT_BYTES:
+                raise ValueError('blob publication record exceeds the provider output limit')
+            objects.append(content)
+        paths = []
+        digests = []
+        directories = {self.root}
+        temporaries = []
+        try:
+            for content in objects:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                digest = sha256_bytes(content)
+                path = self.path_for(digest)
+                if path not in paths:
+                    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    directories.add(path.parent)
+                    if path.exists():
+                        if path.read_bytes() != content:
+                            raise OSError(f'content-address conflict for {digest}')
+                    else:
+                        descriptor, temporary_name = tempfile.mkstemp(prefix=f'.{digest}.', suffix='.pending', dir=path.parent)
+                        temporary = Path(temporary_name)
+                        temporaries.append(temporary)
+                        try:
+                            os.fchmod(descriptor, 0o600)
+                            view = memoryview(content)
+                            while view:
+                                written = os.write(descriptor, view)
+                                if written <= 0:
+                                    raise OSError('blob write made no progress')
+                                view = view[written:]
+                        finally:
+                            os.close(descriptor)
+                        try:
+                            os.link(temporary, path)
+                        except FileExistsError:
+                            if path.read_bytes() != content:
+                                raise OSError(f'content-address conflict for {digest}')
+                    paths.append(path)
+                digests.append(digest)
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            # Synchronize all data and names, including objects left by a
+            # prior failed publisher, before any ledger reference is admitted.
+            sync_checkpoint(self.root, paths, directories)
+            return digests
+        finally:
+            for temporary in temporaries:
+                temporary.unlink(missing_ok=True)
+            # Unlink persistence is cleanup only; accepted targets were already
+            # published by the barrier. Interrupted temporaries stay diagnostic.
+            for directory in directories:
+                sync_directory(directory)
 
     @staticmethod
     def _files_equal(left: Path, right: Path) -> bool:
@@ -149,13 +227,16 @@ class BlobStore:
             if path.exists():
                 if not self._files_equal(path, temporary):
                     raise OSError(f"content-address conflict for {content_sha256}")
+                sync_checkpoint(self.root, [path], {self.root, path.parent})
             else:
                 try:
                     os.link(temporary, path)
                 except FileExistsError:
                     if not self._files_equal(path, temporary):
                         raise OSError(f"content-address conflict for {content_sha256}")
-                sync_directory(path.parent)
+                    sync_checkpoint(self.root, [path], {self.root, path.parent})
+                else:
+                    sync_directory(path.parent)
             return content_sha256, byte_count
         finally:
             if destination_descriptor >= 0:

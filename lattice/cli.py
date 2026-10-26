@@ -373,6 +373,17 @@ def command_execution_result(args: argparse.Namespace) -> int:
     return 0 if result.state.value not in {"failed", "interrupted"} else 1
 
 
+def command_maintenance(args: argparse.Namespace) -> int:
+    client = LatticeClient.from_environment()
+    if args.request is None:
+        result = client.maintenance_status()
+    else:
+        with Path(args.request).open(encoding="utf-8") as source:
+            result = client.maintenance_transition(json.load(source))
+    _emit(result, as_json=True)
+    return 0
+
+
 def command_withdraw_operation(args: argparse.Namespace) -> int:
     request = ExternalOperationWithdrawalRequestV1(external_project_key=args.external_project_key,
         operation_key=args.operation_key, expected_request_sha256=args.expected_request_sha256, reason=args.reason)
@@ -587,6 +598,10 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--external-project-key", required=True)
     result.add_argument("--operation-key", required=True)
     result.set_defaults(handler=command_execution_result)
+
+    maintenance = subparsers.add_parser("maintenance", help="inspect a durable hold or submit an exact identity/revision-bound transition")
+    maintenance.add_argument("--request", help="MaintenanceTransition/1.0 JSON file; omit to inspect status")
+    maintenance.set_defaults(handler=command_maintenance)
 
     withdraw = subparsers.add_parser("withdraw-operation", help="close a never-admitted external operation and fence its execution identity")
     withdraw.add_argument("--external-project-key", required=True)

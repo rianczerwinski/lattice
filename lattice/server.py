@@ -17,11 +17,13 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .maintenance import Maintenance, MaintenanceDeferred, OwnedMutations, recovery_scope
 from .__about__ import __version__
 from .config import WEB_DIST, LatticeConfig
 from .canonical import canonical_bytes, opaque_id, sha256_bytes, strict_json_loads
 from .manifest_reader import ManifestVerificationError
 from .contracts import (
+    MaintenanceTransitionV1,
     ActorBindingV1,
     ContextBlockCreate,
     ContextSelection,
@@ -332,15 +334,42 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
         review["review_sha256"] = sha256_bytes(canonical_bytes(review))
         return prepared, review, command_definition, file_blobs
 
+    recovery = {'state': 'pending', 'error': None}
+    recovery_lock = asyncio.Lock()
+    recovery_lock_for_release = asyncio.Lock()
+    recovered_this_boot = False
+
+    async def reconcile_runtime(*, event_id=None):
+        nonlocal recovered_this_boot
+        async with recovery_lock:
+            if recovered_this_boot:
+                return
+            recovery.update(state='running', error=None)
+            try:
+                with recovery_scope(event_id):
+                    async with async_journal_startup_guard(config.data_root):
+                        await asyncio.to_thread(store.reconcile_conversation_imports, importer.boot_id)
+                        await asyncio.to_thread(store.reconcile_workflow_instances, {pack_id: loaded['definition']['initial_state'] for pack_id, loaded in loaded_packs.items()})
+                        await asyncio.to_thread(store.reconcile_workflow_role_policies, {pack_id: {'canonical_sha256': loaded['canonical_sha256'], 'roles': loaded['definition']['roles']} for pack_id, loaded in loaded_packs.items()})
+                        await supervisor.start(recovering=True)
+                        await run_supervisor.start(recovering=True)
+                recovered_this_boot = True
+                recovery.update(state='ready', error=None)
+            except Exception as error:
+                recovery.update(state='failed', error=f'{type(error).__name__}: {error}')
+                if event_id is not None:
+                    await asyncio.to_thread(Maintenance(store).recovery_failed, event_id, error)
+                raise
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         try:
-            async with async_journal_startup_guard(config.data_root):
-                await asyncio.to_thread(store.reconcile_conversation_imports, importer.boot_id)
-                await asyncio.to_thread(store.reconcile_workflow_instances, {pack_id: loaded["definition"]["initial_state"] for pack_id, loaded in loaded_packs.items()})
-                await asyncio.to_thread(store.reconcile_workflow_role_policies, {pack_id: {"canonical_sha256": loaded["canonical_sha256"], "roles": loaded["definition"]["roles"]} for pack_id, loaded in loaded_packs.items()})
-                await supervisor.start()
-                await run_supervisor.start()
+            if await asyncio.to_thread(Maintenance(store).held):
+                recovery['state'] = 'held'
+            else:
+                await reconcile_runtime()
+                supervisor._ensure_recovery_worker()
+                await supervisor.dispatch_pending()
             try:
                 yield
             finally:
@@ -359,6 +388,43 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     app.state.run_supervisor = run_supervisor
     app.state.workflows = workflows
     app.add_middleware(OperatorBoundaryMiddleware, cli_token=cli_token, sessions=sessions, port=config.port, public_url=config.public_url, frame_origins=config.frame_origins)
+
+    @app.exception_handler(MaintenanceDeferred)
+    async def maintenance_deferred(_request: Request, error: MaintenanceDeferred):
+        return Response(json.dumps({"detail": str(error), "code": "maintenance_deferred",
+                                    "maintenance": error.state, "operation": error.operation}),
+                        status_code=503, media_type="application/json")
+
+    app.add_middleware(OwnedMutations, active=store.publication_owners)
+
+    def maintenance_local_blockers() -> tuple[str, ...]:
+        return store.publication_owners.snapshot()
+
+    @app.get("/api/v1/maintenance")
+    async def maintenance_status():
+        result = await asyncio.to_thread(Maintenance(store).status)
+        return {**result, "local_blockers": maintenance_local_blockers(), "startup_recovery": dict(recovery), "store_open_validation": store.open_validation}
+
+    @app.post("/api/v1/maintenance")
+    async def maintenance_transition(value: MaintenanceTransitionV1):
+        # The registry is thread-safe and never waits on the loop or Store.
+        # Keep its snapshot inside the writer reservation: ledger admission
+        # cannot cross the observed frozen boundary, even for a new request.
+        result = await asyncio.to_thread(Maintenance(store).transition, value,
+                                         local_blockers=maintenance_local_blockers)
+        if value.action == "release" and result['phase'] == 'recovering':
+            # Remain transactionally fenced until the skipped recovery settles.
+            # The ASGI request owns this task even when the caller disconnects.
+            async with recovery_lock_for_release:
+                current = await asyncio.to_thread(Maintenance(store).status)
+                if current['phase'] == 'recovering':
+                    await reconcile_runtime(event_id=current['event_id'])
+                    result = await asyncio.to_thread(Maintenance(store).finish_recovery, current['event_id'])
+                    supervisor._ensure_recovery_worker()
+                    await supervisor.dispatch_pending()
+                else:
+                    result = current
+        return result
 
     @app.exception_handler(LatticeNotFound)
     async def missing(_request: Request, error: LatticeNotFound):
@@ -387,9 +453,10 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
         # The selected adapter checks its required capabilities before dispatch.
         provider_execution_ready = None
         provider_execution_error = None
-        degraded = bool(supervisor.startup_recovery_failures or workflow_pack_failures)
+        hold_state = await asyncio.to_thread(Maintenance(store).held)
+        degraded = bool(supervisor.startup_recovery_failures or workflow_pack_failures or recovery['state'] == 'failed')
         closure = latest_closure_state(config.data_root)
-        return {"status": "degraded" if degraded else "ok", "service": "lattice", "conversation_ready": not supervisor.startup_recovery_failures, "provider_execution_ready": provider_execution_ready, "provider_execution_error": provider_execution_error, "durable_run_ready": True, "workflow_ready": not workflow_pack_failures, "boot_id": supervisor.boot_id, "durable_run_boot_id": run_supervisor.boot_id, "port": config.port, "data_root": str(config.data_root.resolve()), "version": __version__, **{key: runtime[key] for key in ("runtime_id", "runtime_artifact_id", "runtime_tree_digest", "provider_attestation_digest")}, "closure": closure, "startup_recovery_failures": supervisor.startup_recovery_failures, "durable_run_startup_reconciliation": run_supervisor.startup_reconciliation, "workflow_pack_failures": workflow_pack_failures}
+        return {"status": "degraded" if degraded else "ok", "service": "lattice", "startup_recovery": dict(recovery), "maintenance_held": hold_state, "conversation_ready": not hold_state and recovery["state"] == "ready" and not supervisor.startup_recovery_failures, "provider_execution_ready": provider_execution_ready, "provider_execution_error": provider_execution_error, "durable_run_ready": not hold_state and recovery["state"] == "ready", "workflow_ready": not workflow_pack_failures, "boot_id": supervisor.boot_id, "durable_run_boot_id": run_supervisor.boot_id, "port": config.port, "data_root": str(config.data_root.resolve()), "version": __version__, **{key: runtime[key] for key in ("runtime_id", "runtime_artifact_id", "runtime_tree_digest", "provider_attestation_digest")}, "closure": closure, "startup_recovery_failures": supervisor.startup_recovery_failures, "durable_run_startup_reconciliation": run_supervisor.startup_reconciliation, "durable_run_startup_counts": run_supervisor.startup_reconciliation_counts, "store_open_validation": store.open_validation, "workflow_pack_failures": workflow_pack_failures}
 
     def set_operator_cookie(response: Response, session: str) -> None:
         response.set_cookie("lattice_operator", session, httponly=True, samesite="strict", secure=bool(config.public_url and config.public_url.startswith("https://")), path="/", max_age=sessions.ttl_seconds)
@@ -649,6 +716,9 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
         for member in batch["members"]:
             try:
                 attempts.append(await supervisor.execute(member["invocation_id"], ExecuteRequest(idempotency_key=f"batch:{value.batch_id}:{member['spec_id']}")))
+            except MaintenanceDeferred as error:
+                return {**store.get_invocation_batch(value.batch_id), "execution_attempts": attempts,
+                        "dispatch_failures": dispatch_failures, "maintenance_deferred": error.state}
             except Exception as error:
                 failure = {"spec_id": member["spec_id"], "invocation_id": member["invocation_id"], "error": f"{type(error).__name__}: {error}"}
                 dispatch_failures.append(failure)
@@ -1181,6 +1251,8 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
             try:
                 invocation = materialize_trigger_invocation(project_id=value.project_id, trigger=trigger, action=action, evidence_block_ids=value.evidence_block_ids, trigger_plan=trigger_plan)
                 receipt["challenger_invocation"] = invocation
+            except MaintenanceDeferred:
+                raise
             except BaseException as error:
                 trigger_error = f"{type(error).__name__}: {error}"
                 store.fail_workflow_trigger_planning(trigger["trigger_id"], error_text=trigger_error)
@@ -1189,6 +1261,8 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
             else:
                 try:
                     receipt["challenger_attempt"] = await dispatch_trigger_invocation(invocation["invocation_id"], trigger["trigger_id"])
+                except MaintenanceDeferred:
+                    raise
                 except BaseException as error:
                     trigger_error = f"{type(error).__name__}: {error}"
                     store.record_workflow_trigger_dispatch_failure(trigger["trigger_id"], error_text=trigger_error)
@@ -1225,6 +1299,8 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
             try:
                 trigger_plan = await resolve_trigger_route(trigger["project_id"], trigger["action"])
                 invocation = materialize_trigger_invocation(project_id=trigger["project_id"], trigger=trigger, action=trigger["action"], evidence_block_ids=trigger["evidence_block_ids"], trigger_plan=trigger_plan)
+            except MaintenanceDeferred:
+                raise
             except BaseException as error:
                 trigger_error = f"{type(error).__name__}: {error}"
                 store.fail_workflow_trigger_planning(trigger_id, error_text=trigger_error)
@@ -1236,6 +1312,8 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
         try:
             attempt = await dispatch_trigger_invocation(invocation["invocation_id"], trigger_id, retry=True)
             return {"trigger": store.get_workflow_trigger(trigger_id), "challenger_invocation": invocation, "challenger_attempt": attempt}
+        except MaintenanceDeferred:
+            raise
         except BaseException as error:
             trigger_error = f"{type(error).__name__}: {error}"
             store.record_workflow_trigger_dispatch_failure(trigger_id, error_text=trigger_error)

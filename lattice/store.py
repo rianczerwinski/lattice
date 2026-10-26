@@ -13,7 +13,7 @@ import threading
 import time
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from .snapshot import copy_exact_tree, pre_migration_snapshot_if_needed
 from .durability import sync_tree_directories
 from .run_journal import DURABLE_RUNS_DIRECTORY, journal_capture_guard, journal_startup_guard
 from .run_protocol import decode_worker_event
+from . import maintenance
 from . import native_approvals
 from .conversation_schema import DDL as CONVERSATION_DDL, TABLES as CONVERSATION_TABLES
 from .contracts import (
@@ -682,13 +683,60 @@ class LatticeStore:
 
     def __init__(self, config: LatticeConfig) -> None:
         self.config = config
+        self.open_validation = {'mode': 'migration', 'current_rows_verified': False}
+        from .historical_restore import check_boundary
+        self.historical_restore = check_boundary(config.data_root.resolve())
+        # Refuse held schema changes before snapshot, trigger or backfill work.
+        # Recheck under the migration writer reservation below to close races.
+        if self.config.database.exists():
+            with closing(sqlite3.connect(self.config.database.resolve().as_uri() + '?mode=ro', uri=True)) as preview:
+                preview.row_factory = sqlite3.Row
+                self._require_initialization_authority(preview)
         self.config.data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.config.data_root, 0o700)
         pre_migration_snapshot_if_needed(self.config.data_root, target_schema_version=SCHEMA_VERSION)
         self.blobs = BlobStore(config.blobs)
         self._write_lock = threading.RLock()
+        self.publication_owners = maintenance.PublicationOwners()
+        if self.config.database.exists():
+            with closing(sqlite3.connect(self.config.database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                if self._open_current_schema(conn):
+                    return
         with journal_startup_guard(self.config.data_root), self._connect() as conn:
-            conn.executescript(DDL)
+            if self._qualify_current_schema(conn):
+                return
+            self._initialize_schema(conn)
+
+    @staticmethod
+    def _require_initialization_authority(conn: sqlite3.Connection) -> None:
+        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='events'").fetchone():
+            return
+        versions = [row[0] for row in conn.execute('SELECT version FROM schema_migrations ORDER BY version')]
+        if versions != list(range(1, SCHEMA_VERSION + 1)):
+            current = maintenance.state(conn)
+            if current['phase'] != 'serving':
+                raise maintenance.MaintenanceDeferred(current, 'schema initialization')
+
+    def _initialize_schema(self, conn: sqlite3.Connection) -> None:
+        # One writer reservation covers DDL, backfills, helper migrations and
+        # qualification. A hold either precedes it and refuses all work, or
+        # follows its commit. Legacy table reconstruction needs FK checks
+        # deferred to the complete resulting schema, as in the actor migration.
+        conn.execute('PRAGMA foreign_keys=OFF')
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            self._require_initialization_authority(conn)
+            # complete_statement understands trigger bodies containing semicolons;
+            # executescript would implicitly COMMIT and lose the hold exclusion.
+            statement = ''
+            for line in DDL.splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    conn.execute(statement)
+                    statement = ''
+            if statement.strip():
+                raise RuntimeError('incomplete internal Store DDL')
             attempt_columns = {row[1] for row in conn.execute("PRAGMA table_info(attempts)")}
             block_columns = {row[1] for row in conn.execute("PRAGMA table_info(context_blocks)")}
             role_columns = {row[1] for row in conn.execute("PRAGMA table_info(roles)")}
@@ -782,32 +830,16 @@ class LatticeStore:
                         conn.execute("UPDATE edges SET target_revision=? WHERE edge_id=?", (expected_revision, edge["edge_id"]))
                 conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(4,?)", (stamp(),))
             if conn.execute("SELECT 1 FROM schema_migrations WHERE version=5").fetchone() is None:
-                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("SAVEPOINT role_contract_migration")
                 try:
                     self._migrate_role_contracts(conn)
                     conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(5,?)", (stamp(),))
                 except BaseException:
-                    conn.rollback()
+                    conn.execute("ROLLBACK TO role_contract_migration")
                     raise
                 else:
-                    conn.commit()
-            # Startup backfills must be idempotent. A row rewritten with its own
-            # value still fires the AFTER UPDATE ledger trigger, so an unconditional
-            # UPDATE appended ledger_changes/append_integrity rows on every boot and
-            # made a clean candidate boot indistinguishable from admitted work for
-            # the installer's rollback guard. Touch only rows whose value resolves.
-            blackboard_backfill = """(
-                                SELECT b.block_id FROM context_blocks b JOIN block_status s USING(block_id)
-                                JOIN events e ON e.subject_type='context-block' AND e.subject_id=b.block_id AND e.event_type='context-block.created'
-                                WHERE b.project_id=workflow_instances.project_id AND b.semantic_type='workflow-blackboard-snapshot' AND s.status='active'
-                                ORDER BY e.seq DESC LIMIT 1
-                            )"""
-            conn.execute(f"UPDATE workflow_instances SET current_blackboard_block_id={blackboard_backfill} WHERE current_blackboard_block_id IS NULL AND {blackboard_backfill} IS NOT NULL")
-            entry_backfill = """COALESCE(
-                                (SELECT MAX(e.seq) FROM events e WHERE e.project_id=workflow_instances.project_id AND e.event_type='workflow.transitioned' AND json_extract(e.payload_json,'$.to')=workflow_instances.state),
-                                (SELECT MAX(e.seq) FROM events e WHERE e.project_id=workflow_instances.project_id AND e.event_type IN ('workflow.instance-created','workflow.instance-reconciled'))
-                            )"""
-            conn.execute(f"UPDATE workflow_instances SET state_entry_seq={entry_backfill} WHERE state_entry_seq=0 AND {entry_backfill} IS NOT NULL")
+                    conn.execute("RELEASE role_contract_migration")
+            self._backfill_workflow_bindings(conn)
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(1,?)",
                 (stamp(),),
@@ -848,6 +880,116 @@ class LatticeStore:
             self._register_provider_profiles(conn)
             self._verify_integrity_chain(conn)
             self._verify_current_views_against_change_ledger(conn)
+            self._record_open_contract(conn)
+            self.open_validation = {'mode': 'migration', 'current_rows_verified': True}
+
+            if conn.execute('PRAGMA foreign_key_check').fetchone() is not None:
+                raise OSError('Store initialization violates foreign keys')
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute('PRAGMA foreign_keys=ON')
+
+    @staticmethod
+    def _schema_digest(conn: sqlite3.Connection) -> str:
+        # Schema-sized, independent of application history. Include constraints,
+        # indexes and trigger bodies, including preserved legacy definitions.
+        definitions = []
+        for row in conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"):
+            kind, name, table, sql = tuple(row)
+            # SQLite RENAME quotes the table name in stored SQL. Rebuild uses
+            # the equivalent DDL spelling; retain every constraint/body byte.
+            if kind == 'table' and sql:
+                quoted = f'CREATE TABLE "{name}"('
+                if sql.startswith(quoted):
+                    sql = f'CREATE TABLE {name}(' + sql[len(quoted):]
+            definitions.append((kind, name, table, sql))
+        return sha256_bytes(canonical_bytes(definitions))
+
+    @staticmethod
+    def _open_code_digest() -> str:
+        # A changed validator/migration implementation must requalify once.
+        # This deliberately binds source, not an unversioned producer boolean.
+        return sha256_bytes(Path(__file__).read_bytes())
+
+    def _record_open_contract(self, conn: sqlite3.Connection) -> None:
+        if maintenance.state(conn)['phase'] != 'serving':
+            return  # Opening a held database grants no mutation authority.
+        self._event(conn, project_id=None, event_type='store.open-contract',
+                    subject_type='store-schema', subject_id='ordinary-open', payload={
+                        'schema_version': SCHEMA_VERSION, 'code_sha256': self._open_code_digest(),
+                        'schema_sha256': self._schema_digest(conn)})
+
+    def _open_schema_receipt(self, conn: sqlite3.Connection) -> dict | None:
+        row = conn.execute("SELECT payload_json,payload_sha256 FROM events WHERE subject_type='store-schema' AND subject_id='ordinary-open' AND event_type='store.open-contract' ORDER BY seq DESC LIMIT 1").fetchone()
+        if row is None:
+            return None
+        raw = row['payload_json'].encode()
+        if sha256_bytes(raw) != row['payload_sha256']:
+            raise OSError('ordinary-open schema receipt hash mismatch')
+        receipt = json.loads(raw)
+        if receipt['schema_sha256'] != self._schema_digest(conn):
+            raise OSError('ordinary-open schema identity changed; explicit repair required')
+        return receipt
+
+    def _open_current_schema(self, conn: sqlite3.Connection) -> bool:
+        # A schema/code receipt supplies provenance, never evidence of today's
+        # rows. All admission reads share one WAL snapshot without reserving the
+        # writer or excluding journal capture for the history scan.
+        conn.execute('BEGIN')
+        try:
+            if not self._has_current_schema(conn):
+                return False
+            receipt = self._open_schema_receipt(conn)
+            if not receipt or receipt['code_sha256'] != self._open_code_digest():
+                return False
+            self._register_provider_profiles(conn, admit=False)
+            self._validate_integrity(conn)
+            self.open_validation = {
+                'mode': 'history-validated', 'current_rows_verified': True,
+                'snapshot_boundary': 'single explicit read transaction',
+                'proof_limit': 'Validated the observed SQLite snapshot; subsequent external writes are not continuously validated.'}
+            return True
+        finally:
+            conn.rollback()
+
+    @staticmethod
+    def _has_current_schema(conn: sqlite3.Connection) -> bool:
+        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'").fetchone():
+            return False
+        versions = [row[0] for row in conn.execute('SELECT version FROM schema_migrations ORDER BY version')]
+        return versions == list(range(1, SCHEMA_VERSION + 1))
+
+    def _validate_integrity(self, conn: sqlite3.Connection) -> None:
+        """Validate append source coverage, chain and views on the caller's snapshot."""
+        self._verify_integrity_chain(conn)
+        self._verify_current_views_against_change_ledger(conn)
+
+    def _qualify_current_schema(self, conn: sqlite3.Connection) -> bool:
+        # First/changed-code qualification may append provenance. Recheck every
+        # admission input under its existing initialization writer reservation.
+        with self._write_lock:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                if not self._has_current_schema(conn):
+                    conn.rollback()
+                    return False
+                self._open_schema_receipt(conn)
+                for table in CHANGE_TABLES:
+                    for operation in ('insert', 'update', 'delete'):
+                        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?", (f'ledger_{table}_{operation}',)).fetchone():
+                            raise OSError(f'schema tracking trigger missing: {table}/{operation}')
+                self._validate_integrity(conn)
+                self._register_provider_profiles(conn, admit=False)
+                self._record_open_contract(conn)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        self.open_validation = {'mode': 'history-qualified', 'current_rows_verified': True}
+        return True
 
     def _migrate_external_withdrawal(self, conn: sqlite3.Connection) -> None:
         """Rebuild only the state CHECK; retain exact rows and append-only history.
@@ -855,7 +997,7 @@ class LatticeStore:
         SQLite transactional DDL keeps the table, tracking triggers and version
         barrier indivisible. No table references external_operations as a parent.
         """
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("SAVEPOINT external_withdrawal_migration")
         try:
             for operation in ("insert", "update", "delete"):
                 conn.execute(f'DROP TRIGGER IF EXISTS "ledger_external_operations_{operation}"')
@@ -869,13 +1011,14 @@ class LatticeStore:
                 raise OSError("withdrawal migration violates foreign keys")
             self._verify_current_views_against_change_ledger(conn)
             conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(17,?)", (stamp(),))
-            conn.commit()
+            conn.execute("RELEASE external_withdrawal_migration")
         except BaseException:
-            conn.rollback()
+            conn.execute("ROLLBACK TO external_withdrawal_migration")
+            conn.execute("RELEASE external_withdrawal_migration")
             raise
 
     @staticmethod
-    def _register_provider_profiles(conn: sqlite3.Connection) -> None:
+    def _register_provider_profiles(conn: sqlite3.Connection, *, admit: bool = True) -> None:
         """Materialize every admitted model binding once and reject definition drift."""
 
         for base in DEFAULT_ADAPTERS:
@@ -892,6 +1035,8 @@ class LatticeStore:
                     if existing["definition_sha256"] != digest or existing["definition_json"].encode("utf-8") != encoded:
                         raise OSError(f"immutable provider profile definition drifted: {profile.profile_id}")
                     continue
+                if not admit:
+                    raise OSError(f'provider profile is not admitted; explicit migration required: {profile.profile_id}')
                 conn.execute(
                     """INSERT INTO provider_profiles(profile_id,provider_code,harness,model_code,definition_json,definition_sha256,created_at)
                        VALUES(?,?,?,?,?,?,?)""",
@@ -944,7 +1089,7 @@ class LatticeStore:
         invocation_count = conn.execute("SELECT COUNT(*) FROM invocations").fetchone()[0]
         manifest_bytes = [(row["invocation_id"], row["manifest_json"]) for row in conn.execute("SELECT invocation_id,manifest_json FROM invocations ORDER BY invocation_id")]
         conn.execute("PRAGMA foreign_keys=OFF")
-        conn.execute("BEGIN EXCLUSIVE")
+        conn.execute("SAVEPOINT actor_bindings_migration")
         try:
             for table in ("drafts", "invocations"):
                 for operation in ("insert", "update", "delete"):
@@ -1027,10 +1172,11 @@ class LatticeStore:
             self._verify_current_views_against_change_ledger(conn)
             conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(8,?)", (stamp(),))
         except BaseException:
-            conn.rollback()
+            conn.execute("ROLLBACK TO actor_bindings_migration")
+            conn.execute("RELEASE actor_bindings_migration")
             raise
         else:
-            conn.commit()
+            conn.execute("RELEASE actor_bindings_migration")
         finally:
             conn.execute("PRAGMA foreign_keys=ON")
 
@@ -1221,10 +1367,12 @@ class LatticeStore:
                 raise OSError(f"Lattice current view diverges from its append-only change ledger: {table}")
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, _maintenance_control: bool = False) -> Iterator[sqlite3.Connection]:
         with self._write_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if not _maintenance_control:
+                    maintenance.gate(conn, store=self)
                 yield conn
             except BaseException:
                 conn.rollback()
@@ -1360,6 +1508,9 @@ class LatticeStore:
             if native_parent_id not in parent_invocation_ids:
                 raise LatticeConflict("native continuation parent must be explicitly selected as invocation ancestry")
             native_parent = self.get_invocation(native_parent_id)
+            from .historical_restore import is_historical
+            if is_historical(self, 'invocations', native_parent_id):
+                raise LatticeConflict("historical restore cannot authorize native continuation")
             from .native_recovery import eligibility
             recovered_boundary = eligibility(self, native_parent)
             if native_parent["state"] != InvocationState.succeeded.value and not recovered_boundary['eligible']:
@@ -1825,11 +1976,13 @@ class LatticeStore:
 
     def start_run_attempt(self, run_id: str, value: RunAttemptStartV1) -> dict[str, Any]:
         with self.transaction() as conn:
+            maintenance.gate(conn, execution=True)
             attempt_id = self._start_run_attempt(conn, run_id, value, resume=False)
         return self.get_run_attempt(attempt_id)
 
     def resume_run(self, run_id: str, value: RunAttemptStartV1) -> dict[str, Any]:
         with self.transaction() as conn:
+            maintenance.gate(conn, execution=True)
             attempt_id = self._start_run_attempt(conn, run_id, value, resume=True)
         return self.get_run_attempt(attempt_id)
 
@@ -2508,7 +2661,7 @@ class LatticeStore:
             )
         return self.get_run_attempt(attempt_id)
 
-    def reconcile_run_orphans(self, boot_id: str, *, live_attempt_ids: tuple[str, ...] = ()) -> dict[str, list[str]]:
+    def reconcile_run_orphans(self, boot_id: str, *, live_attempt_ids: tuple[str, ...] = (), _attempt_ids: tuple[str, ...] | None = None) -> dict[str, list[str]]:
         """Adopt executor-proven live attempts and stop every other attempt owned by a dead boot."""
 
         if not boot_id or len(boot_id) > 300 or any(ord(char) < 32 or ord(char) == 127 for char in boot_id):
@@ -2518,10 +2671,10 @@ class LatticeStore:
         adopted: list[str] = []
         orphaned: list[str] = []
         with self.transaction() as conn:
+            restriction = '' if _attempt_ids is None else ' AND a.attempt_id IN (' + ','.join('?' for _ in _attempt_ids) + ')'
             rows = [dict(row) for row in conn.execute(
-                """SELECT a.*,r.project_id,r.state AS run_state FROM run_attempts a JOIN runs r USING(run_id)
-                   WHERE a.state IN ('running','waiting','stopping') AND a.owner_boot_id<>? ORDER BY a.started_at,a.attempt_id""",
-                (boot_id,),
+                "SELECT a.*,r.project_id,r.state AS run_state FROM run_attempts a JOIN runs r USING(run_id) WHERE a.state IN ('running','waiting','stopping') AND a.owner_boot_id<>?" + restriction + " ORDER BY a.started_at,a.attempt_id",
+                (boot_id, *(_attempt_ids or ())),
             )]
             candidates = {row["attempt_id"] for row in rows}
             unknown_live = sorted(set(live_attempt_ids) - candidates)
@@ -2789,6 +2942,7 @@ class LatticeStore:
 
     def admit_existing_invocation_batch(self, *, batch_id: str, idempotency_key: str, create_request_sha256: str, external_binding: dict | None = None) -> dict[str, Any]:
         with self.transaction() as conn:
+            maintenance.gate(conn, execution=True)
             self._check_batch_fence(conn, batch_id, idempotency_key)
             row = self._row(conn.execute("SELECT * FROM invocation_batches WHERE idempotency_key=?", (idempotency_key,)).fetchone(), idempotency_key)
             if row["batch_id"] != batch_id or row["request_sha256"] != create_request_sha256:
@@ -2887,53 +3041,75 @@ class LatticeStore:
         with self._connect() as conn:
             return [dict(row) for row in conn.execute("SELECT * FROM projects ORDER BY created_at DESC")]
 
+    @staticmethod
+    def _backfill_workflow_bindings(conn, project_ids=None):
+        """Resolve missing legacy bindings without rewriting unchanged rows.
+
+        Migrations use the whole-table form; runtime recovery supplies one page.
+        Updates remain in the caller's gated transaction, with no new events.
+        """
+        parameters = tuple(project_ids or ())
+        restriction = '' if project_ids is None else ' AND project_id IN (' + ','.join('?' for _ in parameters) + ')'
+        blackboard_backfill = """(
+                            SELECT b.block_id FROM context_blocks b JOIN block_status s USING(block_id)
+                            JOIN events e ON e.subject_type='context-block' AND e.subject_id=b.block_id AND e.event_type='context-block.created'
+                            WHERE b.project_id=workflow_instances.project_id AND b.semantic_type='workflow-blackboard-snapshot' AND s.status='active'
+                            ORDER BY e.seq DESC LIMIT 1
+                        )"""
+        conn.execute(f"UPDATE workflow_instances SET current_blackboard_block_id={blackboard_backfill} WHERE current_blackboard_block_id IS NULL AND {blackboard_backfill} IS NOT NULL" + restriction, parameters)
+        entry_backfill = """COALESCE(
+                            (SELECT MAX(e.seq) FROM events e WHERE e.project_id=workflow_instances.project_id AND e.event_type='workflow.transitioned' AND json_extract(e.payload_json,'$.to')=workflow_instances.state),
+                            (SELECT MAX(e.seq) FROM events e WHERE e.project_id=workflow_instances.project_id AND e.event_type IN ('workflow.instance-created','workflow.instance-reconciled'))
+                        )"""
+        conn.execute(f"UPDATE workflow_instances SET state_entry_seq={entry_backfill} WHERE state_entry_seq=0 AND {entry_backfill} IS NOT NULL" + restriction, parameters)
+
     def reconcile_workflow_instances(self, initial_states: dict[str, str]) -> int:
         """Bind pre-runtime workflow projects without guessing domain state from their blackboards."""
         repaired = 0
-        with self.transaction() as conn:
-            missing = conn.execute("""SELECT p.project_id,p.workflow_pack FROM projects p
-                                      LEFT JOIN workflow_instances w USING(project_id)
-                                      WHERE p.workflow_pack IS NOT NULL AND w.project_id IS NULL""").fetchall()
-            for row in missing:
-                initial_state = initial_states.get(row["workflow_pack"])
-                if initial_state is None:
-                    continue
-                now = stamp()
-                conn.execute("INSERT INTO workflow_instances(project_id,pack_id,state,revision,automatic_grants_json,updated_at) VALUES(?,?,?,1,'[]',?)", (row["project_id"], row["workflow_pack"], initial_state, now))
-                entry_event = self._event(conn, project_id=row["project_id"], event_type="workflow.instance-reconciled", subject_type="workflow-instance", subject_id=row["project_id"], payload={"pack_id": row["workflow_pack"], "state": initial_state, "revision": 1, "reason": "legacy-project-runtime-binding"})
-                entry_seq = conn.execute("SELECT seq FROM events WHERE event_id=?", (entry_event,)).fetchone()[0]
-                conn.execute("UPDATE workflow_instances SET state_entry_seq=? WHERE project_id=?", (entry_seq, row["project_id"]))
-                repaired += 1
+        pages = self._startup_pages('projects', "SELECT p.rowid AS _cursor,p.project_id,p.workflow_pack FROM projects p LEFT JOIN workflow_instances w USING(project_id) WHERE p.workflow_pack IS NOT NULL AND w.project_id IS NULL", cursor_column='p.rowid')
+        for missing in pages:
+            with self.transaction() as conn:
+                for row in missing:
+                    initial_state = initial_states.get(row["workflow_pack"])
+                    if initial_state is None:
+                        continue
+                    now = stamp()
+                    conn.execute("INSERT INTO workflow_instances(project_id,pack_id,state,revision,automatic_grants_json,updated_at) VALUES(?,?,?,1,'[]',?)", (row["project_id"], row["workflow_pack"], initial_state, now))
+                    entry_event = self._event(conn, project_id=row["project_id"], event_type="workflow.instance-reconciled", subject_type="workflow-instance", subject_id=row["project_id"], payload={"pack_id": row["workflow_pack"], "state": initial_state, "revision": 1, "reason": "legacy-project-runtime-binding"})
+                    entry_seq = conn.execute("SELECT seq FROM events WHERE event_id=?", (entry_event,)).fetchone()[0]
+                    conn.execute("UPDATE workflow_instances SET state_entry_seq=? WHERE project_id=?", (entry_seq, row["project_id"]))
+                    repaired += 1
+        for rows in self._startup_pages('workflow_instances', "SELECT rowid AS _cursor,project_id FROM workflow_instances WHERE (current_blackboard_block_id IS NULL OR state_entry_seq=0)"):
+            with self.transaction() as conn:
+                self._backfill_workflow_bindings(conn, [row['project_id'] for row in rows])
         return repaired
 
     def reconcile_workflow_role_policies(self, pack_contracts: dict[str, dict[str, Any]]) -> int:
         """Bind only roles whose workflow instance already proves the exact pack generation."""
         repaired = 0
-        with self.transaction() as conn:
-            rows = conn.execute("""SELECT r.*,p.workflow_pack,w.pack_canonical_sha256
-                                   FROM roles r JOIN projects p USING(project_id)
-                                   JOIN workflow_instances w USING(project_id)
-                                   WHERE p.workflow_pack IS NOT NULL AND r.workflow_role_key IS NULL""").fetchall()
-            for row in rows:
-                contract = pack_contracts.get(row["workflow_pack"])
-                matches = [item for item in (contract or {}).get("roles", []) if item["name"] == row["name"]]
-                generation_proven = contract is not None and row["pack_canonical_sha256"] == contract["canonical_sha256"]
-                if generation_proven and len(matches) == 1:
-                    role_spec = matches[0]
-                    workflow_role_key = role_spec["role_id"]
-                    route_policy = self._workflow_route_policy(role_spec)
-                    event_type = "role.workflow-policy-reconciled"
-                    reason = "exact-pack-generation-and-unique-role-name"
-                else:
-                    workflow_role_key = None
-                    route_policy = {"kind": "non-model", "provider": "legacy-unbound"}
-                    event_type = "role.workflow-policy-unbound"
-                    reason = "legacy-role-lacks-exact-pack-generation" if not generation_proven else "legacy-role-name-is-not-unique"
-                if json.loads(row["route_policy_json"]) == route_policy and row["workflow_role_key"] == workflow_role_key:
-                    continue
-                conn.execute("UPDATE roles SET workflow_role_key=?,route_policy_json=? WHERE role_id=?", (workflow_role_key, canonical_bytes(route_policy).decode(), row["role_id"]))
-                self._event(conn, project_id=row["project_id"], event_type=event_type, subject_type="role", subject_id=row["role_id"], payload={"workflow_role_key": workflow_role_key, "route_policy": route_policy, "pack_id": row["workflow_pack"], "reason": reason})
-                repaired += 1
+        pages = self._startup_pages('roles', "SELECT r.rowid AS _cursor,r.*,p.workflow_pack,w.pack_canonical_sha256 FROM roles r JOIN projects p USING(project_id) JOIN workflow_instances w USING(project_id) WHERE p.workflow_pack IS NOT NULL AND r.workflow_role_key IS NULL", cursor_column='r.rowid')
+        for rows in pages:
+            with self.transaction() as conn:
+                for row in rows:
+                    contract = pack_contracts.get(row["workflow_pack"])
+                    matches = [item for item in (contract or {}).get("roles", []) if item["name"] == row["name"]]
+                    generation_proven = contract is not None and row["pack_canonical_sha256"] == contract["canonical_sha256"]
+                    if generation_proven and len(matches) == 1:
+                        role_spec = matches[0]
+                        workflow_role_key = role_spec["role_id"]
+                        route_policy = self._workflow_route_policy(role_spec)
+                        event_type = "role.workflow-policy-reconciled"
+                        reason = "exact-pack-generation-and-unique-role-name"
+                    else:
+                        workflow_role_key = None
+                        route_policy = {"kind": "non-model", "provider": "legacy-unbound"}
+                        event_type = "role.workflow-policy-unbound"
+                        reason = "legacy-role-lacks-exact-pack-generation" if not generation_proven else "legacy-role-name-is-not-unique"
+                    if json.loads(row["route_policy_json"]) == route_policy and row["workflow_role_key"] == workflow_role_key:
+                        continue
+                    conn.execute("UPDATE roles SET workflow_role_key=?,route_policy_json=? WHERE role_id=?", (workflow_role_key, canonical_bytes(route_policy).decode(), row["role_id"]))
+                    self._event(conn, project_id=row["project_id"], event_type=event_type, subject_type="role", subject_id=row["role_id"], payload={"workflow_role_key": workflow_role_key, "route_policy": route_policy, "pack_id": row["workflow_pack"], "reason": reason})
+                    repaired += 1
         return repaired
 
     def create_workflow_project_atomic(
@@ -3813,6 +3989,7 @@ class LatticeStore:
         batch_id = receipt["batch_id"]
         now = receipt["generated_object"]["generated_at"]
         with self.transaction() as conn:
+            maintenance.gate(conn, execution=True)
             self._check_batch_fence(conn, batch_id, idempotency_key)
             if external_binding is not None:
                 reservation = self._external_row(conn, **external_binding)
@@ -4218,6 +4395,7 @@ class LatticeStore:
 
     def create_attempt(self, invocation_id: str, idempotency_key: str, boot_id: str, expires_at: int) -> dict[str, Any]:
         with self.transaction() as conn:
+            maintenance.gate(conn, execution=True)
             prior = conn.execute("SELECT * FROM attempts WHERE idempotency_key=?", (idempotency_key,)).fetchone()
             if prior is not None:
                 if prior["invocation_id"] != invocation_id:
@@ -4237,6 +4415,12 @@ class LatticeStore:
             lease_id = opaque_id("lease")
             now = stamp()
             route = json.loads(invocation["route_json"])
+            if route.get("execution_profile") == "native-continuation":
+                from .historical_restore import is_historical
+                # Sealing may predate capture. A succeeded native head does not
+                # restore original-session authority at execution admission.
+                if is_historical(self, 'invocations', invocation_id) or is_historical(self, 'invocations', route.get("native_parent_invocation_id")):
+                    raise LatticeConflict("historical restore cannot authorize native continuation; execute with portable ancestry")
             if invocation["role_session_id"] is not None:
                 from .route_amendments import assert_route, invocation_scope_refs
                 assert_route(conn, invocation["role_session_id"], route, invocation_scope_refs(conn, invocation_id))
@@ -4301,24 +4485,28 @@ class LatticeStore:
         if state not in {AttemptState.succeeded, AttemptState.failed, AttemptState.interrupted, AttemptState.orphaned}:
             raise ValueError("attempt terminal state required")
         with self.transaction() as conn:
-            attempt = self._row(conn.execute("SELECT a.*,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?", (attempt_id,)).fetchone(), attempt_id)
-            if attempt["state"] not in {AttemptState.leased.value, AttemptState.running.value}:
-                raise LatticeConflict("terminal attempts are immutable")
-            native_approvals.close_in_transaction(self, conn, attempt_id, reason=f"attempt {state.value}")
-            now = stamp()
-            conn.execute("UPDATE attempts SET state=?,journal_path=COALESCE(?,journal_path),output_sha256=?,failure_kind=?,error_text=?,runtime_receipt_json=?,completed_at=? WHERE attempt_id=?", (state.value, journal_path, output_sha256, failure_kind, error_text, canonical_bytes(runtime_receipt).decode() if runtime_receipt else None, now, attempt_id))
-            conn.execute("UPDATE leases SET state='released',released_at=? WHERE attempt_id=? AND state='active'", (now, attempt_id))
-            conn.execute("UPDATE native_session_leases SET state='released',released_at=? WHERE attempt_id=? AND state='active'", (now, attempt_id))
-            invocation_state = InvocationState.succeeded if state == AttemptState.succeeded else InvocationState.interrupted if state in {AttemptState.interrupted, AttemptState.orphaned} else InvocationState.failed
-            conn.execute("UPDATE invocations SET state=?,output_block_id=COALESCE(?,output_block_id),terminal_kind=?,completed_at=? WHERE invocation_id=?", (invocation_state.value, output_block_id, failure_kind or state.value, now, attempt["invocation_id"]))
-            from .conversations import finish_in_transaction
-            finish_in_transaction(self, conn, attempt["invocation_id"], response_id=output_block_id if state == AttemptState.succeeded else None)
-            self._terminalize_external_operation(conn, invocation_id=attempt["invocation_id"], project_id=attempt["project_id"], terminal_kind=failure_kind or state.value, now=now)
-            failed_triggers = conn.execute("UPDATE workflow_triggers SET state='execution_failed',error_text=?,completed_at=NULL WHERE result_ref=? AND state='planned'", (error_text or failure_kind or state.value, attempt["invocation_id"])).rowcount
-            self._event(conn, project_id=attempt["project_id"], event_type=f"attempt.{state.value}", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id": attempt["invocation_id"], "output_block_id": output_block_id, "failure_kind": failure_kind})
-            if failed_triggers:
-                self._event(conn, project_id=attempt["project_id"], event_type="workflow.trigger-execution-failed", subject_type="invocation", subject_id=attempt["invocation_id"], payload={"failure_kind": failure_kind, "error_text": error_text, "trigger_count": failed_triggers})
-        return self.get_invocation(attempt["invocation_id"])
+            invocation_id = self._finish_attempt_in_transaction(conn, attempt_id, state=state, output_block_id=output_block_id, output_sha256=output_sha256, failure_kind=failure_kind, error_text=error_text, journal_path=journal_path, runtime_receipt=runtime_receipt)
+        return self.get_invocation(invocation_id)
+
+    def _finish_attempt_in_transaction(self, conn: sqlite3.Connection, attempt_id: str, *, state: AttemptState, output_block_id: str | None = None, output_sha256: str | None = None, failure_kind: str | None = None, error_text: str | None = None, journal_path: str | None = None, runtime_receipt: dict[str, Any] | None = None) -> str:
+        attempt = self._row(conn.execute("SELECT a.*,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?", (attempt_id,)).fetchone(), attempt_id)
+        if attempt["state"] not in {AttemptState.leased.value, AttemptState.running.value}:
+            raise LatticeConflict("terminal attempts are immutable")
+        native_approvals.close_in_transaction(self, conn, attempt_id, reason=f"attempt {state.value}")
+        now = stamp()
+        conn.execute("UPDATE attempts SET state=?,journal_path=COALESCE(?,journal_path),output_sha256=?,failure_kind=?,error_text=?,runtime_receipt_json=?,completed_at=? WHERE attempt_id=?", (state.value, journal_path, output_sha256, failure_kind, error_text, canonical_bytes(runtime_receipt).decode() if runtime_receipt else None, now, attempt_id))
+        conn.execute("UPDATE leases SET state='released',released_at=? WHERE attempt_id=? AND state='active'", (now, attempt_id))
+        conn.execute("UPDATE native_session_leases SET state='released',released_at=? WHERE attempt_id=? AND state='active'", (now, attempt_id))
+        invocation_state = InvocationState.succeeded if state == AttemptState.succeeded else InvocationState.interrupted if state in {AttemptState.interrupted, AttemptState.orphaned} else InvocationState.failed
+        conn.execute("UPDATE invocations SET state=?,output_block_id=COALESCE(?,output_block_id),terminal_kind=?,completed_at=? WHERE invocation_id=?", (invocation_state.value, output_block_id, failure_kind or state.value, now, attempt["invocation_id"]))
+        from .conversations import finish_in_transaction
+        finish_in_transaction(self, conn, attempt["invocation_id"], response_id=output_block_id if state == AttemptState.succeeded else None)
+        self._terminalize_external_operation(conn, invocation_id=attempt["invocation_id"], project_id=attempt["project_id"], terminal_kind=failure_kind or state.value, now=now)
+        failed_triggers = conn.execute("UPDATE workflow_triggers SET state='execution_failed',error_text=?,completed_at=NULL WHERE result_ref=? AND state='planned'", (error_text or failure_kind or state.value, attempt["invocation_id"])).rowcount
+        self._event(conn, project_id=attempt["project_id"], event_type=f"attempt.{state.value}", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id": attempt["invocation_id"], "output_block_id": output_block_id, "failure_kind": failure_kind})
+        if failed_triggers:
+            self._event(conn, project_id=attempt["project_id"], event_type="workflow.trigger-execution-failed", subject_type="invocation", subject_id=attempt["invocation_id"], payload={"failure_kind": failure_kind, "error_text": error_text, "trigger_count": failed_triggers})
+        return attempt["invocation_id"]
 
     def attach_imported_output(self, invocation_id: str, output_block_id: str) -> dict[str, Any]:
         block = self.get_block(output_block_id, include_content=False)
@@ -4333,12 +4521,65 @@ class LatticeStore:
             self._event(conn, project_id=invocation["project_id"], event_type="invocation.imported", subject_type="invocation", subject_id=invocation_id, payload={"output_block_id": output_block_id})
         return self.get_invocation(invocation_id)
 
-    def reconcile_orphans(self, boot_id: str) -> int:
+    def _startup_pages(self, table, query, parameters=(), *, cursor_column='rowid'):
+        """Internal finite rowid census. Every page closes before caller work.
+
+        SQL fragments are trusted source constants, never request parameters.
+        No read transaction remains open while a provider/client is awaited.
+        """
         with self._connect() as conn:
-            rows = [dict(row) for row in conn.execute("SELECT attempt_id FROM attempts WHERE state IN ('leased','running') AND COALESCE(owner_boot_id,'')<>?", (boot_id,))]
-        for row in rows:
-            self.finish_attempt(row["attempt_id"], state=AttemptState.orphaned, failure_kind="process_restart", error_text="Lattice restarted before the attempt reached a terminal receipt")
-        return len(rows)
+            through = conn.execute(f'SELECT COALESCE(MAX(rowid),0) FROM {table}').fetchone()[0]
+        after = 0
+        while after < through:
+            with self._connect() as conn:
+                rows = [dict(row) for row in conn.execute(query + f' AND {cursor_column}>? AND {cursor_column}<=? ORDER BY {cursor_column} LIMIT 64', (*parameters, after, through))]
+            if not rows:
+                return
+            after = rows[-1]['_cursor']
+            yield rows
+
+    def observation_attempt_page(self, after_rowid: int = 0, *, limit: int = 32, through_rowid: int | None = None) -> list[dict]:
+        """Bounded rowid seek; callers never materialize the attempt population."""
+        if not 1 <= limit <= 32:
+            raise ValueError('observation discovery page must be in 1..32')
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT rowid AS cursor,attempt_id,state,owner_boot_id FROM attempts WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
+                (after_rowid,through_rowid if through_rowid is not None else 9223372036854775807,limit))]
+
+    def reconcile_orphans(self, boot_id: str) -> int:
+        # The recovery fence retains finite startup reconciliation. Normal
+        # observation catch-up can orphan one attempt through the same helper.
+        pages = self._startup_pages('attempts', "SELECT rowid AS _cursor,attempt_id FROM attempts WHERE state IN ('leased','running') AND COALESCE(owner_boot_id,'')<>?", (boot_id,))
+        return sum(self.reconcile_orphan(row['attempt_id'], boot_id) for page in pages for row in page)
+
+    def reconcile_orphan(self, attempt_id: str, boot_id: str) -> bool:
+        from .observations import ObservationStore
+        observations = ObservationStore(self)
+        with self._connect() as conn:
+            attempt = conn.execute('SELECT state,owner_boot_id FROM attempts WHERE attempt_id=?',(attempt_id,)).fetchone()
+        if attempt['state'] not in ('leased','running') or attempt['owner_boot_id']==boot_id:
+            return False
+        # Publish immutable diagnostic copies without writer exclusion. A
+        # crash here leaves an active attempt; no authority was committed.
+        try:
+            intent = observations.prepare_legacy_recovery(attempt_id)
+        except Exception as error:
+            # No finite snapshot exists yet: retain the active membership
+            # for a later boot, fence this attempt, and keep others usable.
+            observations.legacy_pin_failed(attempt_id,error)
+            return False
+        with self.transaction() as conn:
+            attempt = conn.execute("SELECT a.state,a.owner_boot_id,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if attempt['state'] not in ('leased','running') or attempt['owner_boot_id']==boot_id:
+                return False
+            if intent is not None:
+                membership = observations._latest(conn,attempt_id,'attempt.journal')
+                if sha256_bytes(canonical_bytes(membership)) != intent['membership_sha256']:
+                    raise LatticeConflict('legacy journal membership changed while pinning recovery')
+                self._event(conn,project_id=attempt['project_id'],event_type='attempt.legacy-recovery',subject_type='attempt',subject_id=attempt_id,payload=intent)
+            self._finish_attempt_in_transaction(conn,attempt_id,state=AttemptState.orphaned,failure_kind='process_restart',error_text='Lattice restarted before the attempt reached a terminal receipt')
+        return True
 
     def create_slice(self, value: SliceCreate) -> dict[str, Any]:
         slice_id = opaque_id("slice")
@@ -4804,6 +5045,11 @@ class LatticeStore:
         with journal_capture_guard(self.config.data_root):
             with self._write_lock, self._connect() as guard:
                 guard.execute("BEGIN IMMEDIATE")
+                current = maintenance.state(guard)
+                if current['phase'] != 'serving':
+                    # Rebuild preserves history but supplies no restore-adoption
+                    # receipt for a new root's foreign maintenance identity.
+                    raise maintenance.MaintenanceDeferred(current, 'database rebuild')
                 active_work = {
                     "attempts": guard.execute("SELECT COUNT(*) FROM attempts WHERE state IN ('leased','running')").fetchone()[0],
                     "runs": guard.execute("SELECT COUNT(*) FROM runs WHERE state IN ('running','waiting','stopping')").fetchone()[0],
@@ -4813,6 +5059,9 @@ class LatticeStore:
                 }
                 if any(active_work.values()):
                     raise LatticeConflict(f"cannot rebuild while durable work is active: {active_work}")
+                # Reconstruct the qualified source representation, never use
+                # copying to bless schema drift since its latest receipt.
+                self._open_schema_receipt(guard)
                 self._verify_integrity_chain(guard)
                 expected_state_digest = self.state_digest()
                 return self._rebuild_database_locked(destination, expected_state_digest=expected_state_digest)
@@ -4836,11 +5085,21 @@ class LatticeStore:
         target.create_function("lattice_stamp", 0, stamp)
         target.create_function("lattice_replaying", 0, lambda: 1)
         target.create_function("lattice_integrity_hash", -1, self._integrity_hash, deterministic=True)
+        target.create_function("loom_stamp", 0, stamp)
+        target.create_function("loom_replaying", 0, lambda: 1)
+        target.create_function("loom_integrity_hash", -1, self._integrity_hash, deterministic=True)
         try:
-            target.executescript(DDL)
-            target.execute("PRAGMA foreign_keys=ON")
-            target.execute("BEGIN IMMEDIATE")
             with self._connect() as source:
+                # Historical receipts bind the actual executable SQLite schema,
+                # including supported pre-rename loom_* trigger definitions.
+                # Build tables before their indexes/triggers; copying current
+                # DDL here would attach unchanged history to a different schema.
+                for definition in source.execute("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END,name"):
+                    target.execute(definition[0])
+                if self._schema_digest(target) != self._schema_digest(source):
+                    raise OSError('reconstructed schema identity changed before replay')
+                target.execute("PRAGMA foreign_keys=ON")
+                target.execute("BEGIN IMMEDIATE")
                 for row in source.execute("SELECT * FROM events ORDER BY seq"):
                     value = dict(row)
                     columns = list(value)
@@ -5022,6 +5281,7 @@ class LatticeStore:
 
     def claim_conversation_import(self, *, project_id: str, conversation_id: str, provider: str, transcript_sha256: str, refs_sha256: str, boot_id: str) -> dict[str, Any]:
         with self.transaction() as conn:
+            maintenance.gate(conn, execution=True)
             if conn.execute("SELECT 1 FROM projects WHERE project_id=?", (project_id,)).fetchone() is None:
                 raise LatticeNotFound(project_id)
             prior = conn.execute("""SELECT * FROM conversation_imports
@@ -5080,12 +5340,15 @@ class LatticeStore:
         return row
 
     def reconcile_conversation_imports(self, boot_id: str) -> int:
-        with self.transaction() as conn:
-            rows = [dict(row) for row in conn.execute("SELECT import_id,project_id FROM conversation_imports WHERE state='running' AND owner_boot_id<>?", (boot_id,))]
-            for row in rows:
-                conn.execute("UPDATE conversation_imports SET state='interrupted',error_text='Lattice restarted before the import receipt became durable',completed_at=? WHERE import_id=?", (stamp(), row["import_id"]))
-                self._event(conn, project_id=row["project_id"], event_type="conversation-import.interrupted", subject_type="conversation-import", subject_id=row["import_id"], payload={"reason": "process_restart"})
-        return len(rows)
+        count = 0
+        for rows in self._startup_pages('conversation_imports', "SELECT rowid AS _cursor,import_id,project_id FROM conversation_imports WHERE state='running' AND owner_boot_id<>?", (boot_id,)):
+            with self.transaction() as conn:
+                for row in rows:
+                    changed = conn.execute("UPDATE conversation_imports SET state='interrupted',error_text='Lattice restarted before the import receipt became durable',completed_at=? WHERE import_id=? AND state='running' AND owner_boot_id<>?", (stamp(), row['import_id'], boot_id)).rowcount
+                    if changed:
+                        self._event(conn, project_id=row['project_id'], event_type='conversation-import.interrupted', subject_type='conversation-import', subject_id=row['import_id'], payload={'reason':'process_restart'})
+                        count += 1
+        return count
 
     def claim_workflow_command(self, *, project_id: str, pack_id: str, expected_workflow_revision: int, pack_canonical_sha256: str, operation: str, arguments: dict[str, Any], review: dict[str, Any], idempotency_key: str, boot_id: str) -> dict[str, Any]:
         arguments_json = canonical_bytes(arguments).decode()
@@ -5101,6 +5364,7 @@ class LatticeStore:
         if any(review.get(key) != value for key, value in expected_review_claims.items()):
             raise ValueError("workflow command review does not bind the claimed command")
         with self.transaction() as conn:
+            maintenance.gate(conn, execution=True)
             prior = conn.execute("SELECT * FROM workflow_commands WHERE idempotency_key=?", (idempotency_key,)).fetchone()
             if prior is not None:
                 if prior["project_id"] != project_id or prior["pack_id"] != pack_id or prior["operation"] != operation or prior["arguments_json"] != arguments_json or prior["expected_workflow_revision"] != expected_workflow_revision or prior["pack_canonical_sha256"] != pack_canonical_sha256 or prior["review_sha256"] != review_sha256 or prior["review_json"] != review_json:
@@ -5166,11 +5430,12 @@ class LatticeStore:
         return self.get_workflow_command(row["command_id"]) if row else None
 
     def reconcile_workflow_commands(self, boot_id: str) -> int:
-        with self._connect() as conn:
-            command_ids = [row[0] for row in conn.execute("SELECT command_id FROM workflow_commands WHERE state='running' AND owner_boot_id<>?", (boot_id,))]
-        for command_id in command_ids:
-            self.fail_workflow_command(command_id, error_text="Lattice restarted after dispatch; authoritative external outcome must be inspected before retry", outcome_unknown=True)
-        return len(command_ids)
+        count = 0
+        for page in self._startup_pages('workflow_commands', "SELECT rowid AS _cursor,command_id FROM workflow_commands WHERE state='running' AND owner_boot_id<>?", (boot_id,)):
+            for row in page:
+                self.fail_workflow_command(row['command_id'], error_text="Lattice restarted after dispatch; authoritative external outcome must be inspected before retry", outcome_unknown=True)
+                count += 1
+        return count
 
     def advance_workflow(self, *, project_id: str, pack_id: str, expected_revision: int, from_state: str, to_state: str, evidence_block_ids: list[str], payload: dict[str, Any], trigger: dict[str, Any] | None, requires_completed_trigger: str | None = None, trigger_pack_sha256: str | None = None, minimum_evidence_blocks: int = 0, maximum_evidence_blocks: int | None = None, minimum_terminal_invocation_outputs: int = 0, terminal_outputs_after_current_state_entry: bool = False, terminal_output_requirements: list[dict[str, Any]] | None = None, evidence_requirements: list[dict[str, Any]] | None = None, expected_pack_canonical_sha256: str | None = None) -> dict[str, Any]:
         if len(evidence_block_ids) != len(set(evidence_block_ids)):

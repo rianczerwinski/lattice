@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import queue
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +28,15 @@ from .store import LatticeConflict, LatticeStore
 from .observations import ObservationStore
 from . import native_approvals
 from .execution.native_approval import NativeApprovalCallback
+from .execution.provider_evidence import initial_membership
 
 
 MAX_RUNTIME_CONTROL_BYTES = 1024 * 1024
+# One off-drain quantum: bounded CAS population and source bytes, using the
+# existing line format. A complete line larger than the byte quantum advances
+# alone; the execution kernel's overall output budget still applies.
+INDEX_QUANTUM_LINES = 32
+INDEX_QUANTUM_BYTES = 256 * 1024
 
 
 def _read_runtime_control(path: Any) -> bytes:
@@ -78,6 +86,9 @@ def _runtime_receipt(journal: Any, blob_store) -> dict[str, Any]:
     }
 
 
+from .maintenance import Maintenance, MaintenanceDeferred
+
+
 class ExecutionSupervisor:
     def __init__(self, store: LatticeStore) -> None:
         self.store = store
@@ -87,76 +98,294 @@ class ExecutionSupervisor:
         self._conversation_dispatch_tasks: set[asyncio.Task] = set()
         self._conversation_dispatch_lock = asyncio.Lock()
         self._stopping = False
-        self.startup_recovery_failures: list[dict[str, str]] = []
+        self._recovery_stop = threading.Event()
+        self._recovery_queue = queue.Queue(maxsize=32)
+        self._legacy_steps = {}
+        self._recovery_pending = set()
+        self._recovery_lock = threading.Lock()
+        self._recovery_scan = False
+        self._recovery_running = False
+        self._recovery_notified = False
+        self._recovery_loop = None
+        self._recovery_work: asyncio.Future | None = None
+        self._startup_recovery_failures = deque(maxlen=32)
+        self._observation_progress = {'quanta':0,'failures':0,'queue_highwater':0,'active':None,'discovered':0}
 
-    async def start(self) -> int:
-        await asyncio.to_thread(self._reconcile_observations)
-        attempts = await asyncio.to_thread(self.store.reconcile_orphans, self.boot_id)
+    @property
+    def startup_recovery_failures(self) -> list[dict[str, str]]:
+        # FastAPI's typed health serializer requires a JSON list. Keep only a
+        # bounded diagnostic window internally; per-attempt receipts persist.
+        return list(self._startup_recovery_failures)
+
+    async def start(self, *, recovering: bool = False) -> int:
+        if not recovering and await asyncio.to_thread(Maintenance(self.store).held):
+            return 0
+        from .historical_restore import check_boundary, is_historical
+        self.store.historical_restore = await asyncio.to_thread(check_boundary, self.store.config.data_root.resolve())
+        # Maintenance release retains its recovery fence until finite orphan
+        # receipts commit. Direct startup schedules pinning on the shared worker.
+        attempts = await asyncio.to_thread(self.store.reconcile_orphans, self.boot_id) if recovering else 0
         commands = await asyncio.to_thread(self.store.reconcile_workflow_commands, self.boot_id)
-        undispatched = await asyncio.to_thread(self.store.list_undispatched_batch_members)
+        # Readiness never waits for historical per-line CAS work. Recovery is
+        # inspectable through raw/index frontiers and joined during shutdown.
+        with self._recovery_lock:
+            self._recovery_scan = True
+        if not recovering:
+            self._ensure_recovery_worker()
+        return attempts + commands + (0 if recovering else await self.dispatch_pending())
+
+    async def dispatch_pending(self) -> int:
+        if await asyncio.to_thread(Maintenance(self.store).held):
+            return 0
+        from .historical_restore import is_historical
+        pages = self.store._startup_pages('invocation_batch_members', "SELECT m.rowid AS _cursor,b.batch_id,b.project_id,m.spec_id,m.invocation_id FROM invocation_batches b JOIN invocation_batch_members m USING(batch_id) JOIN invocations i USING(invocation_id) WHERE i.state='sealed' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.invocation_id=m.invocation_id)", cursor_column='m.rowid')
         dispatched = 0
-        for member in undispatched:
+        async for member in self._startup_items(pages):
+            if await asyncio.to_thread(is_historical, self.store, 'invocations', member['invocation_id']):
+                continue
             try:
                 await self.execute(
                     member["invocation_id"],
                     ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}"),
                 )
                 dispatched += 1
+            except MaintenanceDeferred:
+                break
             except Exception as error:
                 failure = {"batch_id": member["batch_id"], "spec_id": member["spec_id"], "invocation_id": member["invocation_id"], "error": f"{type(error).__name__}: {error}"}
-                self.startup_recovery_failures.append(failure)
+                self._startup_recovery_failures.append(failure)
                 from .conversation_service import ConversationService
-                ConversationService(self.store).dispatch_failed(member['invocation_id'],error)
+                await asyncio.to_thread(ConversationService(self.store).dispatch_failed, member['invocation_id'],error)
                 try:
                     await asyncio.to_thread(self.store.record_event, project_id=member["project_id"], event_type="invocation-batch.recovery-failed", subject_type="invocation", subject_id=member["invocation_id"], payload=failure)
                 except Exception as receipt_error:
                     failure["receipt_error"] = f"{type(receipt_error).__name__}: {receipt_error}"
         await self._dispatch_queued_conversations()
-        return attempts + commands + dispatched
+        return dispatched
+
+    @staticmethod
+    async def _startup_items(pages):
+        while True:
+            page = await asyncio.to_thread(next, pages, None)
+            if page is None:
+                return
+            for row in page:
+                yield row
 
     def kick_conversations(self) -> None:
         if self._stopping:
             return
-        task = asyncio.create_task(self._dispatch_queued_conversations(), name='lattice-conversation-admission')
+        if any(not task.done() for task in self._conversation_dispatch_tasks):
+            self._conversation_kick_pending = True
+            return
+        self._conversation_kick_pending = False
+        task = self.store.publication_owners.start('conversation-dispatch:lattice-conversation-admission',
+            lambda: asyncio.create_task(self._dispatch_queued_conversations(), name='lattice-conversation-admission'))
         self._conversation_dispatch_tasks.add(task)
-        task.add_done_callback(self._conversation_dispatch_tasks.discard)
+        def finished(completed):
+            self._conversation_dispatch_tasks.discard(completed)
+            if not completed.cancelled():
+                error = completed.exception()
+                if error is not None:
+                    self._startup_recovery_failures.append({'error': f'{type(error).__name__}: {error}'})
+            if self._conversation_kick_pending and not self._stopping:
+                self.kick_conversations()
+        task.add_done_callback(finished)
 
     async def _dispatch_queued_conversations(self) -> None:
         from .conversation_service import ConversationService
-        from .conversations import current, bump
         async with self._conversation_dispatch_lock:
-            with self.store._connect() as conn:
-                queued = [dict(row) for row in conn.execute("SELECT conversation_id,round_id FROM conversation_rounds WHERE state='queued' ORDER BY created_at,ordinal")]
-            for row in queued:
+            if await asyncio.to_thread(Maintenance(self.store).held):
+                return
+            pages = self.store._startup_pages('conversation_rounds', "SELECT rowid AS _cursor,conversation_id,round_id FROM conversation_rounds WHERE state='queued'")
+            async for row in self._startup_items(pages):
+                from .historical_restore import is_historical
+                if await asyncio.to_thread(is_historical, self.store, 'conversation_rounds', row['round_id']):
+                    continue
                 if self._stopping:
                     return
                 try:
                     await ConversationService(self.store,self).dispatch(row['conversation_id'])
+                except MaintenanceDeferred:
+                    return
                 except Exception as error:
-                    with self.store.transaction() as conn:
-                        changed = conn.execute("UPDATE conversation_rounds SET state='needs_attention' WHERE round_id=? AND state='queued'",(row['round_id'],)).rowcount
-                        if changed:
-                            conversation=current(self.store,conn,row['conversation_id'])
-                            bump(self.store,conn,conversation,'dispatch-blocked',{'round_id':row['round_id'],'detail':f'{type(error).__name__}: {error}'})
-                        else:
-                            conversation=current(self.store,conn,row['conversation_id'])
-                            self.store._event(conn,project_id=conversation['project_id'],event_type='conversation.dispatch-failed',subject_type='conversation',subject_id=row['conversation_id'],payload={'round_id':row['round_id'],'detail':f'{type(error).__name__}: {error}'})
+                    await asyncio.to_thread(self._queued_dispatch_failed, row, error)
+
+    def _queued_dispatch_failed(self, row, error):
+        from .conversations import current, bump
+        with self.store.transaction() as conn:
+            changed = conn.execute("UPDATE conversation_rounds SET state='needs_attention' WHERE round_id=? AND state='queued'",(row['round_id'],)).rowcount
+            if changed:
+                conversation=current(self.store,conn,row['conversation_id'])
+                bump(self.store,conn,conversation,'dispatch-blocked',{'round_id':row['round_id'],'detail':f'{type(error).__name__}: {error}'})
+            else:
+                conversation=current(self.store,conn,row['conversation_id'])
+                self.store._event(conn,project_id=conversation['project_id'],event_type='conversation.dispatch-failed',subject_type='conversation',subject_id=row['conversation_id'],payload={'round_id':row['round_id'],'detail':f'{type(error).__name__}: {error}'})
+
+    def _schedule_observation(self, attempt_id: str) -> None:
+        # Notifications are hints, never custody. Overflow requests a paged
+        # ledger sweep; admitted raw data remains authoritative on disk.
+        with self._recovery_lock:
+            if self._stopping or attempt_id in self._recovery_pending:
+                return
+            try:
+                self._recovery_queue.put_nowait((attempt_id, False))
+                self._recovery_pending.add(attempt_id)
+                self._observation_progress['queue_highwater'] = max(self._observation_progress['queue_highwater'], self._recovery_queue.qsize())
+            except queue.Full:
+                self._recovery_scan = True
+            loop = self._recovery_loop
+            notify = loop is not None and not self._recovery_running and not self._recovery_notified
+            if notify:
+                self._recovery_notified = True
+        if notify:
+            loop.call_soon_threadsafe(self._ensure_recovery_worker)
+
+    def _ensure_recovery_worker(self) -> None:
+        self._recovery_loop = asyncio.get_running_loop()
+        with self._recovery_lock:
+            self._recovery_notified = False
+            if self._stopping or self._recovery_running:
+                return
+            self._recovery_running = True
+        self._recovery_work = self.store.publication_owners.start('observation-recovery',
+            lambda: self._recovery_loop.run_in_executor(None, self._reconcile_observations))
+        self._recovery_work.add_done_callback(self._recovery_finished)
+
+    def _recovery_finished(self, future) -> None:
+        if not future.cancelled() and future.exception() is not None:
+            self._startup_recovery_failures.append({'error':str(future.exception())})
+        with self._recovery_lock:
+            self._recovery_running = False
+            pending = self._recovery_scan or not self._recovery_queue.empty()
+        if not self._stopping and pending:
+            self._ensure_recovery_worker()
+
+    async def wait_observation_idle(self) -> None:
+        """Join actual discovery/quanta, including work spilled beyond hints."""
+        while self._recovery_work is not None:
+            await asyncio.shield(self._recovery_work)
+            await asyncio.sleep(0)
+            with self._recovery_lock:
+                pending = self._recovery_scan or not self._recovery_queue.empty()
+            if not pending:
+                return
+            self._ensure_recovery_worker()
+
+    def observation_work_status(self) -> dict:
+        with self._recovery_lock:
+            return {**self._observation_progress, 'queued':self._recovery_queue.qsize(),
+                    'discovery_pending':self._recovery_scan, 'queue_limit':32,
+                    'worker_limit':1, 'quantum_records':INDEX_QUANTUM_LINES,
+                    'quantum_bytes':INDEX_QUANTUM_BYTES,
+                    'legacy_streams':len(self._legacy_steps), 'legacy_stream_limit':32,
+                    'stopped':self._recovery_stop.is_set()}
+
+    def _index_terminal_attempt(self, attempt_id: str, *, import_legacy: bool = False) -> bool:
+        """Settle a durable finite legacy receipt, then one CAS index quantum."""
+        observations = ObservationStore(self.store)
+        # The queue flag grants no authority. Only a receipt committed with
+        # orphaning can admit bytes; restored generations detach that authority.
+        state = self.store.get_attempt(attempt_id)
+        if state['state'] in ('leased','running') and state['owner_boot_id'] != self.boot_id:
+            if self.store.reconcile_orphan(attempt_id, self.boot_id):
+                self._observation_progress['orphaned'] = self._observation_progress.get('orphaned',0)+1
+            else:
+                return False
+        membership = observations.membership(attempt_id)
+        if membership is None:
+            return False
+        recovery = observations.legacy_recovery_status(attempt_id)
+        if recovery['state'] in ('pending','failed') and recovery.get('stage')!='before-orphan':
+            if attempt_id not in self._legacy_steps:
+                if len(self._legacy_steps)==32:
+                    return True
+                self._legacy_steps[attempt_id] = observations.legacy_recovery_steps(attempt_id)
+            try:
+                progress = next(self._legacy_steps[attempt_id])
+                self._observation_progress['legacy'] = {'attempt_id':attempt_id, **progress}
+                return True
+            except StopIteration:
+                self._legacy_steps.pop(attempt_id).close()
+            except BaseException:
+                self._legacy_steps.pop(attempt_id).close()
+                raise
+        before = observations.index_status(attempt_id)
+        if before['state'] in ('complete', 'not-indexed'):
+            return False
+        if membership.get('evidence_contract'):
+            # Declared controls and output are retained in CAS. Recovery has no
+            # raw-journal-directory prerequisite and never promotes raw tails.
+            self.store.blobs.get(membership['request_ref'].removeprefix('lattice:blob/'))
+        observations.reindex(attempt_id, 'stdout', max_lines=INDEX_QUANTUM_LINES,
+                             max_bytes=INDEX_QUANTUM_BYTES, cancel_event=self._recovery_stop)
+        after = observations.index_status(attempt_id)
+        return after['state'] not in ('complete', 'not-indexed') and after['indexed_bytes'] > before['indexed_bytes']
 
     def _reconcile_observations(self) -> None:
-        with self.store._connect() as conn:
-            rows = [dict(row) for row in conn.execute("SELECT e.subject_id,e.payload_json FROM events e JOIN attempts a ON a.attempt_id=e.subject_id WHERE e.event_type='attempt.journal' AND a.state IN ('leased','running')")]
-        for row in rows:
-            payload = json.loads(row["payload_json"])
-            root = self.store.config.runs / Path(payload['path']).name
-            # Preserve the historical absolute reference; snapshots retain the
-            # same journal identity under the restored runtime root.
-            request = self.store.blobs.get(payload["request_ref"].removeprefix("lattice:blob/"))
-            if (root / "request.json").read_bytes() != request:
-                raise LatticeConflict("attempt journal request binding changed")
-            ObservationStore(self.store).reconcile_journal(row["subject_id"], root)
+        # A singleton alternates one hinted quantum with one discovered attempt.
+        # Rowid paging prevents continued arrivals from overtaking older rows.
+        # The fixed page and hint window bound aggregate outstanding metadata.
+        cursor = 0
+        scanning = False
+        page = deque()
+        def quantum(attempt_id):
+            self._observation_progress['active'] = attempt_id
+            try:
+                if self._index_terminal_attempt(attempt_id):
+                    self._schedule_observation(attempt_id)
+            except Exception as error:
+                self._observation_progress['failures'] += 1
+                failure = {'attempt_id':attempt_id, 'error':f'{type(error).__name__}: {error}'}
+                self._startup_recovery_failures.append(failure)
+                try:
+                    ObservationStore(self.store).index_failed(attempt_id, 'stdout', error)
+                except Exception as receipt_error:
+                    failure['receipt_error'] = f'{type(receipt_error).__name__}: {receipt_error}'
+            finally:
+                self._observation_progress['quanta'] += 1
+                self._observation_progress['active'] = None
+            # Deliberate foreground opportunity between bounded publications;
+            # neither this interval nor Python scheduling bounds OS I/O latency.
+            self._recovery_stop.wait(.01)
+        while not self._recovery_stop.is_set():
+            did_work = False
+            try:
+                attempt_id, _ = self._recovery_queue.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                with self._recovery_lock:
+                    self._recovery_pending.discard(attempt_id)
+                try:
+                    quantum(attempt_id)
+                finally:
+                    self._recovery_queue.task_done()
+                did_work = True
+            with self._recovery_lock:
+                if not scanning and self._recovery_scan:
+                    self._recovery_scan = False
+                    scanning = True
+                    cursor = 0
+                    with self.store._connect() as conn:
+                        highwater = conn.execute('SELECT COALESCE(MAX(rowid),0) FROM attempts').fetchone()[0]
+            if scanning:
+                if not page:
+                    page.extend(self.store.observation_attempt_page(cursor, through_rowid=highwater))
+                if page:
+                    row = page.popleft()
+                    cursor = row['cursor']
+                    self._observation_progress['discovered'] += 1
+                    quantum(row['attempt_id'])
+                    did_work = True
+                else:
+                    scanning = False
+            if not did_work and not scanning:
+                return
 
     async def stop(self) -> None:
         self._stopping = True
+        self._recovery_stop.set()
         if self._conversation_dispatch_tasks:
             await asyncio.gather(*list(self._conversation_dispatch_tasks),return_exceptions=True)
         owned = list(self._cancellations.items())
@@ -175,6 +404,19 @@ class ExecutionSupervisor:
                 cancel.set()
             if self._tasks:
                 await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+            if self._recovery_work is not None:
+                interrupted = None
+                while not self._recovery_work.done():
+                    try:
+                        await asyncio.shield(self._recovery_work)
+                    except asyncio.CancelledError as error:
+                        interrupted = error
+                self._recovery_work.result()
+                for steps in self._legacy_steps.values():
+                    steps.close()
+                self._legacy_steps.clear()
+                if interrupted is not None:
+                    raise interrupted
         if errors:
             raise ExceptionGroup("Native approval closure failed during shutdown", errors)
 
@@ -199,7 +441,8 @@ class ExecutionSupervisor:
         if attempt["state"] == AttemptState.leased.value and attempt["attempt_id"] not in self._tasks:
             cancel = threading.Event()
             self._cancellations[attempt["attempt_id"]] = cancel
-            task = asyncio.create_task(self._run(attempt["attempt_id"], cancel), name=f"lattice-{attempt['attempt_id']}")
+            task = self.store.publication_owners.start('provider-task:' + attempt['attempt_id'],
+                lambda: asyncio.create_task(self._run(attempt["attempt_id"], cancel), name=f"lattice-{attempt['attempt_id']}"))
             self._tasks[attempt["attempt_id"]] = task
             task.add_done_callback(lambda _task, attempt_id=attempt["attempt_id"]: self._complete_task(attempt_id))
         result = self.store.get_attempt(attempt["attempt_id"])
@@ -209,6 +452,9 @@ class ExecutionSupervisor:
     def _complete_task(self, attempt_id: str) -> None:
         self._tasks.pop(attempt_id, None)
         self._cancellations.pop(attempt_id, None)
+        if not self._stopping:
+            self._schedule_observation(attempt_id)
+            self._ensure_recovery_worker()
         self.kick_conversations()
 
     async def cancel(self, attempt_id: str) -> dict[str, Any]:
@@ -236,11 +482,17 @@ class ExecutionSupervisor:
         invocation = self.store.get_invocation(attempt["invocation_id"])
         project_id = invocation["project_id"]
         journal: Path | None = None
+        interrupted = None
 
         def bound_runtime_receipt(path: Path) -> dict[str, Any]:
             receipt = _runtime_receipt(path, self.store.blobs)
-            from .native_recovery import capture_boundary
-            receipt['conversation_native_boundary'] = capture_boundary(self.store, invocation, receipt)
+            from .native_recovery import capture_head
+            try:
+                status = ObservationStore(self.store).index_status(attempt_id)
+            except Exception as error:
+                status = {'state':'failed', 'error':f'{type(error).__name__}: {error}'}
+            receipt['observation_index'] = status
+            receipt['conversation_native_boundary'] = capture_head(self.store, invocation, receipt)
             return receipt
 
         def recover_runtime_receipt(path: Path | None) -> dict[str, Any] | None:
@@ -250,6 +502,18 @@ class ExecutionSupervisor:
                 return bound_runtime_receipt(path)
             except BaseException as receipt_error:
                 return {"kind": "lattice-runtime-receipt-failure", "error": f"{type(receipt_error).__name__}: {receipt_error}"}
+
+        async def join_work(function, *args):
+            nonlocal interrupted
+            work = asyncio.get_running_loop().run_in_executor(None, function, *args)
+            while True:
+                try:
+                    return await asyncio.shield(work)
+                except asyncio.CancelledError as error:
+                    # A cancelled asyncio waiter is not thread completion.
+                    cancel.set()
+                    interrupted = error
+
 
         try:
             self.store.mark_attempt_running(attempt_id)
@@ -261,32 +525,49 @@ class ExecutionSupervisor:
             adapter = self._adapter(invocation["route"])
             output_contract = OutputContractV2.from_stored(invocation["response_schema"])
 
+            observations = ObservationStore(self.store)
+
             def on_chunk(channel: str, chunk: bytes) -> None:
-                ObservationStore(self.store).append(attempt_id, channel, chunk)
+                # Raw admission precedes reactions; derived work has its own
+                # bounded worker and never holds up the pipe-draining callback.
+                observations.append(attempt_id, channel, chunk, index=False)
+                if channel == 'stdout' and b'\n' in chunk:
+                    self._schedule_observation(attempt_id)
                 self.store.heartbeat_attempt(attempt_id, int(time.time()) + self.store.config.lease_seconds)
 
             def on_journal(root: Path) -> None:
                 nonlocal journal
                 journal = root
-                digest = self.store.blobs.put((root / "request.json").read_bytes())
-                self.store.record_event(project_id=project_id, event_type="attempt.journal", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id":invocation["invocation_id"], "path":str(root), "request_ref":f"lattice:blob/{digest}"})
+                membership = initial_membership(root, self.store.blobs)
+                self.store.record_event(project_id=project_id, event_type="attempt.journal", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id":invocation["invocation_id"], **membership})
 
-            payload, journal = await asyncio.to_thread(
-                invoke_subscription,
-                adapter,
-                prompt=prompt,
-                system_prompt=system_prompt,
-                schema=output_contract.provider_schema(),
-                runs_dir=self.store.config.runs,
-                subject=invocation["invocation_id"],
-                effort=invocation["route"]["effort"],
-                timeout=float(self.store.config.lease_seconds),
-                cancel_event=cancel,
-                on_chunk=on_chunk,
-                on_journal=on_journal,
-                **({"native_approval_callback": NativeApprovalCallback(self.store, attempt_id, owner_boot_id=self.boot_id, cancel_event=cancel)} if invocation["route"]["approval_policy"] == "on-request" else {}),
-                **execution_policy(invocation["route"]),
-            )
+            def on_input_admitted(offset: int, raw: bytes) -> None:
+                ObservationStore(self.store).admit_input(attempt_id, offset, raw)
+
+            def on_sidecar(name: str, offset: int, raw: bytes, source: dict) -> None:
+                ObservationStore(self.store).append(attempt_id, f'sidecar:{name}', raw, offset=offset, source=source, index=False)
+
+            self._recovery_loop = asyncio.get_running_loop()
+            def invoke_provider():
+                return invoke_subscription(
+                    adapter,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    schema=output_contract.provider_schema(),
+                    runs_dir=self.store.config.runs,
+                    subject=invocation["invocation_id"],
+                    effort=invocation["route"]["effort"],
+                    timeout=float(self.store.config.lease_seconds),
+                    cancel_event=cancel,
+                    on_chunk=on_chunk,
+                    on_journal=on_journal,
+                    on_input_admitted=on_input_admitted,
+                    on_sidecar=on_sidecar,
+                    **({"native_approval_callback": NativeApprovalCallback(self.store, attempt_id, owner_boot_id=self.boot_id, cancel_event=cancel)} if invocation["route"]["approval_policy"] == "on-request" else {}),
+                    **execution_policy(invocation["route"]),
+                )
+
+            payload, journal = await join_work(invoke_provider)
             if output_contract.mode == "conversation":
                 response = payload.get("response")
                 if not isinstance(response, str):
@@ -310,10 +591,10 @@ class ExecutionSupervisor:
                     raise SubscriptionInvocationFailed("malformed_output", f"provider response lacked contracted {output_contract.mode} content", journal=journal)
                 extension = "md" if output_contract.mode == "markdown" else "txt"
                 artifacts = [{"name": f"result.{extension}", "media_type": output_contract.media_type or "text/plain", "content": response}]
-            self.store.finish_successful_attempt(attempt_id, response=response, artifacts=artifacts, journal_path=str(journal), runtime_receipt=bound_runtime_receipt(journal))
+            self.store.finish_successful_attempt(attempt_id, response=response, artifacts=artifacts, journal_path=str(journal), runtime_receipt=await join_work(bound_runtime_receipt, journal))
         except SubscriptionInvocationFailed as error:
             terminal = AttemptState.interrupted if error.kind == "operator_interruption" else AttemptState.failed
-            receipt = recover_runtime_receipt(error.journal)
+            receipt = await join_work(recover_runtime_receipt, error.journal)
             self.store.finish_attempt(attempt_id, state=terminal, failure_kind=error.kind, error_text=str(error), journal_path=str(error.journal) if error.journal else None, runtime_receipt=receipt)
         except BaseException as error:  # execution boundary must always terminalize
             self.store.finish_attempt(
@@ -322,5 +603,10 @@ class ExecutionSupervisor:
                 failure_kind="harness_failure",
                 error_text=f"{type(error).__name__}: {error}",
                 journal_path=str(journal) if journal else None,
-                runtime_receipt=recover_runtime_receipt(journal),
+                runtime_receipt=await join_work(recover_runtime_receipt, journal),
             )
+
+        # Successful work keeps its result even if its waiter was cancelled
+        # during derived processing. Re-raise only after actual terminalization.
+        if interrupted is not None:
+            raise interrupted

@@ -1,6 +1,8 @@
 """Operator-independent conversation dispatch and exact portable reconstruction."""
 from __future__ import annotations
 
+from .maintenance import MaintenanceDeferred
+
 import base64
 import json
 import uuid
@@ -77,32 +79,66 @@ class ConversationService:
                         requests = {}
                         open_ids = {}
                         sequence = 0
+                        observations = ObservationStore(self.store)
+                        recovery = observations.legacy_recovery_status(attempt_id)
+                        if recovery['state']=='historical-detached' and recovery['admission_state']!='completed':
+                            # A restore detaches import authority, not knowledge
+                            # of possibly mutating output awaiting admission.
+                            if any(t not in READ_ONLY_TOOLS for t in inv['route']['tools']):
+                                requests['legacy-recovery'] = {'name':'unadmitted-legacy-recovery', 'receipt':recovery}
+                        membership = observations.membership(attempt_id)
+                        declarations = membership.get('channels', {}) if membership and membership.get('evidence_contract') else None
+                        if declarations is not None and attempt.get('failure_kind') in ('process_restart', 'historical_restore') and any(t not in READ_ONLY_TOOLS for t in inv['route']['tools']):
+                            # A crash can occur after native mutation/raw sync
+                            # and before ledger admission. Mutable raw tails
+                            # cannot establish or discharge accepted authority.
+                            requests['provider-crash-boundary'] = {'name':'unobserved-provider-effects', 'reason':'Declared mutating execution ended without a settled admission boundary.'}
                         with self.store._connect() as conn:
-                            channels = [r[0] for r in conn.execute("SELECT DISTINCT json_extract(payload_json,'$.channel') FROM events WHERE subject_id=? AND event_type='attempt.chunk'", (attempt_id,))]
+                            channels = [r[0] for r in conn.execute("SELECT DISTINCT json_extract(payload_json,'$.channel') FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk'", (attempt_id,))]
                         for channel in sorted(channels):
-                            raw = ObservationStore(self.store).bytes(attempt_id, channel)
+                            raw = observations.bytes(attempt_id, channel)
                             digest = sha256_bytes(raw)
-                            active_evidence.append({'observation_id':f'{attempt_id}:{channel}:{digest}','attempt_id':attempt_id,'channel':channel,'sha256':digest,**exact_text(raw)})
+                            active_evidence.append({'observation_id':f'{attempt_id}:{channel}:{digest}','attempt_id':attempt_id,'channel':channel,'sha256':digest,
+                                                    **(declarations[channel] if declarations is not None else {}), 'index':observations.index_status(attempt_id, channel), **exact_text(raw)})
+                        if declarations is not None and 'stdin' in declarations:
+                            raw = observations.input_bytes(attempt_id)
+                            if raw:
+                                digest = sha256_bytes(raw)
+                                active_evidence.append({'observation_id':f'{attempt_id}:stdin:{digest}','attempt_id':attempt_id,'channel':'stdin','sha256':digest,
+                                                        **declarations['stdin'], 'acceptance':'local-attempted-delivery', **exact_text(raw)})
                         # Reconstruct action facts from authoritative bytes as well as
                         # exposing indexed events; a missing derived index must not
                         # turn an unacknowledged mutation into an empty success.
                         for channel in sorted(channels):
-                            if channel!='stdout':
+                            declaration = declarations[channel] if declarations is not None else None
+                            if (declaration is None and channel!='stdout') or (declaration is not None and declaration['role']!='provider-output'):
                                 continue
-                            raw = ObservationStore(self.store).bytes(attempt_id,channel)
-                            for line in raw.split(b'\n'):
+                            open_ids = {}  # Results on another stream cannot acknowledge this stream's actions.
+                            raw = observations.bytes(attempt_id,channel)
+                            # Legacy membership has no parser declaration. Only the
+                            # supported Claude/Codex stdout routes supply JSONL.
+                            parser = declaration['parser'] if declaration is not None else ('provider-jsonl' if inv['route']['provider'] in {'anthropic','openai'} else 'opaque')
+                            lines = raw.split(b'\n') if parser=='provider-jsonl' else [raw]
+                            for index, line in enumerate(lines):
                                 if not line.strip():
                                     continue
                                 try:
+                                    if parser!='provider-jsonl' or index==len(lines)-1:
+                                        raise ValueError('opaque or incomplete provider record')
                                     message = strict_json_loads(line)
                                     facts = normalize(message) if isinstance(message,dict) else []
-                                except (ValueError,UnicodeDecodeError):
+                                    if not isinstance(message,dict) or not facts:
+                                        raise ValueError('unknown provider record')
+                                except (ValueError,UnicodeDecodeError,RecursionError):
                                     if inv['route']['tools'] and any(t not in READ_ONLY_TOOLS for t in inv['route']['tools']):
-                                        key=f'unparsed:{sequence}'
-                                        requests[key]={'name':'unparsed-provider-record','source_sha256':sha256_bytes(line)}
+                                        key=f'unparsed:{channel}:{sha256_bytes(line)}' if declaration is not None else f'unparsed:{sequence}'
+                                        requests[key]={'name':'unparsed-provider-record','source_sha256':sha256_bytes(line),
+                                                       **({'channel':channel,'stream_id':declaration['stream_id']} if declaration is not None else {})}
                                         sequence+=1
                                     continue
                                 for fact in facts:
+                                    if declaration is not None:
+                                        fact = {**fact, 'channel':channel, 'stream_id':declaration['stream_id']}
                                     if fact['kind']=='tool-request':
                                         provider_id=fact.get('id')
                                         matched=open_ids.get(provider_id,[]) if provider_id is not None else []
@@ -170,6 +206,12 @@ class ConversationService:
             observations = [o for o in observations if o['observation_id'] not in selection['omitted_observation_ids']]
             artifacts = [a for a in artifacts if a['artifact_id'] not in selection['omitted_artifact_ids']]
         blockers = []
+        pending_invocations = {e['invocation_id'] for r in rounds if target and r['round_id']==target['round_id'] for e in r['executions']}
+        raw_recovery = [{'attempt_id':a['attempt_id'], **ObservationStore(self.store).legacy_recovery_status(a['attempt_id'])}
+                        for inv in invocations if inv['invocation_id'] in pending_invocations for a in inv['attempts']]
+        for recovery in raw_recovery:
+            if recovery['state'] in ('pending','failed'):
+                blockers.append({'code':'legacy_raw_recovery','detail':'Pinned legacy evidence admission must settle before continuation.', **recovery})
         if invocations and invocations[-1]['attempts'] and invocations[-1]['attempts'][-1].get('failure_kind') == 'context_limit' and not route_changed and selection == carried_selection:
             blockers.append({'code':'provider_context_limit','detail':'The provider rejected this context as too large. Select retained context or a different route before continuing.'})
         if target is None:
@@ -204,7 +246,7 @@ class ConversationService:
         material = {'conversation_id':conversation_id,'revision':conversation['revision'],
                     'round_id':target['round_id'] if target else None, 'state':target['state'] if target else None,
                     'policy':selected_policy,'mode':'native' if selected_policy!='portable' and native['eligible'] else 'portable','native':native,'request':request,
-                    'route':selected_route, 'route_changed':route_changed, 'history':history,
+                    'route':selected_route, 'route_changed':route_changed, 'history':history, 'raw_recovery':raw_recovery,
                     'context_selection':selection,'omissions':omissions,'available_context':available_context,
                     'context_selection_explicit':context_selection is not None,
                     'prior_steering':next((r['operator_steering'] for r in rounds if target and r['round_id']==target['round_id']),[]),
@@ -354,6 +396,8 @@ class ConversationService:
             return result  # Replay the admitted receipt, never retry a failed dispatch.
         try:
             await self.supervisor.execute(invocation_id,ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}"))
+        except MaintenanceDeferred:
+            raise
         except Exception as error:
             self.dispatch_failed(invocation_id,error)
             raise

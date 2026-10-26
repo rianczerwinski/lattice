@@ -14,32 +14,29 @@ from lattice.execution.process import ProcessCancelled, ProcessInputLimit, Proce
 @pytest.fixture
 def stdin_writes(monkeypatch):
     """Observe the actual pipe-write boundary, before child scheduling can hide it."""
+    import os
     real_popen = subprocess.Popen
+    real_write = os.write
+    streams = []
     writes = []
     entered = threading.Event()
     returned = threading.Event()
-
-    class ObservedInput:
-        def __init__(self, stream):
-            self.stream = stream
-
-        def write(self, message):
-            writes.append(message)
-            entered.set()
-            result = self.stream.write(message)
-            returned.set()
-            return result
-
-        def __getattr__(self, name):
-            return getattr(self.stream, name)
-
     def spawn(*args, **kwargs):
         proc = real_popen(*args, **kwargs)
         if proc.stdin is not None:
-            proc.stdin = ObservedInput(proc.stdin)
+            streams.append(proc.stdin)
         return proc
-
-    monkeypatch.setattr(subprocess, "Popen", spawn)
+    def write(fd, data):
+        selected = any(not stream.closed and stream.fileno()==fd for stream in streams)
+        if selected:
+            entered.set()
+        count = real_write(fd, data)
+        if selected:
+            writes.append(bytes(data[:count]))
+            returned.set()
+        return count
+    monkeypatch.setattr(subprocess, 'Popen', spawn)
+    monkeypatch.setattr(os, 'write', write)
     return writes, entered, returned
 
 
@@ -178,7 +175,7 @@ def test_inflight_input_writer_does_not_prevent_shutdown(stdin_writes, ending):
     def observe(channel, chunk):
         if channel == "stdout" and b"ready" in chunk:
             assert stdin_writes[1].wait(1), "writer must have entered the real pipe write"
-            assert not stdin_writes[2].is_set(), "oversized input write must still be in flight"
+            assert sum(map(len, stdin_writes[0])) < 2 * 1024 * 1024, "the complete oversized frame must not fit in the blocked pipe"
             ready.set()
             if ending == "cancel":
                 cancel.set()

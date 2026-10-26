@@ -817,7 +817,41 @@ def _provider_failure_text(stdout: str, stderr: str) -> str:
             str(terminal.get(field) or "")
             for field in ("result", "errors", "terminal_reason")
         )
+    else:
+        # Codex failure frames carry their own diagnostic. Earlier command or
+        # assistant content can contain policy/refusal words without causing
+        # the terminal failure. Do not classify those historical words.
+        diagnostics = []
+        for line in stdout.split('\n'):
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            message = record.get('message') if record.get('type') == 'error' else None
+            if record.get('type') == 'turn.failed' and isinstance(record.get('error'), dict):
+                message = record['error'].get('message')
+            if isinstance(message, str):
+                diagnostics.append(message)
+        if diagnostics:
+            diagnostic_stdout = '\n'.join(diagnostics)
     return f"{diagnostic_stdout}\n{stderr}".casefold()
+
+
+def _codex_input_too_large(stderr: str) -> bool:
+    # Official turn/start stderr includes a JSON-RPC data object. Match that
+    # boundary, not an arbitrary input_error_code string quoted by a model.
+    for line in stderr.split('\n'):
+        if not line.startswith('Error: turn/start: turn/start failed:') or ', data: ' not in line:
+            continue
+        try:
+            data = json.loads(line.split(', data: ', 1)[1])
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(data, dict) and data.get('input_error_code') == 'input_too_large':
+            return True
+    return False
 
 
 def _provider_api_error_status(stdout: str) -> int | None:
@@ -832,6 +866,10 @@ def provider_failure_diagnostic_code(stdout: str, stderr: str) -> str | None:
     """Expose only a bounded provider cause, never untrusted provider prose."""
 
     text = _provider_failure_text(stdout, stderr)
+    if _codex_input_too_large(stderr):
+        return 'input_too_large'
+    if 'selected model is at capacity' in text:
+        return 'model_capacity'
     if "monthly spend limit" in text:
         return "monthly_spend_limit"
     if "enotfound" in text or "eai_again" in text:
@@ -879,7 +917,7 @@ def classify_provider_failure(returncode: int, stdout: str, stderr: str) -> str:
         return "subscription_exhausted"
     if "structured_output_retry_exhausted" in text or "failed to provide valid structured output after" in text:
         return "malformed_output"
-    if any(marker in text for marker in ('prompt is too long', 'context length exceeded', 'context window exceeded', 'maximum context length')):
+    if _codex_input_too_large(stderr) or any(marker in text for marker in ('prompt is too long', 'context length exceeded', 'context window exceeded', 'maximum context length')):
         return 'context_limit'
     if "rate limit" in text or "too many requests" in text or "quota" in text or _provider_api_error_status(stdout) == 429:
         return "rate_limit"
@@ -887,6 +925,8 @@ def classify_provider_failure(returncode: int, stdout: str, stderr: str) -> str:
     # prompt. Claude can report this in a terminal JSON result with exit code 0.
     if any(marker in text for marker in ("connection refused", "connectionrefused", "econnrefused", "went to sleep mid-response")):
         return "outage"
+    if 'selected model is at capacity' in text:
+        return 'outage'
     if "policy" in text or "refus" in text or "not allowed" in text:
         return "policy_refusal"
     if "timeout" in text or "timed out" in text:
@@ -1122,6 +1162,8 @@ def invoke_subscription(
     cancel_event: threading.Event | None = None,
     on_chunk: Callable[[str, bytes], None] | None = None,
     on_journal: Callable[[Path], None] | None = None,
+    on_input_admitted: Callable[[int, bytes], None] | None = None,
+    on_sidecar: Callable[[str, int, bytes, dict], None] | None = None,
     execution_profile: str = "compiled-fresh",
     session_policy: str | None = None,
     continuation_mode: str | None = None,
@@ -1254,10 +1296,12 @@ def invoke_subscription(
             streaming_input = claude.StreamingInput(input_text)
 
         def observe_output(channel: str, chunk: bytes) -> None:
-            if streaming_input is not None:
-                streaming_input.observe(channel, chunk)
             if on_chunk is not None:
                 on_chunk(channel, chunk)
+            if streaming_input is not None:
+                streaming_input.observe(channel, chunk)
+
+        from .provider_evidence import channel_declarations
 
         bind_request(
             journal,
@@ -1268,6 +1312,7 @@ def invoke_subscription(
             resume_strategy=adapter.harness,
             tool_policy="isolated-subscription-cli",
             metadata={
+                "evidence_channels": channel_declarations(journal.root, adapter.provider_code, observed_files, has_input=input_text is not None),
                 "adapter": adapter.definition(),
                 "schema": transport_schema,
                 "binary": binary,
@@ -1292,6 +1337,7 @@ def invoke_subscription(
                 cwd=execution_cwd, env=execution_environment,
                 journal_root=journal.root, cancel_event=cancel_event,
                 approval=native_approval_callback, on_chunk=on_chunk,
+                on_input_admitted=on_input_admitted,
             ) if interactive else run_bounded(
                 command,
                 timeout=timeout,
@@ -1303,6 +1349,8 @@ def invoke_subscription(
                 observed_files=observed_files,
                 cancel_event=cancel_event,
                 on_chunk=observe_output,
+                on_input_admitted=on_input_admitted,
+                on_sidecar=on_sidecar,
             )
         except subprocess.TimeoutExpired as error:
             finish_run_journal(journal, "timeout", failure_kind="timeout")
@@ -1336,7 +1384,7 @@ def invoke_subscription(
             ) from error
         if result.returncode != 0:
             kind = classify_provider_failure(result.returncode, result.stdout, result.stderr)
-            diagnostic = provider_failure_diagnostic_code(result.stdout, result.stderr) if kind in {"outage", "subscription_exhausted", "rate_limit"} else None
+            diagnostic = provider_failure_diagnostic_code(result.stdout, result.stderr) if kind in {"outage", "subscription_exhausted", "rate_limit", "context_limit"} else None
             finish_run_journal(
                 journal, "failed", failure_kind=kind, returncode=result.returncode,
                 **({"diagnostic_code": diagnostic} if diagnostic else {}),

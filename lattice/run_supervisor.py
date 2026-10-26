@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .maintenance import Maintenance
+
 import asyncio
 import logging
 import os
@@ -181,28 +183,44 @@ class DurableRunSupervisor:
         self._failures: dict[str, dict[str, Any]] = {}
         self._failed_executions: dict[str, _LocalExecution] = {}
         self.startup_reconciliation: dict[str, list[str]] = {"adopted_attempt_ids": [], "orphaned_attempt_ids": [], "processes_proven_dead": []}
+        self.startup_reconciliation_counts = {'counts': {key: 0 for key in self.startup_reconciliation}, 'truncated': False}
 
-    async def start(self) -> dict[str, list[str]]:
+    async def start(self, *, recovering: bool = False) -> dict[str, list[str]]:
+        if not recovering and await asyncio.to_thread(Maintenance(self.store).held):
+            return {"maintenance_held": []}
+        from .historical_restore import check_boundary
+        self.store.historical_restore = await asyncio.to_thread(check_boundary, self.store.config.data_root.resolve())
         self.journal_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.journal_root, 0o700)
         proven_dead: list[str] = []
-        for attempt in self.store.active_run_attempts():
-            attempt_root = self.journal_root / attempt["run_id"] / attempt["attempt_id"]
-            record_path = attempt_root / "process.json"
-            if attempt["process_identity"] is None and not record_path.exists():
-                # The exec gate cannot open before process.json is durable and
-                # the database binding follows it. No record means no project
-                # code from this attempt could have run.
-                continue
+        reconciliation = {'adopted_attempt_ids': [], 'orphaned_attempt_ids': []}
+        counts = {key: 0 for key in (*reconciliation, 'processes_proven_dead')}
+        pages = self.store._startup_pages('run_attempts', "SELECT rowid AS _cursor,* FROM run_attempts WHERE state IN ('running','waiting','stopping') AND owner_boot_id<>?", (self.boot_id,))
+        def process_record(attempt):
+            attempt = self.store._decode_run_attempt(attempt)
+            attempt_root = self.journal_root / attempt['run_id'] / attempt['attempt_id']
+            record_path = attempt_root / 'process.json'
+            if attempt['process_identity'] is None and not record_path.exists():
+                return None  # Closed exec gate: project work never released.
             if not record_path.is_file():
                 raise OSError(f"active durable run lost its process identity record: {attempt['attempt_id']}")
-            identity = load_process_identity(record_path, run_id=attempt["run_id"], attempt_id=attempt["attempt_id"], attempt_root=attempt_root)
-            if attempt["process_identity"] is not None and canonical_bytes(attempt["process_identity"]) != canonical_bytes(identity.model_dump(mode="json")):
+            identity = load_process_identity(record_path, run_id=attempt['run_id'], attempt_id=attempt['attempt_id'], attempt_root=attempt_root)
+            if attempt['process_identity'] is not None and canonical_bytes(attempt['process_identity']) != canonical_bytes(identity.model_dump(mode='json')):
                 raise OSError(f"active durable-run ledger identity disagrees with its process record: {attempt['attempt_id']}")
-            if await asyncio.to_thread(terminate_and_prove_process_dead, identity):
-                proven_dead.append(attempt["attempt_id"])
-        reconciliation = self.store.reconcile_run_orphans(self.boot_id)
-        self.startup_reconciliation = {**reconciliation, "processes_proven_dead": proven_dead}
+            return identity
+        while (page := await _complete_io(next, pages, None)) is not None:
+            for attempt in page:
+                identity = await _complete_io(process_record, attempt)
+                if identity is not None and await _complete_io(terminate_and_prove_process_dead, identity):
+                    counts['processes_proven_dead'] += 1
+                    if len(proven_dead) < 100:
+                        proven_dead.append(attempt['attempt_id'])
+            result = await _complete_io(self.store.reconcile_run_orphans, self.boot_id, _attempt_ids=tuple(row['attempt_id'] for row in page))
+            for key, identities in result.items():
+                counts[key] += len(identities)
+                reconciliation[key].extend(identities[:max(0, 100 - len(reconciliation[key]))])
+        self.startup_reconciliation = {**reconciliation, 'processes_proven_dead': proven_dead}
+        self.startup_reconciliation_counts = {'counts': counts, 'truncated': any(value > 100 for value in counts.values())}
         return self.startup_reconciliation
 
     async def execute(self, run_id: str, idempotency_key: str) -> dict[str, Any]:
@@ -350,7 +368,8 @@ class DurableRunSupervisor:
             journal=journal,
             process_identity=spawned.process_identity,
         )
-        execution.task = asyncio.create_task(self._monitor(execution), name=f"durable-run:{attempt_id}")
+        execution.task = self.store.publication_owners.start('durable-task:' + attempt_id,
+            lambda: asyncio.create_task(self._monitor(execution), name=f"durable-run:{attempt_id}"))
         self._executions[attempt_id] = execution
         execution.task.add_done_callback(lambda task: self._execution_done(execution, task))
         return self.store.get_run_attempt(attempt_id)
@@ -431,6 +450,9 @@ class DurableRunSupervisor:
         A future restored-generation resolver must supply that generation's
         store and journal_root. Current paths alone are not restore receipts.
         """
+        from .historical_restore import is_historical
+        if is_historical(self.store, 'run_attempts', attempt['attempt_id']):
+            return {'status': 'historical-detached', 'logs': 'admitted-cas', 'raw_tails': 'diagnostic-only'}
         descriptor = None
         try:
             source = self.store.run_terminal_projection_source(attempt["attempt_id"])

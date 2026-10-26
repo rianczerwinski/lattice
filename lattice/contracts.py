@@ -1378,3 +1378,26 @@ class WorkflowAutomationGrantRequest(StrictModel):
     expected_revision: int = Field(ge=1)
     enabled: bool
     pack_canonical_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class MaintenanceTransitionV1(StrictModel):
+    contract_version: Literal["MaintenanceTransition/1.0"] = "MaintenanceTransition/1.0"
+    action: Literal["drain", "freeze", "release", "adopt-restore"]
+    maintenance_id: str = Field(min_length=1, max_length=200)
+    owner: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=2000)
+    expected_event_id: str | None
+    identity: dict[str, str | int]
+    deadline_epoch: int | None = Field(default=None, ge=0)
+
+    restore_receipt: dict[str, str | int] | None = None
+    source_identity: dict[str, str | int] | None = None
+
+    @model_validator(mode="after")
+    def restore_adoption_binding(self) -> "MaintenanceTransitionV1":
+        if self.action == 'adopt-restore':
+            if self.restore_receipt is None or self.source_identity is None:
+                raise ValueError('restore adoption requires exact receipt and source identity')
+        elif self.restore_receipt is not None or self.source_identity is not None:
+            raise ValueError('restore binding is only valid for adopt-restore')
+        return self

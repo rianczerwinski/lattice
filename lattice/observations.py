@@ -6,11 +6,15 @@ UTF-8/JSON tails remain bytes, never invented completed provider messages.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 
-from .canonical import strict_json_loads
+from .canonical import sha256_json, strict_json_loads
 from .execution.providers.claude import is_synthetic_error
+from .execution.provider_evidence import CONTRACT
 from .store import LatticeConflict
 
 
@@ -77,6 +81,16 @@ def normalize(message: dict) -> list[dict]:
         records.append({'kind': 'failure', 'detail': message})
     elif kind == 'stream_event' and not records:
         records.append({'kind': 'partial', 'detail': message.get('event')})
+    # Recognized protocol records with no action facts still have meaning.
+    # Unknown kinds/subtypes stay empty so recovery retains effect uncertainty.
+    if not records and (
+        kind in ('turn.started', 'turn.completed', 'rate_limit_event')
+        or (kind in ('item.started', 'item.updated', 'item.completed')
+            and isinstance(message.get('item'), dict)
+            and message['item'].get('type') in ('reasoning', 'todo_list'))
+        or (kind == 'system' and message.get('subtype') in ('status', 'session_state_changed'))
+    ):
+        records.append({'kind':'lifecycle','detail':message})
     return records
 
 
@@ -94,10 +108,10 @@ class ObservationStore:
         with self.store._connect() as conn:
             return self._bytes(conn, attempt_id, channel)
 
-    def _bytes(self, conn, attempt_id, channel):
+    def _bytes(self, conn, attempt_id, channel, event_type='attempt.chunk'):
         pieces = []
         offset = 0
-        for event in self._events(conn, attempt_id, 'attempt.chunk'):
+        for event in self._events(conn, attempt_id, event_type):
             value = event['payload']
             if value['channel'] != channel:
                 continue
@@ -108,53 +122,481 @@ class ObservationStore:
             offset += len(chunk)
         return b''.join(pieces)
 
-    def append(self, attempt_id: str, channel: str, chunk: bytes, *, offset: int | None = None):
+    def _version(self, conn, attempt_id, event_type):
+        # No JSON channel filter: events_subject_seq answers this seek without
+        # walking another channel's history, including while holding the writer.
+        row = conn.execute("SELECT seq FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type=? ORDER BY seq DESC LIMIT 1", (attempt_id, event_type)).fetchone()
+        return row[0] if row else 0
+
+    def _latest_event(self, conn, attempt_id, event_type, channel=None):
+        query = "SELECT seq,payload_json FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type=?"
+        args = [attempt_id, event_type]
+        if channel is not None and event_type in ('attempt.chunk', 'attempt.input-admitted', 'attempt.observation'):
+            latest = conn.execute(query + ' ORDER BY seq DESC LIMIT 1', args).fetchone()
+            if latest is None:
+                return None
+            payload = json.loads(latest['payload_json'])
+            if payload.get('channel') == channel:
+                return {'seq':latest['seq'], 'payload':payload}
+            cursor = payload.get('channel_cursors', {}).get(channel)
+            if cursor is not None:
+                row = conn.execute(query + ' AND seq=?', [*args, cursor]).fetchone()
+                value = json.loads(row['payload_json']) if row else None
+                if value is None or value.get('channel') != channel or cursor >= latest['seq']:
+                    raise LatticeConflict('observation channel cursor disagrees with its ledger source')
+                return {'seq':row['seq'], 'payload':value}
+            if payload.get('channel_cursors_complete'):
+                return None
+            # Older writers did not carry cursors. Never infer absence or
+            # stronger integrity from a missing new field.
+        if channel is not None:
+            query += " AND json_extract(payload_json,'$.channel')=?"
+            args.append(channel)
+        row = conn.execute(query + ' ORDER BY seq DESC LIMIT 1', args).fetchone()
+        return {'seq':row['seq'], 'payload':json.loads(row['payload_json'])} if row else None
+
+    def _cursor_metadata(self, conn, attempt_id, event_type):
+        """Carry bounded seeks to prior channels, bound to immutable event rows.
+
+        The caller's event-type version check invalidates concurrent writes.
+        This is ledger metadata, not a process cache or an admission authority.
+        Legacy/mixed writers retain the conservative descending-query fallback.
+        """
+        latest = self._latest_event(conn, attempt_id, event_type)
+        value = latest['payload'] if latest else {}
+        cursors = dict(value.get('channel_cursors', {}))
+        if latest and 'channel' in value:
+            cursors[value['channel']] = latest['seq']
+        complete = latest is None or value.get('channel_cursors_complete', False)
+        if len(cursors) > 16:
+            cursors = dict(sorted(cursors.items(), key=lambda item:item[1], reverse=True)[:16])
+            complete = False
+        return {'channel_cursors':cursors, 'channel_cursors_complete':complete}
+
+    def _latest(self, conn, attempt_id, event_type, channel=None):
+        event = self._latest_event(conn, attempt_id, event_type, channel)
+        return event['payload'] if event else None
+
+    def membership(self, attempt_id: str):
+        with self.store._connect() as conn:
+            membership = self._latest(conn, attempt_id, 'attempt.journal')
+        if membership and membership.get('evidence_contract') not in (None, CONTRACT):
+            raise LatticeConflict('unsupported provider evidence contract')
+        return membership
+
+    def prepare_legacy_recovery(self, attempt_id: str) -> dict | None:
+        """Pin observed source bytes in CAS before atomically orphaning a worker.
+
+        CAS publication is not admission. Only the pending ledger receipt grants
+        import authority, and only for these exact finite bytes, on any boot.
+        """
+        membership = self.membership(attempt_id)
+        from .historical_restore import is_historical
+        if not membership or membership.get('evidence_contract') or is_historical(self.store, 'attempts', attempt_id):
+            return None
+        root = self.store.config.runs / Path(membership['path']).name
+        request = self.store.blobs.get(membership['request_ref'].removeprefix('lattice:blob/'))
+        if (root/'request.json').read_bytes() != request:
+            raise LatticeConflict('attempt journal request binding changed')
+        sources = {}
+        for channel in ('stdout', 'stderr'):
+            path = root / (channel+'.log')
+            try:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+                with os.fdopen(descriptor, 'rb') as stream:
+                    identity = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(identity.st_mode) or path.is_symlink():
+                        raise LatticeConflict('legacy recovery source is not a regular file')
+                    remaining = identity.st_size
+                    digest = hashlib.sha256()
+                    while remaining:
+                        chunk = stream.read(min(1024*1024, remaining))
+                        if not chunk:
+                            raise LatticeConflict('legacy recovery source truncated during pinning')
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+            except FileNotFoundError:
+                sources[channel] = {'absent':True}
+                continue
+            # Existing descriptor-bound CAS publication checks the exact hash
+            # and finite size, rather than trusting a timestamp as identity.
+            value, size = self.store.blobs.put_file(path, expected_sha256=digest.hexdigest(), expected_bytes=identity.st_size)
+            sources[channel] = {'content_ref':f'lattice:blob/{value}', 'sha256':value, 'byte_count':size,
+                                'device':identity.st_dev, 'inode':identity.st_ino}
+        return {'state':'pending', 'contract':'legacy-raw-recovery-v1', 'membership_sha256':sha256_json(membership),
+                'request_ref':membership['request_ref'], 'sources':sources}
+
+    def legacy_recovery_status(self, attempt_id: str) -> dict:
+        with self.store._connect() as conn:
+            receipt = self._latest_event(conn, attempt_id, 'attempt.legacy-recovery')
+        if receipt is None:
+            with self.store._connect() as conn:
+                failure = self._latest_event(conn, attempt_id, 'attempt.legacy-recovery-pin-failed')
+            return {**failure['payload'], 'receipt_seq':failure['seq']} if failure else {'state':'not-required'}
+        from .historical_restore import is_historical
+        payload = receipt['payload']
+        return {**payload, 'receipt_seq':receipt['seq'],
+                **({'state':'historical-detached', 'admission_state':payload['state']} if is_historical(self.store, 'attempts', attempt_id) else {})}
+
+    def legacy_pin_failed(self, attempt_id: str, error: Exception) -> None:
+        """Retain pin failure without orphaning or granting import authority."""
+        attempt = self.store.get_attempt(attempt_id)
+        invocation = self.store.get_invocation(attempt['invocation_id'])
+        payload = {'state':'failed', 'stage':'before-orphan', 'error':f'{type(error).__name__}: {error}'}
+        with self.store.transaction() as conn:
+            if self._latest(conn, attempt_id, 'attempt.legacy-recovery-pin-failed') != payload:
+                self.store._event(conn, project_id=invocation['project_id'], event_type='attempt.legacy-recovery-pin-failed',
+                                  subject_type='attempt', subject_id=attempt_id, payload=payload)
+
+    def _legacy_recovery_state(self, attempt_id: str, receipt: dict, state: str, error: Exception | None = None) -> None:
+        payload = {k:v for k,v in receipt.items() if k not in ('receipt_seq','error','state')}
+        payload['state'] = state
+        if error is not None:
+            payload['error'] = f'{type(error).__name__}: {error}'
+        attempt = self.store.get_attempt(attempt_id)
+        invocation = self.store.get_invocation(attempt['invocation_id'])
+        with self.store.transaction() as conn:
+            latest = self._latest(conn, attempt_id, 'attempt.legacy-recovery')
+            if latest is None or latest['state']=='completed' or latest==payload:
+                return
+            self.store._event(conn, project_id=invocation['project_id'], event_type='attempt.legacy-recovery',
+                              subject_type='attempt', subject_id=attempt_id, payload=payload)
+
+    def legacy_recovery_steps(self, attempt_id: str):
+        """Stream pinned verification, prefix comparison and finite admissions.
+
+        Each yield releases the shared scheduler after at most 256 KiB of
+        source work or one admitted extent. A replacement operator repeats
+        verification, then resumes from durable offsets, never from raw logs.
+        """
+        receipt = self.legacy_recovery_status(attempt_id)
+        if receipt['state'] not in ('pending','failed') or receipt.get('stage')=='before-orphan':
+            return
+        try:
+            if sha256_json(self.membership(attempt_id)) != receipt['membership_sha256']:
+                raise LatticeConflict('legacy recovery membership changed after pinning')
+            for channel, source in receipt['sources'].items():
+                size = source.get('byte_count', 0)
+                if source.get('absent'):
+                    with self.store._connect() as conn:
+                        prior = self._latest(conn, attempt_id, 'attempt.chunk', channel)
+                        prior_size = (prior['offset']+prior['byte_count'] if prior and 'offset' in prior else conn.execute("SELECT COALESCE(SUM(json_extract(payload_json,'$.byte_count')),0) FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk' AND json_extract(payload_json,'$.channel')=?",(attempt_id,channel)).fetchone()[0])
+                    if prior_size:
+                        raise LatticeConflict('absent pinned source has admitted bytes')
+                    continue
+                path = self.store.blobs.path_for(source['sha256'])
+                descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+                with os.fdopen(descriptor, 'rb') as pinned:
+                    before = os.fstat(pinned.fileno())
+                    if not stat.S_ISREG(before.st_mode) or before.st_size != size:
+                        raise LatticeConflict('pinned legacy source extent changed')
+                    digest = hashlib.sha256()
+                    remaining = size
+                    while remaining:
+                        raw = pinned.read(min(256*1024,remaining))
+                        if not raw:
+                            raise LatticeConflict('pinned legacy source truncated')
+                        remaining -= len(raw)
+                        digest.update(raw)
+                        yield {'phase':'verifying-pinned','channel':channel,'bytes':len(raw)}
+                    if pinned.read(1) or digest.hexdigest()!=source['sha256']:
+                        raise LatticeConflict('pinned legacy source hash changed')
+                    pinned.seek(0)
+                    # Stream metadata and objects; never join an entire prior
+                    # channel or retain a history-sized event list.
+                    seq = 0
+                    offset = 0
+                    while True:
+                        with self.store._connect() as conn:
+                            rows = list(conn.execute("SELECT seq,payload_json FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk' AND seq>? ORDER BY seq LIMIT 32", (attempt_id, seq)))
+                        if not rows:
+                            break
+                        for row in rows:
+                            seq = row['seq']
+                            item = json.loads(row['payload_json'])
+                            if item['channel'] != channel:
+                                continue
+                            if item.get('offset',offset)!=offset:
+                                raise LatticeConflict('legacy recovery admitted prefix has a gap')
+                            computed = hashlib.sha256()
+                            count = 0
+                            with self.store.blobs.path_for(item['sha256']).open('rb') as admitted:
+                                remaining = item['byte_count']
+                                while remaining:
+                                    raw = admitted.read(min(256*1024,remaining))
+                                    if not raw:
+                                        raise LatticeConflict('legacy recovery admitted extent truncated')
+                                    remaining -= len(raw)
+                                    if pinned.read(len(raw))!=raw:
+                                        raise LatticeConflict('pinned legacy source disagrees with admitted observation prefix')
+                                    computed.update(raw);count += len(raw)
+                                    yield {'phase':'comparing-prefix','channel':channel,'bytes':len(raw)}
+                                if admitted.read(1):
+                                    raise LatticeConflict('legacy recovery admitted extent grew')
+                            if count!=item['byte_count'] or computed.hexdigest()!=item['sha256']:
+                                raise LatticeConflict('legacy recovery admitted extent changed')
+                            offset += count
+                        yield {'phase':'scanning-prefix','channel':channel,'rows':len(rows)}
+                    while offset < size:
+                        raw = pinned.read(min(256*1024,size-offset))
+                        if not raw:
+                            raise LatticeConflict('pinned legacy suffix truncated')
+                        self.append(attempt_id,channel,raw,offset=offset,index=False)
+                        offset += len(raw)
+                        yield {'phase':'admitting-suffix','channel':channel,'bytes':len(raw),'offset':offset}
+                    after = os.fstat(pinned.fileno())
+                    if offset!=size or (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns):
+                        raise LatticeConflict('pinned legacy source changed during recovery')
+            self._legacy_recovery_state(attempt_id,receipt,'completed')
+        except Exception as error:
+            self._legacy_recovery_state(attempt_id,receipt,'failed',error)
+            raise
+
+    def recover_legacy(self, attempt_id: str) -> None:
+        for _progress in self.legacy_recovery_steps(attempt_id):
+            pass
+
+    def input_bytes(self, attempt_id: str) -> bytes:
+        with self.store._connect() as conn:
+            return self._bytes(conn, attempt_id, 'stdin', 'attempt.input-admitted')
+
+    def admit_input(self, attempt_id: str, offset: int, raw: bytes):
+        self.append(attempt_id, 'stdin', raw, offset=offset, input_admission=True)
+
+    def append(self, attempt_id: str, channel: str, chunk: bytes, *, offset: int | None = None, source: dict | None = None, input_admission: bool = False, index: bool = True):
+        membership = self.membership(attempt_id)
+        declaration = None
+        if membership and membership.get('evidence_contract'):
+            declaration = membership['channels'].get(channel)
+            if declaration is None or (declaration['role']=='transport-input') != input_admission:
+                raise LatticeConflict('channel is not declared for this evidence role')
+        if input_admission and declaration is None:
+            raise LatticeConflict('local input acceptance requires explicit channel membership')
+        event_type = 'attempt.input-admitted' if input_admission else 'attempt.chunk'
         digest = self.store.blobs.put(chunk)
-        with self.store.transaction() as conn:
-            attempt = self.store._row(conn.execute('SELECT a.invocation_id,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?', (attempt_id,)).fetchone(), attempt_id)
-            size = conn.execute("SELECT COALESCE(SUM(json_extract(payload_json,'$.byte_count')),0) FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk' AND json_extract(payload_json,'$.channel')=?", (attempt_id, channel)).fetchone()[0]
-            start = size if offset is None else offset
-            if start < size:
-                prior = self._bytes(conn, attempt_id, channel)
-                if prior[start:start+len(chunk)] != chunk or start+len(chunk)>size:
-                    raise LatticeConflict('observation replay disagrees with admitted bytes')
-            else:
-                if start != size:
+        # Read a consistent frontier outside writer exclusion, then validate
+        # its event-type version inside the write transaction. A concurrent
+        # admission invalidates the snapshot; retry without reserving the writer
+        # during JSON scans or CAS verification. No process-local cache is used.
+        while True:
+            with self.store._connect() as conn:
+                conn.execute('BEGIN')
+                version = self._version(conn, attempt_id, event_type)
+                latest = self._latest(conn, attempt_id, event_type, channel)
+                cursor_metadata = self._cursor_metadata(conn, attempt_id, event_type)
+                attempt = self.store._row(conn.execute('SELECT a.invocation_id,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?', (attempt_id,)).fetchone(), attempt_id)
+                if declaration and declaration.get('continuity')=='observed-prefix':
+                    if not isinstance(source,dict) or set(source)!={'device','inode'}:
+                        raise LatticeConflict('observed sidecar requires its source identity')
+                    # Each prior insertion enforced this identity; no empty
+                    # source observation creates an admitted identity.
+                    if latest is not None and latest.get('source') != source:
+                        raise LatticeConflict('observed sidecar source identity changed')
+                size = (latest['offset'] + latest['byte_count'] if 'offset' in (latest or {})
+                        else len(self._bytes(conn, attempt_id, channel, event_type)) if latest else 0)
+                start = size if offset is None else offset
+                if start < size:
+                    prior = self._bytes(conn, attempt_id, channel, event_type)
+                    if prior[start:start+len(chunk)] != chunk or start+len(chunk)>size:
+                        raise LatticeConflict('observation replay disagrees with admitted bytes')
+                elif start != size:
                     raise LatticeConflict('observation admission cannot skip bytes')
-                self.store._event(conn, project_id=attempt['project_id'], event_type='attempt.chunk', subject_type='attempt', subject_id=attempt_id, payload={
-                    'invocation_id':attempt['invocation_id'], 'channel':channel,'offset':start,'sha256':digest,'content_ref':f'lattice:blob/{digest}', 'byte_count':len(chunk), 'preview':chunk.decode('utf-8', errors='replace')[:1000]})
-        self.reindex(attempt_id, channel)
+            with self.store.transaction() as conn:
+                if self._version(conn, attempt_id, event_type) != version:
+                    continue
+                if start == size:
+                    self.store._event(conn, project_id=attempt['project_id'], event_type=event_type, subject_type='attempt', subject_id=attempt_id, payload={
+                        'invocation_id':attempt['invocation_id'], 'channel':channel,'offset':start,'sha256':digest,'content_ref':f'lattice:blob/{digest}', 'byte_count':len(chunk), 'preview':chunk.decode('utf-8', errors='replace')[:1000], **cursor_metadata,
+                        **({'stream_id':declaration['stream_id'],'role':declaration['role'],'parser':declaration['parser']} if declaration else {}),
+                        **({'source':source} if source is not None else {}),
+                        **({'acceptance':'local-attempted-delivery','delivery':'unresolved','replay':'never'} if input_admission else {})})
+            break
+        if index and not input_admission and b'\n' in chunk and (declaration is None or declaration['parser']=='provider-jsonl'):
+            self.reindex(attempt_id, channel)
 
-    def reindex(self, attempt_id: str, channel: str):
-        with self.store.transaction() as conn:
-            offset = conn.execute("SELECT COALESCE(MAX(json_extract(payload_json,'$.end_offset')),0) FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.observation' AND json_extract(payload_json,'$.channel')=?", (attempt_id, channel)).fetchone()[0]
-            chunks = [json.loads(row[0]) for row in conn.execute("SELECT payload_json FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk' AND json_extract(payload_json,'$.channel')=? AND (json_extract(payload_json,'$.offset') IS NULL OR json_extract(payload_json,'$.offset')+json_extract(payload_json,'$.byte_count')>?) ORDER BY seq", (attempt_id,channel,offset))]
-            if any('offset' not in item for item in chunks):
-                data = self._bytes(conn, attempt_id, channel)[offset:]
+    def index_status(self, attempt_id: str, channel: str = 'stdout') -> dict:
+        """A missing derived frontier is pending, never empty successful history."""
+        with self.store._connect() as conn:
+            conn.execute('BEGIN')
+            chunk_event = self._latest_event(conn, attempt_id, 'attempt.chunk', channel)
+            chunk = chunk_event['payload'] if chunk_event else None
+            observation = self._latest(conn, attempt_id, 'attempt.observation', channel)
+            state = self._latest(conn, attempt_id, 'attempt.index-state', channel)
+            membership = self._latest(conn, attempt_id, 'attempt.journal')
+            declaration = membership.get('channels', {}).get(channel) if membership and membership.get('evidence_contract') else None
+            indexable = (declaration is not None and declaration['role']=='provider-output' and declaration['parser']=='provider-jsonl') if membership and membership.get('evidence_contract') else channel=='stdout'
+            if chunk is None:
+                admitted = 0
+            elif 'offset' in chunk:
+                admitted = chunk['offset'] + chunk['byte_count']
+            elif observation and observation.get('source_seq') == chunk_event['seq']:
+                admitted = observation['source_offset'] + chunk['byte_count']
             else:
-                data = b''.join(self.store.blobs.get(item['sha256'])[max(0,offset-item['offset']):] for item in chunks)
-            attempt = conn.execute('SELECT a.invocation_id,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?', (attempt_id,)).fetchone()
-            for fragment in data.split(b'\n')[:-1]:
-                line = fragment + b'\n'
-                # JSONL is delimited by LF only; Unicode separators are content.
-                if not line.endswith(b'\n'):
-                    break
-                end = offset + len(line)
-                try:
-                    message = strict_json_loads(line.decode('utf-8', errors='strict'))
-                    records = normalize(message) if isinstance(message, dict) else []
-                    framing = 'json-object' if isinstance(message, dict) else 'nonobject'
-                except (UnicodeDecodeError, ValueError, RecursionError):
-                    records = []
-                    framing = 'unparsed'
-                digest = self.store.blobs.put(line)
-                self.store._event(conn, project_id=attempt['project_id'], event_type='attempt.observation', subject_type='attempt', subject_id=attempt_id, payload={
-                    'invocation_id':attempt['invocation_id'],'channel':channel,'offset':offset,'end_offset':end,
-                    'source_ref':f'lattice:blob/{digest}','sha256':digest,'framing':framing,'records':records,'authority':'provider-evidence'})
-                offset = end
+                # Very old extents lack offsets/cursors. Count ledger metadata;
+                # status must never reread all CAS bytes just to test readiness.
+                admitted = conn.execute("SELECT COALESCE(SUM(json_extract(payload_json,'$.byte_count')),0) FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk' AND json_extract(payload_json,'$.channel')=?", (attempt_id,channel)).fetchone()[0]
+            indexed = observation['end_offset'] if observation else 0
+        recovery = self.legacy_recovery_status(attempt_id)
+        return {**({'raw_recovery':recovery} if recovery['state']!='not-required' else {}),
+                'state':recovery['state'] if recovery['state'] in ('pending','failed') else 'not-indexed' if not indexable else 'complete' if indexed == admitted else 'failed' if state and state.get('state')=='failed' else 'pending',
+                'channel':channel, 'indexed_bytes':indexed, 'admitted_bytes':admitted,
+                **({'error':state['error']} if state and state.get('error') and indexed != admitted else {})}
 
-    def reconcile_journal(self, attempt_id: str, root: Path):
-        """Import only the unadmitted suffix, checking every already admitted byte."""
+    def index_failed(self, attempt_id: str, channel: str, error: Exception) -> None:
+        attempt = self.store.get_attempt(attempt_id)
+        invocation = self.store.get_invocation(attempt['invocation_id'])
+        payload = {'channel':channel,'state':'failed','error':f'{type(error).__name__}: {error}'}
+        while True:
+            with self.store._connect() as conn:
+                conn.execute('BEGIN')
+                version = self._version(conn, attempt_id, 'attempt.index-state')
+                if self._latest(conn, attempt_id, 'attempt.index-state', channel) == payload:
+                    return
+            with self.store.transaction() as conn:
+                if self._version(conn, attempt_id, 'attempt.index-state') != version:
+                    continue
+                self.store._event(conn, project_id=invocation['project_id'], event_type='attempt.index-state', subject_type='attempt', subject_id=attempt_id, payload=payload)
+            return
+
+    def reindex(self, attempt_id: str, channel: str, *, max_lines: int | None = None, max_bytes: int | None = None, cancel_event=None):
+        membership = self.membership(attempt_id)
+        if membership and membership.get('evidence_contract'):
+            declaration = membership['channels'].get(channel)
+            if declaration is None or declaration['role']!='provider-output' or declaration['parser']!='provider-jsonl':
+                return
+        # Prepare immutable derived bytes before reserving SQLite's writer.
+        # A batch can contain many lines, each requiring a CAS sync. Holding the
+        # reservation across that I/O would starve unrelated foreground work.
+        with self.store._connect() as conn:
+            conn.execute('BEGIN')
+            latest = self._latest(conn, attempt_id, 'attempt.observation', channel)
+            offset = latest['end_offset'] if latest else 0
+            data = bytearray()
+            # Persisted chunk cursors are hints bound to the committed line
+            # frontier. Inclusive seq retains a chunk containing several lines.
+            # Older frontiers fall back to one forward scan, then gain a cursor.
+            source_seq = (latest or {}).get('source_seq', 0)
+            source_offset = (latest or {}).get('source_offset', 0)
+            spans = []
+            has_newline = False
+            rows = conn.execute("SELECT seq,payload_json FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk' AND seq>=? AND json_extract(payload_json,'$.channel')=? ORDER BY seq", (attempt_id,source_seq,channel))
+            for row in rows:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                item = json.loads(row['payload_json'])
+                start = item.get('offset', source_offset)
+                end = start + item['byte_count']
+                source_offset = end
+                if end <= offset:
+                    continue
+                if start > offset + len(data):
+                    raise LatticeConflict('observation source frontier has a gap')
+                raw = self.store.blobs.get(item['sha256'])
+                if len(raw) != item['byte_count']:
+                    raise LatticeConflict('observation source extent changed')
+                suffix = raw[max(0,offset-start):]
+                data.extend(suffix)
+                has_newline = has_newline or b'\n' in suffix
+                spans.append((end, row['seq'], start))
+                # A quantum limits work, never supported record size. A large
+                # complete line must advance; the process/document output cap
+                # still bounds a single line. Incomplete tails wait for an LF.
+                if max_bytes is not None and len(data) >= max_bytes and has_newline:
+                    break
+            attempt = conn.execute('SELECT a.invocation_id,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?', (attempt_id,)).fetchone()
+        def publish(batch):
+            digests = self.store.blobs.put_many([item['_bytes'] for item in batch], cancel_event=cancel_event)
+            if digests is None:
+                return False
+            for item, digest in zip(batch, digests):
+                item.pop('_bytes')
+                item.update(source_ref=f'lattice:blob/{digest}', sha256=digest)
+            # Bound both prepared records and each writer reservation. The
+            # automatic invocations cover only their declared quantum.
+            while True:
+                with self.store._connect() as conn:
+                    conn.execute('BEGIN')
+                    version = self._version(conn, attempt_id, 'attempt.observation')
+                    latest = self._latest(conn, attempt_id, 'attempt.observation', channel)
+                    current = latest['end_offset'] if latest else 0
+                    cursor_metadata = self._cursor_metadata(conn, attempt_id, 'attempt.observation')
+                with self.store.transaction() as conn:
+                    if self._version(conn, attempt_id, 'attempt.observation') != version:
+                        continue
+                    for payload in batch:
+                        if payload['end_offset'] <= current:
+                            continue
+                        if payload['offset'] != current:
+                            raise LatticeConflict('observation index frontier disagrees with admitted line boundaries')
+                        self.store._event(conn, project_id=attempt['project_id'], event_type='attempt.observation', subject_type='attempt', subject_id=attempt_id, payload={**payload, **cursor_metadata})
+                        current = payload['end_offset']
+                break
+            return True
+
+        prepared = []
+        prepared_bytes = 0
+        cursor = 0
+        line_count = 0
+        span_index = 0
+        while max_lines is None or line_count < max_lines:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            boundary = data.find(b'\n', cursor)
+            if boundary < 0:
+                break
+            line = data[cursor:boundary+1]  # Only LF delimits; Unicode separators are content.
+            cursor = boundary+1
+            end = offset + len(line)
+            try:
+                message = strict_json_loads(line.decode('utf-8', errors='strict'))
+                records = normalize(message) if isinstance(message, dict) else []
+                framing = 'json-object' if isinstance(message, dict) else 'nonobject'
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                records = []
+                framing = 'unparsed'
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if prepared and prepared_bytes + len(line) > 256 * 1024:
+                if not publish(prepared):
+                    return
+                prepared = []
+                prepared_bytes = 0
+            line_count += 1
+            while spans[span_index][0] < end:
+                span_index += 1
+            _, line_seq, line_source_offset = spans[span_index]
+            prepared.append({'invocation_id':attempt['invocation_id'],'channel':channel,'offset':offset,'end_offset':end,
+                             'source_seq':line_seq,'source_offset':line_source_offset,
+                             '_bytes':bytes(line),'framing':framing,'records':records,'authority':'provider-evidence'})
+            prepared_bytes += len(line)
+            offset = end
+            if len(prepared) == 128:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                if not publish(prepared):
+                    return
+                prepared = []
+                prepared_bytes = 0
+        if prepared and not (cancel_event is not None and cancel_event.is_set()):
+            publish(prepared)
+        return self.index_status(attempt_id, channel)
+
+    def reconcile_journal(self, attempt_id: str, root: Path, *, import_raw: bool = True, index: bool = True, **index_options):
+        """Legacy suffix import cannot extend a declared committed frontier.
+
+        New-boundary projection reconstruction is separate work. Only reindex
+        committed CAS output here; raw suffixes remain diagnostic evidence.
+        """
+        membership = self.membership(attempt_id)
+        if membership and membership.get('evidence_contract'):
+            for channel, declaration in membership['channels'].items():
+                if index and declaration['role']=='provider-output' and declaration['parser']=='provider-jsonl':
+                    self.reindex(attempt_id,channel, **index_options)
+            return
+        if not import_raw:
+            if index:
+                self.reindex(attempt_id, 'stdout', **index_options)
+            return
         for channel in ('stdout', 'stderr'):
             path = root / (channel+'.log')
             if not path.exists():
@@ -164,6 +606,6 @@ class ObservationStore:
             if not raw.startswith(prior):
                 raise LatticeConflict('persisted journal disagrees with admitted observation prefix')
             if len(raw)>len(prior):
-                self.append(attempt_id, channel, raw[len(prior):], offset=len(prior))
-            else:
-                self.reindex(attempt_id, channel)
+                self.append(attempt_id, channel, raw[len(prior):], offset=len(prior), index=False)
+            if index and channel=='stdout':
+                self.reindex(attempt_id, channel, **index_options)

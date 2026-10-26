@@ -35,6 +35,8 @@ def _error_record(error: BaseException) -> dict[str, Any]:
 
 
 async def _run(transport: GuardedSDKTransport, prompt: str, approval: NativeApprovalCallback) -> subprocess.CompletedProcess[str]:
+    from .process import OwnerStoppedProcess
+
     pending: set[asyncio.Task[Any]] = set()
     handler_errors: list[BaseException] = []
 
@@ -56,12 +58,14 @@ async def _run(transport: GuardedSDKTransport, prompt: str, approval: NativeAppr
     client = ClaudeSDKClient(options=ClaudeAgentOptions(can_use_tool=callback), transport=transport)
     exchange_error = None
     finalizer_errors = []
+    received_result = False
     try:
         async with asyncio.timeout(transport.timeout):
             await client.connect()
             await client.query(prompt)
             async for message in client.receive_response():
                 if isinstance(message, ResultMessage):
+                    received_result = True
                     break
     except BaseException as error:
         exchange_error = error
@@ -114,8 +118,20 @@ async def _run(transport: GuardedSDKTransport, prompt: str, approval: NativeAppr
         raise ProcessCancelled(transport.command, result.stdout if result else "", result.stderr if result else "")
     if exchange_error is not None:
         raise NativeSDKFailure(f"SDK exchange failed: {type(exchange_error).__name__}: {exchange_error}") from exchange_error
+    if transport.cancel.is_set():
+        result = transport.result
+        raise ProcessCancelled(transport.command, result.stdout if result else "", result.stderr if result else "")
     if transport.result is None:
         raise NativeSDKFailure("SDK transport ended without a process result")
+    if isinstance(transport.result, OwnerStoppedProcess):
+        if not received_result:
+            raise NativeSDKFailure("SDK owner stopped before a terminal result")
+        # Preserve physical exit separately. The adapter still validates the
+        # retained native terminal before publishing any domain answer.
+        write_new_json(transport.root / 'sdk-owner-stop.json', {
+            'reason': 'cleanup-after-native-result', 'returncode': transport.result.returncode,
+        })
+        return subprocess.CompletedProcess(transport.command, 0, transport.result.stdout, transport.result.stderr)
     return transport.result
 
 
@@ -123,9 +139,14 @@ def run_native_approval(
     command: list[str], *, prompt: str, cwd: Path, env: Mapping[str, str],
     journal_root: Path, timeout: float, cancel_event: threading.Event,
     approval: NativeApprovalCallback, on_chunk: Callable[[str, bytes], None] | None = None,
+    on_input_admitted: Callable[[int, bytes], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run on the supervisor's worker thread, never its HTTP event loop."""
     if approval.cancel is not cancel_event:
         raise ValueError("native approval and process must share cancellation ownership")
-    wire = GuardedSDKTransport(command, cwd=cwd, env=env, journal_root=journal_root, timeout=timeout, cancel_event=cancel_event, on_chunk=on_chunk)
-    return asyncio.run(_run(wire, prompt, approval))
+    wire = GuardedSDKTransport(command, cwd=cwd, env=env, journal_root=journal_root, timeout=timeout, cancel_event=cancel_event, on_chunk=on_chunk, on_input_admitted=on_input_admitted)
+    try:
+        return asyncio.run(_run(wire, prompt, approval))
+    finally:
+        wire.stop_worker()
+        wire.join_worker()
