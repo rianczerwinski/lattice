@@ -158,7 +158,8 @@ def test_schema15_additive_migration_preserves_existing_rows(lattice_env):
     from lattice.conversation_schema import TABLES
     env=lattice_env
     with sqlite3.connect(env['config'].database,isolation_level=None) as conn:
-        before=conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        events_before=conn.execute('SELECT * FROM events ORDER BY seq').fetchall()
+        versions_before=conn.execute('SELECT version FROM schema_migrations ORDER BY version').fetchall()
         conn.execute('PRAGMA foreign_keys=OFF')
         conn.execute('DROP TRIGGER schema_migrations_no_delete')
         conn.execute('DELETE FROM schema_migrations WHERE version=16')
@@ -166,7 +167,11 @@ def test_schema15_additive_migration_preserves_existing_rows(lattice_env):
             conn.execute(f'DROP TABLE {table}')
     migrated=LatticeStore(env['config'])
     with migrated._connect() as conn:
-        assert conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0]==16
-        assert conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]==before
+        assert [tuple(row) for row in conn.execute('SELECT version FROM schema_migrations ORDER BY version')]==versions_before
+        assert conn.execute('SELECT COUNT(*) FROM schema_migrations WHERE version=16').fetchone()[0]==1
+        events_after=[tuple(row) for row in conn.execute('SELECT * FROM events ORDER BY seq')]
+        assert events_after[:len(events_before)]==events_before
+        # Schema migration appends an audit receipt; existing evidence is exact.
+        assert [row[0] for row in conn.execute('SELECT event_type FROM events WHERE seq>? ORDER BY seq', (events_before[-1][0],))]==['store.open-contract']
         assert conn.execute('PRAGMA foreign_key_check').fetchall()==[]
         assert conn.execute('SELECT COUNT(*) FROM conversations').fetchone()[0]==0

@@ -104,8 +104,11 @@ def test_resource_existing_put_does_not_assume_durable_link(lattice_env, tmp_pat
 @pytest.mark.asyncio
 @pytest.mark.oracle
 async def test_resource_single_worker_fair_bounded_overflow(monkeypatch):
+    from lattice.maintenance import PublicationOwners
     rows=[{'cursor':n,'attempt_id':str(n)} for n in range(1,81)]
     class Store:
+        def __init__(self):
+            self.publication_owners = PublicationOwners()
         def observation_attempt_page(self,cursor=0,*,limit=32,through_rowid=None):
             assert limit<=32
             return [r for r in rows if cursor<r['cursor']<=through_rowid][:limit]

@@ -5,6 +5,8 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
+import select
 import subprocess
 import sys
 import threading
@@ -194,54 +196,133 @@ def test_adversarial_timeout_keeps_partial_work_for_portable_resume(tmp_path: Pa
 @pytest.mark.regression
 def test_direct_child_exit_with_live_descendant_never_returns_false_success(tmp_path: Path) -> None:
     started_marker = tmp_path / "descendant-started"
-    # The marker proves a live descendant inherited the pipe before leader exit.
-    # Keep it alive beyond the two-second drain grace; the owned-group finalizer
-    # kills it. The execution budget is a safety bound, not a startup benchmark.
+    returned_marker = tmp_path / "execution-returned"
+    exit_witness = tmp_path / "descendant-exit.fifo"
+    os.mkfifo(exit_witness)
+    witness_fd = os.open(exit_witness, os.O_RDONLY | os.O_NONBLOCK)
+    # The FIFO writer stays open until descendant exit. Its EOF is independent
+    # of production liveness checks; a reply requires the actual return marker.
+    # The descendant holds stdout through leader exit, then closes it while
+    # remaining alive: missing group cleanup can therefore return false success.
+    descendant_script = r"""
+import os
+import sys
+import time
+from pathlib import Path
+
+leader = os.getppid()
+writer = os.open(sys.argv[3], os.O_WRONLY)
+print('descendant started', flush=True)
+Path(sys.argv[1]).write_text('started')
+deadline = time.monotonic() + 20
+while os.getppid() == leader and time.monotonic() < deadline:
+    time.sleep(.01)
+os.close(1)
+os.close(2)
+while not Path(sys.argv[2]).exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+if Path(sys.argv[2]).exists():
+    try:
+        os.write(writer, b'alive after return\n')
+    except BrokenPipeError:
+        # A denied-cleanup test may already have closed its observation end.
+        sys.exit(0)
+"""
     parent_script = """
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-marker = Path(sys.argv[1])
-subprocess.Popen([
-    sys.executable, "-c",
-    "from pathlib import Path; import sys,time; Path(sys.argv[1]).write_text('started'); time.sleep(30)",
-    str(marker),
-])
+subprocess.Popen([sys.executable, '-c', sys.argv[1], *sys.argv[2:]])
 deadline = time.monotonic() + 5
-while not marker.exists() and time.monotonic() < deadline:
-    time.sleep(0.01)
+while not Path(sys.argv[2]).exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+assert Path(sys.argv[2]).read_text() == 'started'
 """
-    command = [
-        sys.executable,
-        "-c",
-        parent_script,
-        str(started_marker),
-    ]
-    with pytest.raises(OSError) as observed:
-        run_bounded(command, timeout=15)
-    if observed.value.errno == errno.EPERM:
-        pytest.skip("host denied owned-process-group termination; pipe-ownership oracle was not exercised")
-    assert started_marker.read_text() == "started"
-    assert "descendant retained its output pipe" in str(observed.value)
+    command = [sys.executable, "-c", parent_script, descendant_script,
+               str(started_marker), str(returned_marker), str(exit_witness)]
+    try:
+        try:
+            result = run_bounded(command, timeout=15)
+        except OSError as error:
+            if error.errno == errno.EPERM:
+                pytest.skip("host denied owned-process-group termination; pipe-ownership oracle was not exercised")
+            raise
+        finally:
+            # Also release a finite fixture after refusal; only the success path
+            # below can credit EOF as evidence of completed group cleanup.
+            returned_marker.write_text("execution finished")
+        assert started_marker.read_text() == "started"
+        assert result.returncode == 0
+        assert result.stdout == "descendant started\n"
+        try:
+            response = os.read(witness_fd, 1024)
+        except BlockingIOError:
+            witness = select.poll()
+            witness.register(witness_fd, select.POLLIN | select.POLLHUP)
+            assert witness.poll(5000), "owned descendant survived successful execution cleanup: exit witness stayed open"
+            response = os.read(witness_fd, 1024)
+        assert response == b"", "owned descendant survived successful execution cleanup: replied after return"
+    finally:
+        os.close(witness_fd)
 
 
 @pytest.mark.oracle
 def test_descendant_fixture_distinguishes_unavailable_from_false_success(monkeypatch, tmp_path: Path) -> None:
-    # Acceptance-seam checks only: these do not prove real process ownership.
-    (tmp_path / "descendant-started").write_text("started")
+    # Acceptance seam only: real process ownership is established separately.
+    def invoke_case(name, implementation):
+        case = tmp_path / name
+        case.mkdir()
+        monkeypatch.setitem(globals(), "run_bounded", implementation)
+        test_direct_child_exit_with_live_descendant_never_returns_false_success(case)
 
     def denied(*args, **kwargs):
         raise PermissionError(errno.EPERM, "owned process group denied")
 
-    monkeypatch.setitem(globals(), "run_bounded", denied)
     with pytest.raises(pytest.skip.Exception, match="oracle was not exercised"):
-        test_direct_child_exit_with_live_descendant_never_returns_false_success(tmp_path)
+        invoke_case("denied", denied)
 
-    monkeypatch.setitem(globals(), "run_bounded", lambda *args, **kwargs: subprocess.CompletedProcess([], 0))
-    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
-        test_direct_child_exit_with_live_descendant_never_returns_false_success(tmp_path)
+    def stopped_before_return(command, **kwargs):
+        started, returned, fifo = map(Path, command[-3:])
+        started.write_text("started")
+        # Work performed before return is permitted; only continued ownership
+        # after return is at issue. Closing the sole writer represents exit.
+        returned.with_name("work-before-return").write_text("permitted work")
+        os.close(os.open(fifo, os.O_WRONLY))
+        return subprocess.CompletedProcess(command, 0, stdout="descendant started\n")
+
+    invoke_case("stopped", stopped_before_return)
+
+    replies = []
+
+    def false_success(command, **kwargs):
+        started, returned, fifo = map(Path, command[-3:])
+        started.write_text("started")
+        writer = os.open(fifo, os.O_WRONLY)
+
+        def reply_after_return():
+            try:
+                deadline = time.monotonic() + 5
+                while not returned.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                if returned.exists():
+                    os.write(writer, b"alive after return\n")
+            finally:
+                os.close(writer)
+
+        reply = threading.Thread(target=reply_after_return)
+        replies.append(reply)
+        reply.start()
+        return subprocess.CompletedProcess(command, 0, stdout="descendant started\n")
+
+    try:
+        with pytest.raises(AssertionError, match="owned descendant survived.*replied after return"):
+            invoke_case("survived", false_success)
+    finally:
+        for reply in replies:
+            reply.join(timeout=5)
+            assert not reply.is_alive()
 
 
 @pytest.mark.regression
@@ -1308,7 +1389,7 @@ def test_completed_child_waits_for_slow_durable_observation(tmp_path,channel):
         # Deliberately exceed the two-second pipe grace while the child has
         # already closed its writers. This is capture latency, not a descendant.
         time.sleep(2.5)
-    result=run_bounded([sys.executable,'-c',f"import sys; print('completed retained output',file=sys.{channel},flush=True)"],timeout=10,**{channel+'_journal':journal},on_chunk=slow_observer)
+    result=run_bounded([sys.executable,'-c',f"import sys; print('completed retained output',file=sys.{channel},flush=True)"],timeout=1,**{channel+'_journal':journal},on_chunk=slow_observer)
     assert result.returncode==0
     assert getattr(result,channel)=='completed retained output\n'
     assert journal.read_bytes()==b'completed retained output\n'
@@ -1322,6 +1403,8 @@ def test_local_observation_uses_the_declared_execution_deadline(tmp_path):
     def slow_observer(_channel,_chunk):
         time.sleep(.5)
     with pytest.raises(subprocess.TimeoutExpired) as failure:
-        run_bounded([sys.executable,'-c',"print('retained before capture deadline',flush=True)"],timeout=.2,stdout_journal=journal,on_chunk=slow_observer)
+        # Keep production live beyond its deadline. A natural exit followed by
+        # slow retention is successful cleanup, not an execution timeout.
+        run_bounded([sys.executable,'-c',"import time; print('retained before capture deadline',flush=True); time.sleep(5)"],timeout=.2,stdout_journal=journal,on_chunk=slow_observer)
     assert failure.value.output=='retained before capture deadline\n'
     assert journal.read_bytes()==b'retained before capture deadline\n'

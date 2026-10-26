@@ -127,10 +127,13 @@ async def test_restart_dispatches_only_batch_members_that_never_received_an_atte
     supervisor = ExecutionSupervisor(lattice_env["store"])
     reconciled = await supervisor.start()
     await asyncio.gather(*list(supervisor._tasks.values()))
+    # Ordinary startup returns dispatches before off-loop orphan/index work.
+    await supervisor.wait_observation_idle()
+    await supervisor.stop()
 
     first_after = lattice_env["store"].get_invocation(first["invocation_id"])
     second_after = lattice_env["store"].get_invocation(second["invocation_id"])
-    assert reconciled == 2
+    assert reconciled == 1
     assert len(first_after["attempts"]) == 1
     assert first_after["attempts"][0]["attempt_id"] == first_attempt["attempt_id"]
     assert first_after["attempts"][0]["state"] == "orphaned"
@@ -144,26 +147,35 @@ async def test_restart_dispatches_only_batch_members_that_never_received_an_atte
 async def test_negative_control_one_poisoned_recovery_member_cannot_starve_later_batches(monkeypatch, lattice_env) -> None:
     project_id = lattice_env["project"]["project_id"]
     supervisor = ExecutionSupervisor(lattice_env["store"])
-    members = [
-        {"batch_id": "batch_poisoned", "project_id": project_id, "spec_id": "first", "invocation_id": "invocation_poisoned"},
-        {"batch_id": "batch_healthy", "project_id": project_id, "spec_id": "second", "invocation_id": "invocation_healthy"},
-    ]
+    assembly = ContextAssemblyV1(project_id=project_id, actor_binding=DirectActorBinding(), prompt="recover siblings independently")
+    request = InvocationBatchPreviewV1(batch_id=opaque_id("batch"), specifications=[
+        InvocationSpecV1(spec_id=spec_id, assembly=assembly, route=lattice_env["route"])
+        for spec_id in ("first", "second")
+    ])
+    preview = lattice_env["lattice"].preview_invocation_batch(request)
+    batch = lattice_env["lattice"].create_invocation_batch(InvocationBatchCreateV1(
+        **request.model_dump(mode="json"), idempotency_key="poison-recovery-create-0001",
+        expected_preview_sha256=preview["preview_sha256"],
+        confirmed_reason_sha256s=[item["reason_sha256"] for item in preview["confirmation_reasons"]],
+    ))
+    poisoned, healthy = batch["members"]
     attempted: list[str] = []
 
     async def fake_execute(invocation_id, _request):
         attempted.append(invocation_id)
-        if invocation_id == "invocation_poisoned":
+        if invocation_id == poisoned["invocation_id"]:
             raise OSError("planted dispatch poison")
         return {"attempt_id": "attempt_healthy"}
 
-    monkeypatch.setattr(lattice_env["store"], "list_undispatched_batch_members", lambda: members)
     monkeypatch.setattr(supervisor, "execute", fake_execute)
 
     reconciled = await supervisor.start()
+    await supervisor.wait_observation_idle()
+    await supervisor.stop()
 
     assert reconciled == 1
-    assert attempted == ["invocation_poisoned", "invocation_healthy"]
-    assert supervisor.startup_recovery_failures == [{"batch_id": "batch_poisoned", "spec_id": "first", "invocation_id": "invocation_poisoned", "error": "OSError: planted dispatch poison"}]
+    assert attempted == [poisoned["invocation_id"], healthy["invocation_id"]]
+    assert supervisor.startup_recovery_failures == [{"batch_id": request.batch_id, "spec_id": "first", "invocation_id": poisoned["invocation_id"], "error": "OSError: planted dispatch poison"}]
     assert any(event["event_type"] == "invocation-batch.recovery-failed" for event in lattice_env["store"].events_after(project_id, 0))
 
 
