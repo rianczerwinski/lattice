@@ -334,10 +334,15 @@ def test_snapshot_inventory_stream_scales_past_the_canonical_tree_node_limit(tmp
         canonical_bytes({"inventory": items})
 
     descriptor = snapshot_runtime._write_inventory(tmp_path, items)
-    assert snapshot_runtime._read_inventory(tmp_path, {"contract_version": "LatticeBackup/4.0", "inventory": descriptor}) == items
+    assert list(snapshot_runtime.iter_snapshot_inventory(tmp_path, {"contract_version": "LatticeBackup/4.0", "inventory": descriptor})) == items
+    # File size alone cannot validate the digest or final row count. These
+    # faults are detected only after the iterator consumes the complete stream.
+    for changed, message in (({"sha256": "0" * 64}, "descriptor"), ({"item_count": len(items) + 1}, "item count")):
+        with pytest.raises(OSError, match=message):
+            list(snapshot_runtime.iter_snapshot_inventory(tmp_path, {"contract_version": "LatticeBackup/4.0", "inventory": {**descriptor, **changed}}))
     (tmp_path / snapshot_runtime.SNAPSHOT_INVENTORY).write_bytes((tmp_path / snapshot_runtime.SNAPSHOT_INVENTORY).read_bytes() + b" ")
     with pytest.raises(OSError, match="descriptor"):
-        snapshot_runtime._read_inventory(tmp_path, {"contract_version": "LatticeBackup/4.0", "inventory": descriptor})
+        list(snapshot_runtime.iter_snapshot_inventory(tmp_path, {"contract_version": "LatticeBackup/4.0", "inventory": descriptor}))
 
 
 @pytest.mark.regression
@@ -486,7 +491,7 @@ def test_v2_snapshot_reader_preserves_v010_producer_compatibility(lattice_env, t
     legacy["generated_object"]["schema"]["version"] = 2
     legacy["generated_object"]["producer"]["version"] = "0.1.0"
     legacy.pop("database")
-    legacy["inventory"] = snapshot_runtime._inventory(legacy_root)
+    legacy["inventory"] = list(snapshot_runtime.iter_inventory(legacy_root))
     manifest_path.write_bytes(canonical_bytes(legacy))
 
     assert verify_snapshot(legacy_root)["generated_object"]["producer"] == {"name": "lattice", "version": "0.1.0"}
@@ -610,7 +615,7 @@ def test_legacy_backup_manifest_remains_readable_without_rewriting_history(latti
     legacy["generated_object"]["producer"]["version"] = "0.1.0"
     del legacy["generated_object"]["sources"][0]["sha256"]
     legacy.pop("database")
-    legacy["inventory"] = snapshot_runtime._inventory(legacy_root)
+    legacy["inventory"] = list(snapshot_runtime.iter_inventory(legacy_root))
     path.write_bytes(canonical_bytes(legacy))
 
     assert verify_snapshot(legacy_root)["generated_object"]["artifact_id"] == legacy["generated_object"]["artifact_id"]
@@ -1556,56 +1561,59 @@ def test_launchd_reload_tolerates_normal_slow_removal(monkeypatch, tmp_path) -> 
     deployment.reload_job("com.axisvi.lattice", tmp_path / "lattice.plist")
 
 
-@pytest.mark.property
-def test_negative_control_migration_baseline_rejects_invented_source_rows(lattice_env) -> None:
-    baseline = deployment.capture_migration_baseline(lattice_env["config"].data_root)
-    lattice_env["store"].create_project(ProjectCreate(title="invented during migration", purpose="must fail"))
-
-    with pytest.raises(OSError, match="changed source-schema rows"):
-        deployment.verify_migration_baseline(lattice_env["config"].data_root, baseline)
-
-
 @pytest.mark.oracle
-def test_migration_baseline_accepts_only_exact_candidate_profile_additions(lattice_env) -> None:
-    import copy
+@pytest.mark.parametrize("fault", ["valid", "empty-catalog", "wrong-model", "wrong-definition", "omitted-catalog", "changed-original", "missing-original", "new-project"])
+def test_migration_baseline_accepts_only_exact_candidate_profile_additions(lattice_env, tmp_path, fault) -> None:
+    from contextlib import closing
     from lattice.canonical import sha256_bytes, stamp
     from lattice.execution import DEFAULT_ADAPTERS
+    from lattice.migration_permit import Preservation
 
     root = lattice_env["config"].data_root
-    baseline = deployment.capture_migration_baseline(root)
+    baseline = Preservation(tmp_path / "originals.sqlite3").capture(root)
     # A real registered definition is absent from this simulated older baseline.
     # It models startup adding a newly admitted binding without rewriting one.
     profile = DEFAULT_ADAPTERS[0].select_model(DEFAULT_ADAPTERS[0].model_code)
     definition = canonical_bytes(profile.definition())
     expected = dict(profile_id=profile.profile_id, provider_code=profile.provider_code, harness=profile.harness, model_code=profile.model_code, definition_json=definition.decode(), definition_sha256=sha256_bytes(definition))
-    contract = baseline["tables"]["provider_profiles"]
-    identity_index = contract["columns"].index("profile_id")
-    contract["rows"] = [row for row in contract["rows"] if row[identity_index] != profile.profile_id]
+    with closing(baseline.open()) as spool:
+        columns = json.loads(spool.execute("SELECT columns_json FROM contracts WHERE name='provider_profiles'").fetchone()[0])
+        identity_index = columns.index("profile_id")
+        originals = list(spool.execute("SELECT ordinal,row FROM originals WHERE name='provider_profiles' ORDER BY ordinal"))
+        added = next(ordinal for ordinal, raw in originals if json.loads(raw)[identity_index] == profile.profile_id)
+        spool.execute("DELETE FROM originals WHERE name='provider_profiles' AND ordinal=?", (added,))
+        if fault in {"changed-original", "missing-original"}:
+            ordinal, raw = next((ordinal, raw) for ordinal, raw in originals if ordinal != added)
+            changed = json.loads(raw)
+            changed[columns.index("created_at")] = stamp() + "-changed" if fault == "changed-original" else "missing-original"
+            if fault == "changed-original":
+                spool.execute("UPDATE originals SET row=? WHERE name='provider_profiles' AND ordinal=?", (canonical_bytes(changed), ordinal))
+            else:
+                spool.execute("INSERT INTO originals VALUES('provider_profiles',?,?)", (max(item[0] for item in originals) + 1, canonical_bytes(changed)))
+        spool.commit()
     catalog = {profile.profile_id: expected}
+    if fault in {"changed-original", "missing-original"}:
+        # Even approval of every present definition cannot excuse losing an original.
+        catalog = {value[identity_index]: {key: item for key, item in zip(columns, value, strict=True) if key != "created_at"} for _, raw in originals for value in [json.loads(raw)]}
+    elif fault == "empty-catalog":
+        catalog = {}
+    elif fault == "wrong-model":
+        catalog = {profile.profile_id: {**expected, "model_code": "different"}}
+    elif fault == "wrong-definition":
+        catalog = {profile.profile_id: {**expected, "definition_json": "{}"}}
+    elif fault == "new-project":
+        lattice_env["store"].create_project(ProjectCreate(title="invented with valid profile addition", purpose="must still fail"))
 
-    deployment.verify_migration_baseline(root, baseline, candidate_provider_profiles=catalog)
-    # A catalog is not permission to accept arbitrary additions or changed bytes.
-    for candidate in ({}, {profile.profile_id: {**expected, "model_code": "different"}}):
-        with pytest.raises(OSError, match="changed source-schema rows in provider_profiles"):
-            deployment.verify_migration_baseline(root, baseline, candidate_provider_profiles=candidate)
-    with pytest.raises(OSError, match="changed source-schema rows in provider_profiles"):
-        deployment.verify_migration_baseline(root, baseline)
-
-    # Existing source rows remain immutable even when the new catalog approves
-    # their current definition: additions cannot excuse a missing or changed row.
-    for mutate in ("changed", "removed"):
-        broken = copy.deepcopy(baseline)
-        rows = broken["tables"]["provider_profiles"]["rows"]
-        if mutate == "changed":
-            rows[0] = (*rows[0][:-1], stamp() + "-changed")
-        else:
-            rows.append((*rows[0][:-1], "missing-original"))
-        with pytest.raises(OSError, match="changed source-schema rows in provider_profiles"):
-            deployment.verify_migration_baseline(root, broken, candidate_provider_profiles=catalog)
-
-    lattice_env["store"].create_project(ProjectCreate(title="invented with valid profile addition", purpose="must still fail"))
-    with pytest.raises(OSError, match="changed source-schema rows in projects"):
-        deployment.verify_migration_baseline(root, baseline, candidate_provider_profiles=catalog)
+    if fault == "valid":
+        baseline.verify(root, catalog=catalog)
+    elif fault == "omitted-catalog":
+        # The streamed API requires authority explicitly; omission cannot accept additions.
+        with pytest.raises(TypeError, match="catalog"):
+            baseline.verify(root)
+    else:
+        table = "projects" if fault == "new-project" else "provider_profiles"
+        with pytest.raises(OSError, match=f"changed source-schema rows in {table}"):
+            baseline.verify(root, catalog=catalog)
 
 
 @pytest.mark.contract
@@ -1738,12 +1746,19 @@ def test_snapshot_validation_releases_live_writers_without_changing_capture(latt
 def test_candidate_migration_receipt_binds_inputs_and_base_record_counts(lattice_env, tmp_path, monkeypatch):
     root = lattice_env['config'].data_root
     source = assess_data_root(root)
+    # Count the planted source independently of Preservation and its receipt producer.
+    with sqlite3.connect(root / 'lattice.sqlite3') as conn:
+        tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+        expected_rows = {name: conn.execute('SELECT count(*) FROM "' + name + '"').fetchone()[0] for name in tables}
+    expected_file_count = sum(1 for name in ('operator-token', 'blobs', 'model-runs') for path in [root / name] if path.is_file())
+    expected_file_count += sum(1 for name in ('blobs', 'model-runs') if (root / name).is_dir() for path in (root / name).rglob('*') if path.is_file())
+    assert expected_rows['projects'] > 0 and expected_file_count > 0
     snapshot = create_snapshot(root, backup_root=tmp_path / 'backups', reason='candidate-receipt-oracle', source_revision=source['state_digest'], schema_version=source['schema_version'], state_digest=source['state_digest'])
     target = tmp_path / 'candidate'
     target.mkdir()
     (target / 'runtime.json').write_bytes(b'candidate-runtime-fixture')
     monkeypatch.setattr(deployment, 'DEFAULT_DATA_ROOT', root)
-    monkeypatch.setattr(deployment, 'run', lambda _command, **_kwargs: None)
+    monkeypatch.setattr(deployment, 'rehearse_candidate_initialization', lambda _target, _snapshot, _root, _evidence: ['planted-initialization-command'])
     monkeypatch.setattr(deployment, 'candidate_provider_profile_catalog', lambda _target: {})
     deployment.qualify_candidate_migration(target, snapshot)
     receipts = list((root / 'acceptance').glob('candidate-migration-*.json'))
@@ -1752,9 +1767,9 @@ def test_candidate_migration_receipt_binds_inputs_and_base_record_counts(lattice
     validate_generated_object_envelope(value['generated_object'])
     assert value['before'] == value['after'] == {'schema_version': source['schema_version'], 'state_digest': source['state_digest']}
     assert value['generated_object']['sources'][0]['sha256'] == __import__('hashlib').sha256(b'candidate-runtime-fixture').hexdigest()
-    with sqlite3.connect(root / 'lattice.sqlite3') as conn:
-        assert value['preserved_tables']['projects'] == conn.execute('SELECT count(*) FROM projects').fetchone()[0]
-    assert value['preserved_file_count'] == len(deployment._filesystem_invariants(root))
+    # The receipt counts retained rows, so empty tables have no entry.
+    assert value['preserved_rows'] == {name: count for name, count in expected_rows.items() if count}
+    assert value['preserved_file_count'] == expected_file_count
 
 
 @pytest.mark.concurrency

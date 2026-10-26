@@ -478,9 +478,9 @@ def test_copy_regular_default_still_proves_bytes_for_restore_callers(tmp_path, m
     progress = snapshot._CaptureProgress.__new__(snapshot._CaptureProgress)
     progress.source_hashes = {"staged.bin": snapshot._sha256_file(source)}
     with pytest.raises(OSError, match="disagree with the locked source: staged.bin"):
-        progress.prove_staged(snapshot._inventory(staging))
+        progress.prove_staged(snapshot.iter_inventory(staging))
     progress.source_hashes = {"staged.bin": snapshot._sha256_file(staging / "staged.bin")}
-    progress.prove_staged(snapshot._inventory(staging))  # agreement passes
+    progress.prove_staged(snapshot.iter_inventory(staging))  # agreement passes
 
 
 @pytest.mark.oracle

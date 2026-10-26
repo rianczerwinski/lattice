@@ -366,7 +366,7 @@ END;"""
 def legacy_manifest(baseline, extra_files=0):
     """Independently authored Backup/1 fixture, admitted by the real verifier."""
     from lattice.canonical import canonical_bytes
-    from lattice.snapshot import _inventory
+    from lattice.snapshot import iter_inventory
     config, _store, _project, snapshot, _target = baseline
     # Preserve the real backup API's WAL header; readers must isolate side effects.
     assert (snapshot / "lattice.sqlite3").read_bytes()[18:20] == b"\x02\x02"
@@ -389,7 +389,7 @@ def legacy_manifest(baseline, extra_files=0):
             "generated_at": "20261026T000000", "producer": {"name": "lattice", "version": "0.1.0"},
             "subject": "lattice:canonical-runtime-state", "sources": [{"ref": "lattice:state", "revision": digest}],
         },
-        "inventory": _inventory(snapshot),
+        "inventory": list(iter_inventory(snapshot)),
     }
     (snapshot / "snapshot.json").write_bytes(canonical_bytes(manifest))
 

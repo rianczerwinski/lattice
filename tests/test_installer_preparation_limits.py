@@ -225,7 +225,7 @@ def test_first_import_uses_bounded_selected_work(lattice_env, tmp_path, monkeypa
         pytest.fail('first import reached an unbounded compatibility collection')
     for module, name in ((install,'capture_migration_baseline'), (install,'_filesystem_invariants'),
                          (snapshots,'_inventory'), (diagnostics,'_referenced_blobs')):
-        monkeypatch.setattr(module,name,unbounded)
+        monkeypatch.setattr(module, name, unbounded, raising=module is diagnostics)
     selected = PreparationLimits(files=900000, spool_bytes=64*1024*1024, row_bytes=1024*1024, seconds=60)
     from lattice.snapshot_index import current_resources
     native_copy = snapshots._CaptureProgress.copy

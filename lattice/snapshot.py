@@ -275,21 +275,11 @@ def iter_snapshot_files(root: Path, *, limits: InventoryLimits = DEFAULT_LIMITS,
                 yield root / relative
 
 
-def _snapshot_files(root: Path) -> list[Path]:
-    """Unbounded compatibility wrapper; prefer iter_snapshot_files."""
-    return list(iter_snapshot_files(root, ordered=True))
-
-
 def iter_inventory(root: Path, *, limits: InventoryLimits = DEFAULT_LIMITS) -> Iterator[dict[str, Any]]:
     """Hash retained files in legacy order using a disk-backed sort."""
     for path in iter_snapshot_files(root, limits=limits, ordered=True):
         digest, byte_count = _sha256_file(path)
         yield {"path": path.relative_to(root).as_posix(), "sha256": digest, "byte_count": byte_count, "mode": stat.S_IMODE(path.stat().st_mode)}
-
-
-def _inventory(root: Path) -> list[dict[str, Any]]:
-    """Unbounded compatibility wrapper; capture and preparation use iter_inventory."""
-    return list(iter_inventory(root))
 
 
 def _write_inventory(root: Path, items: Iterable[dict[str, Any]], *, limits: InventoryLimits = DEFAULT_LIMITS) -> dict[str, Any]:
@@ -390,11 +380,6 @@ def _iter_inventory_rows(snapshot_root: Path, manifest: dict[str, Any] | None = 
         raise OSError("Lattice snapshot inventory stream disagrees with its descriptor")
     if item_count != value["item_count"]:
         raise OSError("Lattice snapshot inventory stream item count differs")
-
-
-def _read_inventory(snapshot_root: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    """Unbounded compatibility wrapper; prefer iter_snapshot_inventory."""
-    return list(iter_snapshot_inventory(snapshot_root, manifest))
 
 
 def _active_work(connection: sqlite3.Connection) -> dict[str, int]:
