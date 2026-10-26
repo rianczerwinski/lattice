@@ -15,7 +15,10 @@ import select
 import shlex
 import shutil
 import signal
+import socket
+import urllib.error
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -46,6 +49,7 @@ LAUNCHD_TRANSITION_TIMEOUT_SECONDS = 30
 # flock on MAINTENANCE_LOCK is the only authority; pids inside are informational.
 MAINTENANCE_LOCK = "maintenance.lock"
 MAINTENANCE_WRITER_LOCK = "maintenance-writer.lock"
+SNAPSHOT_MAINTENANCE_LOCK = "snapshot-maintenance.lock"
 MAINTENANCE_RECORD = "maintenance.json"
 MAINTENANCE_RECORD_CONTRACT = "LatticeMaintenanceRecord/1.0"
 MAINTENANCE_WRITER_WAIT_SECONDS = 600
@@ -496,6 +500,37 @@ class RollbackSnapshotStale(RuntimeError):
     """The live database moved after the rollback snapshot was captured."""
 
 
+class SnapshotLease(int):
+    """Process-local ownership, minted only after the context acquires flock."""
+    active = True
+
+
+@contextmanager
+def snapshot_maintenance_exclusion():
+    """Reserve the capture boundary after rollback preparation, never before it.
+
+    The yielded descriptor may be passed explicitly to a cooperating child.
+    A migration that still captures its own rollback cannot run under this
+    reservation: its source-bound reuse consumer must be qualified first.
+    No pathname is removed on release; the kernel lock is the authority.
+    """
+    path = DEFAULT_DATA_ROOT / SNAPSHOT_MAINTENANCE_LOCK
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise MaintenanceOwned("snapshot maintenance is active; cutover was not started") from error
+        lease = SnapshotLease(descriptor)
+        lease.owner = os.getpid()
+        try:
+            yield lease
+        finally:
+            lease.active = False
+    finally:
+        os.close(descriptor)
+
+
 @contextmanager
 def maintenance_lock():
     """Single maintenance owner per data root.
@@ -590,10 +625,19 @@ def rollback_section():
 
 def live_database_generation() -> tuple[str, int]:
     """Current (state_digest, schema_version) from one pinned read; no blob hashing."""
+    return database_generation_at(DEFAULT_DATA_ROOT / "lattice.sqlite3")
+
+
+def database_generation_at(database: Path) -> tuple[str, int]:
+    """Derive logical identity from actual SQLite rows, including v5 captures.
+
+    Online snapshots deliberately carry no producer-supplied state digest.
+    This comparison is separate from their independent integrity verification.
+    """
     import_source_modules()
     from lattice.diagnostics import _begin_read_snapshot, _connect_read_only, _state_digest, _tracked_tables
 
-    connection = _connect_read_only(DEFAULT_DATA_ROOT / "lattice.sqlite3")
+    connection = _connect_read_only(database)
     try:
         _begin_read_snapshot(connection)
         schema_version = int(connection.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0])
@@ -603,6 +647,28 @@ def live_database_generation() -> tuple[str, int]:
             connection.rollback()
         connection.close()
     return digest, schema_version
+
+
+def independent_database_report(root: Path, *, database: Path | None = None) -> dict:
+    """Check canonical SQL/CAS without treating raw diagnostic tails as history."""
+    from lattice.diagnostics import _state_digest, _tracked_tables
+    from lattice.migration_permit import PreparationLimits
+    from lattice.snapshot_verification import schema_and_ledger, required_objects, validation_spool, ValidationLimits
+    from lattice.store import SCHEMA_VERSION
+
+    budget = PreparationLimits()
+    limits = ValidationLimits(spool_bytes=budget.spool_bytes, document_bytes=budget.row_bytes)
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix='lattice-installer-check-') as temporary:
+        with closing(sqlite3.connect((database or root/'lattice.sqlite3').as_uri()+'?mode=ro',uri=True)) as db, closing(validation_spool(Path(temporary)/'spool.sqlite3',limits)) as spool:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            db.set_progress_handler(lambda: int(time.monotonic()-started > budget.seconds),1000)
+            version = db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0]
+            _,counts = schema_and_ledger(db,spool,dict(schema_version=version),limits)
+            required_objects(db,spool,root,limits,membership=False)
+            digest = _state_digest(db,_tracked_tables(db))
+            return dict(state_digest=digest,schema_version=version,expected_schema_version=SCHEMA_VERSION,counts=counts)
 
 
 def verify_rollback_snapshot_current(snapshot: Path | None) -> None:
@@ -616,7 +682,12 @@ def verify_rollback_snapshot_current(snapshot: Path | None) -> None:
     if snapshot is None:
         return
     manifest = json.loads((snapshot / "snapshot.json").read_bytes())
-    saved = (manifest["state_digest"], int(manifest["schema_version"]))
+    if manifest.get('contract_version') == 'LatticeBackup/5.0':
+        from lattice.snapshot import materialized_snapshot_database
+        with materialized_snapshot_database(snapshot, manifest) as database:
+            saved = database_generation_at(database)
+    else:
+        saved = (manifest["state_digest"], int(manifest["schema_version"]))
     current = live_database_generation()
     if current != saved:
         raise RollbackSnapshotStale(f"rollback snapshot {snapshot.name} is stale at cutover: saved {saved} live {current}; the service was not stopped, re-run to capture the current generation")
@@ -864,13 +935,13 @@ def backup_before_upgrade() -> Path | None:
     def source_backup(reason: str) -> Path | None:
         import_source_modules()
         from lattice.diagnostics import assess_backup, assess_data_root
-        from lattice.snapshot import create_snapshot
+        from lattice.snapshot import create_online_snapshot
+        from lattice.snapshot_verification import verify_snapshot_v5
 
         if not (DEFAULT_DATA_ROOT / "lattice.sqlite3").is_file():
             return None
-        report = assess_data_root(DEFAULT_DATA_ROOT)
-        snapshot = create_snapshot(DEFAULT_DATA_ROOT, reason=reason, source_revision=report["state_digest"], schema_version=report["schema_version"], state_digest=report["state_digest"])
-        assess_backup(snapshot)
+        snapshot = create_online_snapshot(DEFAULT_DATA_ROOT, reason=reason)
+        verify_snapshot_v5(snapshot)
         return snapshot
 
     current_cli = CURRENT_LINK / ".venv" / "bin" / "lattice"
@@ -905,6 +976,14 @@ def reuse_rollback_snapshot(snapshot: Path) -> Path:
     from lattice.diagnostics import assess_backup, assess_data_root
 
     snapshot = snapshot.expanduser().resolve(strict=True)
+    manifest = json.loads((snapshot / 'snapshot.json').read_bytes())
+    if manifest.get('contract_version') == 'LatticeBackup/5.0':
+        from lattice.snapshot_verification import verify_snapshot_v5
+        verify_snapshot_v5(snapshot)
+        verify_rollback_snapshot_current(snapshot)
+        # The final exclusion still refuses active work. A v5 capture is valid
+        # while work runs and must never use legacy raw journals as authority.
+        return snapshot
     saved = assess_backup(snapshot)
     current = assess_data_root(DEFAULT_DATA_ROOT)
     if any(current["active_work"].values()):
@@ -923,7 +1002,10 @@ def verify_candidate_backup(target: Path, snapshot: Path | None) -> None:
     run([
         str(target / ".venv" / "bin" / "python"),
         "-c",
-        "import sys; from pathlib import Path; from lattice.diagnostics import assess_backup; assess_backup(Path(sys.argv[1]))",
+        "import sys,json; from pathlib import Path; from lattice.diagnostics import assess_backup; "
+        "from lattice.snapshot_verification import verify_snapshot_v5; root=Path(sys.argv[1]); "
+        "manifest=json.loads((root/'snapshot.json').read_bytes()); "
+        "verify_snapshot_v5(root) if manifest.get('contract_version')=='LatticeBackup/5.0' else assess_backup(root)",
         str(snapshot),
     ], cwd=target, capture=True)
 
@@ -953,6 +1035,72 @@ def candidate_provider_profile_catalog(target: Path) -> dict:
     return catalog
 
 
+def rehearse_candidate_initialization(target: Path, snapshot: Path, root: Path, evidence: Path):
+    """Authorize initialization only in this independently restored destination.
+
+    The source's copied hold remains history, never rewritten or adopted. The
+    inherited socket is single-use; the parent sentinel checks meaningful writes
+    while the child retains BEGIN IMMEDIATE through initialization.
+    """
+    from lattice.canonical import canonical_bytes
+    from lattice.migration_permit import destination_identity, PreparationLimits, remaining_seconds, receive_permit_message
+    from lattice.store import SCHEMA_VERSION
+    binding = destination_identity(root)
+    if root.resolve() == DEFAULT_DATA_ROOT.resolve() or root.resolve() == snapshot.resolve() or root.resolve().is_relative_to(snapshot.resolve()):
+        raise RollbackSnapshotStale('rehearsal requires an isolated restore destination')
+    identity = CutoverIdentity(root/'lattice.sqlite3')
+    parent, child = socket.socketpair()
+    deadline = time.monotonic()+PreparationLimits().seconds
+    command = [str(target/'.venv/bin/python'), '-B', '-c',
+        'import sys;from pathlib import Path;from lattice import LatticeStore,LatticeConfig;'
+        'from lattice.migration_permit import MigrationPermit;'
+        'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=None),'
+        'migration_permit=MigrationPermit(int(sys.argv[2]),deadline=float(sys.argv[3]),rehearsal=True))',
+        str(root), str(child.fileno()), str(deadline)]
+    process = None
+    try:
+        evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Verified restore may append its own historical-restore receipt. Bind
+        # this destination generation; source equivalence is checked by restore
+        # verification and Preservation, not by equating its new ledger heads.
+        identity.bind_file(snapshot/'snapshot.json')
+        identity.bind_file(target/'runtime.json')
+        identity.qualified = True
+        write_atomic(evidence/'initialization-command.json', canonical_bytes(dict(command=command, cwd=str(target),
+            destination_identity=binding, snapshot=str(snapshot),
+            snapshot_manifest_sha256=exact_sha256(snapshot/'snapshot.json'))), mode=0o600)
+        with (evidence/'initialization.log').open('xb') as log:
+            process = subprocess.Popen(command, cwd=target, stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(child.fileno(),))
+            child.close()
+            request = json.loads(receive_permit_message(parent, deadline))
+            module = Path(json.loads((target/'runtime.json').read_bytes())['module_locations']['lattice']).resolve().parent/'store.py'
+            source_schema = int(json.loads((snapshot/'snapshot.json').read_bytes())['schema_version'])
+            expected = dict(contract='LatticeMigrationRehearsal/1.0', root=str(root.resolve()),
+                current_schema=source_schema, target_schema=SCHEMA_VERSION, module=str(module),
+                pid=process.pid, destination_identity=binding)
+            if request != expected or destination_identity(root) != binding:
+                raise RollbackSnapshotStale('rehearsal destination/candidate/schema binding differs')
+            identity.verify()
+            remaining_seconds(deadline)
+            identity.close()
+            parent.settimeout(remaining_seconds(deadline))
+            parent.sendall(canonical_bytes(dict(approved=True, request=request, snapshot=str(snapshot),
+                manifest_sha256=exact_sha256(snapshot/'snapshot.json')))+b'\n')
+            parent.close()
+            result = process.wait(timeout=remaining_seconds(deadline))
+            if result:
+                raise RuntimeError(f'candidate rehearsal initialization failed ({result}); see {evidence / "initialization.log"}')
+        return command
+    finally:
+        parent.close()
+        child.close()
+        identity.close()
+        if process is not None and process.poll() is None:
+            # EOF refuses any still-pending grant. Retain a late running child;
+            # never terminate a potentially authorized migration underneath it.
+            process.wait(timeout=remaining_seconds(deadline))
+
+
 def qualify_candidate_migration(target: Path, snapshot: Path | None) -> None:
     """Exercise the candidate's migration on an independent saved-state copy."""
 
@@ -965,21 +1113,18 @@ def qualify_candidate_migration(target: Path, snapshot: Path | None) -> None:
     print("Restoring temporary migration rehearsal copy", flush=True)
     with temporary_restored_snapshot(snapshot) as root:
         print("Checking restored state integrity", flush=True)
-        captured = assess_data_root(root)
+        online = json.loads((snapshot/'snapshot.json').read_bytes()).get('contract_version') == 'LatticeBackup/5.0'
+        captured = independent_database_report(root) if online else assess_data_root(root)
         print("Capturing original rows and immutable-file identities", flush=True)
-        before = capture_migration_baseline(root)
+        from lattice.migration_permit import Preservation
+        evidence = DEFAULT_DATA_ROOT / "acceptance" / "migration-rehearsals" / uuid.uuid4().hex
+        before = Preservation(evidence / "originals.sqlite3").capture(root)
         catalog = candidate_provider_profile_catalog(target)
-        command = [
-            str(target / ".venv" / "bin" / "python"), "-c",
-            "import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=None))",
-            str(root),
-        ]
-        print("Running candidate migration on the temporary copy", flush=True)
-        run(command, cwd=target, capture=True)
+        command = rehearse_candidate_initialization(target, snapshot, root, evidence)
         print("Checking preserved rows, history and immutable files", flush=True)
-        verify_migration_baseline(root, before, candidate_provider_profiles=catalog)
+        before.verify(root, catalog=catalog)
         print("Checking migrated state integrity", flush=True)
-        report = assess_data_root(root)
+        report = independent_database_report(root) if online else assess_data_root(root)
         if report["schema_version"] != report["expected_schema_version"]:
             raise RuntimeError("candidate migration did not reach the supported schema")
         receipt = {
@@ -992,10 +1137,10 @@ def qualify_candidate_migration(target: Path, snapshot: Path | None) -> None:
             "command": command, "runtime_id": target.name,
             "before": {"state_digest": captured["state_digest"], "schema_version": captured["schema_version"]},
             "after": {"state_digest": report["state_digest"], "schema_version": report["schema_version"]},
-            "preserved_tables": {name: len(value["rows"]) for name, value in before["tables"].items()},
+            "preserved_rows": before.counts(),
             "candidate_provider_profile_catalog": catalog,
-            "preserved_append_prefixes": {name: len(value["rows"]) for name, value in before["append_prefixes"].items()},
-            "preserved_file_count": len(before["files"]),
+            "preservation_spool": str(before.path),
+            "preserved_file_count": before.file_count,
             "copy_retention": "disposable: reproduce by restoring the referenced snapshot",
         }
         path = DEFAULT_DATA_ROOT / "acceptance" / f"candidate-migration-{receipt['generated_object']['generated_at']}-{uuid.uuid4().hex}.json"
@@ -1014,7 +1159,12 @@ def restore_upgrade_database(snapshot: Path) -> None:
     from lattice.snapshot import materialized_snapshot_database, verify_snapshot
 
     manifest = verify_snapshot(snapshot)
+    online = manifest.get('contract_version') == 'LatticeBackup/5.0'
+    if online:
+        from lattice.snapshot_verification import verify_snapshot_v5
+        verify_snapshot_v5(snapshot)
     with materialized_snapshot_database(snapshot, manifest) as source:
+        expected_generation = database_generation_at(source) if online else (manifest['state_digest'], int(manifest['schema_version']))
         descriptor, name = tempfile.mkstemp(prefix=".lattice-rollback-", dir=DEFAULT_DATA_ROOT)
         os.close(descriptor)
         staged = Path(name)
@@ -1034,8 +1184,14 @@ def restore_upgrade_database(snapshot: Path) -> None:
                     raise RuntimeError("rollback staging changed snapshot schema or migration history; active database retained")
             # Validate the staged image against the snapshot before moving any
             # active bytes. State digests alone do not bind schema/migrations.
-            prepared = assess_data_root(DEFAULT_DATA_ROOT, database_path=staged)
-            if (prepared["state_digest"], prepared["schema_version"]) != (manifest["state_digest"], int(manifest["schema_version"])):
+            prepared_generation = None
+            if online:
+                prepared = independent_database_report(DEFAULT_DATA_ROOT, database=staged)
+                prepared_generation = prepared['state_digest'], prepared['schema_version']
+            if not online:
+                prepared = assess_data_root(DEFAULT_DATA_ROOT, database_path=staged)
+                prepared_generation = prepared['state_digest'], prepared['schema_version']
+            if prepared_generation != expected_generation:
                 raise RuntimeError("rollback staging did not reproduce pre-upgrade state; active database retained")
             staged.chmod(0o600)
             with staged.open("rb") as handle:
@@ -1057,8 +1213,14 @@ def restore_upgrade_database(snapshot: Path) -> None:
             sync_directory(DEFAULT_DATA_ROOT)
         finally:
             staged.unlink(missing_ok=True)
-    restored = assess_data_root(DEFAULT_DATA_ROOT)
-    if restored["state_digest"] != manifest["state_digest"]:
+    restored_generation = None
+    if online:
+        restored = independent_database_report(DEFAULT_DATA_ROOT)
+        restored_generation = restored['state_digest'], restored['schema_version']
+    if not online:
+        restored = assess_data_root(DEFAULT_DATA_ROOT)
+        restored_generation = restored['state_digest'], restored['schema_version']
+    if restored_generation != expected_generation:
         raise RuntimeError("rollback database did not reproduce pre-upgrade state; prior runtime remains stopped")
 
 
@@ -1439,7 +1601,7 @@ def read_maintenance_record() -> dict | None:
     record = json.loads(path.read_bytes())
     if not isinstance(record, dict) or record.get("contract_version") != MAINTENANCE_RECORD_CONTRACT:
         raise RuntimeError(f"unrecognized maintenance record at {path}; inspect before continuing")
-    if record.get("phase") not in {"stopped", "migrating", "launching", "restoring", "restored"}:
+    if record.get("phase") not in {"admission", "stopped", "migrating", "launching", "restoring", "restored"}:
         raise RuntimeError(f"unrecognized maintenance phase at {path}; inspect before continuing")
     return record
 
@@ -1454,7 +1616,6 @@ def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: P
     record = {
         "contract_version": MAINTENANCE_RECORD_CONTRACT,
         "pid": os.getpid(),
-        "argv": sys.argv,
         "started_at": time.strftime("%Y%m%dT%H%M%S"),
         "phase": phase,
         "snapshot": None if snapshot is None else str(snapshot),
@@ -1462,9 +1623,139 @@ def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: P
         "target_version": target_version,
         "prior": encode_publication_state(prior),
     }
+    retained = read_maintenance_record()
+    if retained is not None and retained.get("target") == str(target) and retained.get("prior") == record["prior"]:
+        for key in ("admission", "migration_evidence"):
+            if key in retained:
+                record[key] = retained[key]
     record.update(extra or {})
     write_atomic(maintenance_record_path(), json.dumps(record, sort_keys=True, indent=1).encode(), mode=0o600)
     return record
+
+
+class AdmissionHandover:
+    """Public maintenance protocol with durable intent before every request.
+
+    This prepares a hold, not a cutover permit. Snapshot equality and candidate
+    qualification still need an independently verified maintenance-tail binding
+    before the caller may stop the service. Recovery can reconstruct this
+    object from maintenance.json even when an HTTP response was lost.
+    """
+
+    def __init__(self, client, record: dict, *, _publication=False):
+        if record["phase"] != "admission" and not (_publication and record["phase"] in ("stopped", "launching", "restored")):
+            raise MaintenanceRecoveryRefused("canonical publication recovery requires its verified cutover handover; admission-only recovery cannot release it")
+        self.client = client
+        self.record = record
+        self.control = record["admission"]
+
+    @classmethod
+    def prepare(cls, client, *, prior: PublicationState, snapshot: Path | None, target: Path):
+        if read_maintenance_record() is not None:
+            raise MaintenanceRecoveryRefused("resolve the retained maintenance record before preparing another hold")
+        status = client.maintenance_status()
+        if status.get("phase") != "serving" or status.get("identity_matches") is not True:
+            raise MaintenanceRecoveryRefused("maintenance is already held or its target identity changed")
+        identity = status["identity"]
+        root = DEFAULT_DATA_ROOT.resolve(strict=True)
+        directory, database = root.stat(), (root / "lattice.sqlite3").stat()
+        with closing(sqlite3.connect((root / "lattice.sqlite3").as_uri() + "?mode=ro", uri=True)) as conn:
+            origin = conn.execute("SELECT applied_at FROM schema_migrations ORDER BY version LIMIT 1").fetchone()[0]
+        expected = dict(root=str(root), root_device=directory.st_dev, root_inode=directory.st_ino,
+                        database_device=database.st_dev, database_inode=database.st_ino, schema_origin=origin)
+        if identity != expected:
+            raise MaintenanceRecoveryRefused("maintenance endpoint does not describe the installer database")
+        control = {"maintenance_id": "installer-" + uuid.uuid4().hex, "owner": "lattice-installer",
+                   "identity": expected, "initial_event_id": status["event_id"],
+                   "event_id": status["event_id"], "phase": "prepared", "pending_request": None}
+        record = write_maintenance_record(phase="admission", prior=prior, snapshot=snapshot, target=target,
+                                         target_version=installed_runtime_version(target), extra={"admission": control})
+        return cls(client, record)
+
+    def _save(self) -> None:
+        write_atomic(maintenance_record_path(), json.dumps(self.record, sort_keys=True, indent=1).encode(), mode=0o600)
+
+    def status(self) -> dict:
+        status = self.client.maintenance_status()
+        if status.get("identity_matches") is not True or status.get("identity") != self.control["identity"]:
+            raise MaintenanceRecoveryRefused("maintenance target changed; retained hold requires inspection")
+        if status["phase"] == "serving":
+            # Either the prepared drain never landed, or this exact hold was
+            # released. A foreign completed hold is not ours to acknowledge.
+            unchanged = status["event_id"] == self.control["initial_event_id"]
+            ours = (status.get("maintenance_id"), status.get("owner")) == (self.control["maintenance_id"], self.control["owner"])
+            if not (unchanged or ours):
+                raise MaintenanceRecoveryRefused("maintenance revision changed to another owner's publication")
+        elif (status.get("maintenance_id"), status.get("owner")) != (self.control["maintenance_id"], self.control["owner"]):
+            raise MaintenanceRecoveryRefused("another owner holds maintenance; no transition was sent")
+        return status
+
+    def transition(self, action: str, *, deadline_epoch: int | None = None) -> dict:
+        from lattice.canonical import canonical_bytes, sha256_bytes
+        from lattice.contracts import MaintenanceTransitionV1
+
+        def wire_request(value) -> dict:
+            # Match the established public client/runtime digest. Older retained
+            # intents include null adoption fields; normalize them for hashing
+            # without rewriting historical ledger evidence.
+            request = MaintenanceTransitionV1.model_validate(value)
+            excluded = {"restore_receipt", "source_identity"} if request.action != "adopt-restore" else set()
+            return request.model_dump(mode="json", exclude=excluded)
+
+        status = self.status()
+        expected_phase = {"drain": "draining", "freeze": "frozen", "release": "serving"}[action]
+        pending = self.control["pending_request"]
+        replay = None
+        if pending is not None:
+            sha = sha256_bytes(canonical_bytes(wire_request(pending)))
+            if status.get("request_sha256") == sha:
+                if pending["action"] == action and status["phase"] == expected_phase:
+                    self.control.update(event_id=status["event_id"], phase=status["phase"], pending_request=None)
+                    self._save()
+                    return status
+                if pending["action"] == action:
+                    replay = pending  # release may be admitted but still recovering
+                elif action != "release":
+                    raise MaintenanceRecoveryRefused("reconcile the pending maintenance request before advancing")
+            elif status["event_id"] != pending["expected_event_id"]:
+                raise MaintenanceRecoveryRefused("uncertain maintenance request has a different ledger successor")
+            elif pending["action"] != action and action != "release":
+                raise MaintenanceRecoveryRefused("reconcile the pending maintenance request before advancing")
+        if status["phase"] == expected_phase and (action == "release" or status.get("maintenance_id") == self.control["maintenance_id"]):
+            self.control.update(event_id=status["event_id"], phase=status["phase"], pending_request=None)
+            self._save()
+            return status
+        request = wire_request(replay or MaintenanceTransitionV1(action=action, maintenance_id=self.control["maintenance_id"],
+            owner=self.control["owner"], reason="verified runtime publication", identity=self.control["identity"],
+            expected_event_id=status["event_id"], deadline_epoch=deadline_epoch))
+        self.control["pending_request"] = request
+        self._save()  # Lost response or parent death must leave the exact request.
+        result = self.client.maintenance_transition(request)
+        # Read admitted state separately: transport success is not a ledger oracle.
+        admitted = self.status()
+        request_sha = sha256_bytes(canonical_bytes(wire_request(request)))
+        if (admitted["phase"] != expected_phase or admitted.get("request_sha256") != request_sha
+                or result.get("event_id") != admitted["event_id"]):
+            raise MaintenanceRecoveryRefused("maintenance request did not reach its exact ledger successor")
+        self.control.update(event_id=admitted["event_id"], phase=admitted["phase"], pending_request=None)
+        self._save()
+        return admitted
+
+    def drain_and_freeze(self, *, timeout_seconds: float = QUIESCENCE_WAIT_SECONDS) -> dict:
+        if not 0 < timeout_seconds <= QUIESCENCE_WAIT_SECONDS:
+            raise ValueError("drain budget must be positive and within the installer quiescence budget")
+        if self.status()["phase"] == "frozen":
+            return self.transition("freeze")
+        deadline = time.monotonic() + timeout_seconds
+        self.transition("drain", deadline_epoch=int(time.time() + timeout_seconds))
+        while True:
+            status = self.status()
+            blockers = status["blockers"]
+            if not blockers["items"] and not blockers["truncated"] and not status.get("local_blockers", ()):
+                return self.transition("freeze")
+            if time.monotonic() >= deadline:
+                raise MaintenanceRecoveryRefused("maintenance drain budget exhausted; durable hold retained for explicit release/recovery")
+            time.sleep(min(QUIESCENCE_POLL_SECONDS, max(0, deadline - time.monotonic())))
 
 
 def clear_maintenance_record() -> None:
@@ -1560,8 +1851,27 @@ def protected_rollback(*, prior: PublicationState, snapshot: Path | None, target
         restore_publication_state(prior)
         if prior.current_target is not None and prior.service_loaded:
             verify_live_service(prior.current_target.name, installed_runtime_version(prior.current_target))
+            if record and read_maintenance_record().get('admission') is not None:
+                # A replaced database must be adopted by the lifecycle protocol
+                # before this exact hold can release. Failure retains the record.
+                release_publication_admission(prior.current_target, installed_runtime_version(prior.current_target))
         if record:
             clear_maintenance_record()
+
+
+def installer_maintenance_client():
+    """Bind the public client to this installer's root, without minting a token."""
+    import_source_modules()
+    from lattice.client import LatticeClient
+    from lattice.config import LatticeConfig
+    from lattice.outport import resolve_lattice_service
+    from lattice.security import ensure_cli_token
+
+    config = LatticeConfig(data_root=DEFAULT_DATA_ROOT, axisvi_root=AXISVI_ROOT)
+    if not config.operator_token.is_file():
+        raise MaintenanceRecoveryRefused("operator token is absent; retained admission hold was not changed")
+    service = resolve_lattice_service(AXISVI_ROOT)
+    return LatticeClient(service.loopback_url, ensure_cli_token(config.operator_token), f"127.0.0.1:{service.port}")
 
 
 def recover_maintenance() -> bool:
@@ -1579,6 +1889,15 @@ def recover_maintenance() -> bool:
     snapshot = None if record["snapshot"] is None else Path(record["snapshot"])
     target = Path(record["target"])
     print(f"Recovering interrupted maintenance: phase {phase}, pid {record['pid']}, started {record['started_at']}", flush=True)
+    if phase == "admission":
+        # No canonical migration or publication is authorized by this phase.
+        # Never send it through the database-restoration branch below.
+        if capture_publication_state() != prior:
+            raise MaintenanceRecoveryRefused("publication controls changed during pre-cutover admission; database and hold retained")
+        AdmissionHandover(installer_maintenance_client(), record).transition("release")
+        clear_maintenance_record()
+        print("Pre-cutover admission released; prior publication and database retained", flush=True)
+        return True
     if phase == "launching":
         try:
             verify_live_service(target.name, record["target_version"], timeout_seconds=60)
@@ -1586,6 +1905,8 @@ def recover_maintenance() -> bool:
             pass
         else:
             print("Interrupted publication is already healthy; keeping the candidate", flush=True)
+            if record.get('admission') is not None:
+                release_publication_admission(target, record['target_version'])
             clear_maintenance_record()
             return True
     if phase in ("stopped", "restored") and prior.service_loaded and prior.current_target is not None and capture_publication_state() == prior:
@@ -1595,6 +1916,10 @@ def recover_maintenance() -> bool:
         except RuntimeError:
             pass
         else:
+            if record.get('admission') is not None:
+                # No migration/restore happened on this path, so the exact
+                # original identity remains the authority for explicit release.
+                release_publication_admission(prior.current_target, installed_runtime_version(prior.current_target))
             clear_maintenance_record()
             print("Prior publication intact and healthy; nothing to restore", flush=True)
             return True
@@ -1603,7 +1928,7 @@ def recover_maintenance() -> bool:
     return True
 
 
-def migrate_database_for_publication(target: Path, snapshot: Path | None) -> None:
+def migrate_database_for_publication(target: Path, snapshot: Path | None, *, migration_permit=None) -> None:
     """Finish fallible migration before starting the service-readiness clock.
 
     Store migration may first take a full crash-consistent snapshot. That work
@@ -1619,17 +1944,20 @@ def migrate_database_for_publication(target: Path, snapshot: Path | None) -> Non
     descriptor = os.open(DEFAULT_DATA_ROOT / MAINTENANCE_WRITER_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_SH)
-        run([
-            str(target / '.venv' / 'bin' / 'python'), '-c',
-            'import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])))',
-            str(DEFAULT_DATA_ROOT), str(AXISVI_ROOT),
-        ], cwd=target, pass_fds=(descriptor,))
+        if migration_permit is None:
+            run([
+                str(target / '.venv' / 'bin' / 'python'), '-c',
+                'import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])))',
+                str(DEFAULT_DATA_ROOT), str(AXISVI_ROOT),
+            ], cwd=target, pass_fds=(descriptor,))
+        else:
+            migration_permit.run(descriptor)
     finally:
         os.close(descriptor)
     print('Canonical migration completed; starting service readiness', flush=True)
 
 
-def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: PublicationState | None = None, record: bool = False) -> None:
+def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: PublicationState | None = None, record: bool = False, migration_permit=None) -> None:
     prior = prior or capture_publication_state()
     started = False
     baseline_heads: dict | None = None
@@ -1637,7 +1965,11 @@ def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: Public
         version = installed_runtime_version(target)
         if record:
             write_maintenance_record(phase="migrating", prior=prior, snapshot=snapshot, target=target, target_version=version)
-        migrate_database_for_publication(target, snapshot)
+        if migration_permit is None:
+            migrate_database_for_publication(target, snapshot)
+        else:
+            migrate_database_for_publication(target, snapshot, migration_permit=migration_permit)
+            migration_permit.verify_outcome()
         if snapshot is not None:
             baseline_heads = append_stream_heads(DEFAULT_DATA_ROOT / "lattice.sqlite3")
         if record:
@@ -1645,6 +1977,8 @@ def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: Public
         install_links(target)
         started = True
         install_launchd(target)
+        if record and read_maintenance_record().get("admission") is not None:
+            release_publication_admission(target, version)
         verify_live_service(target.name, version)
     except BaseException as publication_error:
         if record:
@@ -1658,7 +1992,93 @@ def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: Public
         clear_maintenance_record()
 
 
-def plist_payload(label: str, *, backup: bool, runtime_id: str | None = None) -> dict:
+@dataclass(frozen=True)
+class ScheduledSources:
+    wrapper: Path
+    storage: Path
+    configuration: Path
+
+
+def scheduled_components(target: Path) -> dict:
+    """Resolve only a committed candidate-owned generation; never development paths."""
+    target = target.resolve(strict=True)
+    receipt = json.loads((target / 'scheduled-backup.json').read_bytes())
+    if (receipt['contract_version'] != 'LatticeScheduledComponents/1.0'
+            or receipt['runtime'] != str(target)
+            or receipt['data_root'] != str(DEFAULT_DATA_ROOT.resolve())
+            or receipt['runtime_manifest_sha256'] != exact_sha256(target / 'runtime.json')
+            or receipt['interpreter_sha256'] != exact_sha256(target / '.venv/bin/python')):
+        raise RuntimeError('scheduled runtime identity differs')
+    home = target / 'scheduled-backup' / receipt['generation']
+    if home.resolve(strict=True) != home or home.parent != target / 'scheduled-backup':
+        raise RuntimeError('scheduled generation is redirected')
+    for name in ('lattice_backup.py', 'storage.py', 'operator.json'):
+        path = home / name
+        if path.is_symlink() or exact_sha256(path) != receipt['files'][name]:
+            raise RuntimeError('scheduled component identity differs: ' + name)
+    return dict(receipt, home=home)
+
+
+def prepare_scheduled_components(target: Path, sources: ScheduledSources | None) -> dict:
+    """Copy and validate before cutover. Interrupted generations never select a job."""
+    target = target.resolve(strict=True)
+    if sources is None:
+        return scheduled_components(target)  # Missing publication fails closed before stop.
+    originals = dict(zip(('lattice_backup.py', 'storage.py', 'operator.json'),
+                         (sources.wrapper, sources.storage, sources.configuration)))
+    contents = {}
+    for name, source in originals.items():
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError('scheduled source is absent or redirected: ' + str(source))
+        if source.stat().st_size > (128 * 1024 if name == 'operator.json' else 4 * 1024 * 1024):
+            raise RuntimeError('scheduled source exceeds publication budget: ' + name)
+        contents[name] = source.read_bytes()
+    hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in contents.items()}
+    if (target / 'scheduled-backup.json').exists():
+        existing = scheduled_components(target)
+        if existing['files'] != hashes:
+            raise RuntimeError('candidate already owns another scheduled generation')
+        return existing
+    generation = uuid.uuid4().hex
+    runtime_hash = exact_sha256(target / 'runtime.json')
+    interpreter_hash = exact_sha256(target / '.venv/bin/python')
+    home = target / 'scheduled-backup' / generation
+    home.mkdir(parents=True, mode=0o700)
+    for name, raw in contents.items():
+        write_atomic(home / name, raw, mode=0o400)
+    # Use the installed candidate's real parser and verifier assembly, not the
+    # installer's imported source. This code never starts a backup or a service.
+    run([str(target / '.venv/bin/python'), '-B', '-c',
+         "import sys; from pathlib import Path; from lattice import backup_operator as o; "
+         "_,c=o.configuration(Path(sys.argv[1])); root=Path(sys.argv[2]).resolve(); "
+         "assert Path(c['source']).resolve()==root, 'operator source differs'; "
+         "assert c['volume_reservation_required'] is True, 'volume reservation required'; "
+         "p=Path(c['control_root']); "
+         "p=next(x for x in (p,*p.parents) if x.exists()); "
+         "assert p.stat().st_dev==root.stat().st_dev, 'control volume differs'; "
+         "o.verifier_module()",
+         str(home / 'operator.json'), str(DEFAULT_DATA_ROOT)], cwd=target, capture=True)
+    if (exact_sha256(target / 'runtime.json') != runtime_hash
+            or exact_sha256(target / '.venv/bin/python') != interpreter_hash
+            or any(exact_sha256(home / name) != digest for name, digest in hashes.items())):
+        raise RuntimeError('scheduled inputs changed during validation')
+    receipt = dict(contract_version='LatticeScheduledComponents/1.0', generation=generation,
+        runtime=str(target), data_root=str(DEFAULT_DATA_ROOT.resolve()), files=hashes,
+        runtime_manifest_sha256=runtime_hash, interpreter_sha256=interpreter_hash)
+    receipt['generated_object'] = dict(contract_version=1, role='canonical',
+        kind='lattice-scheduled-components', schema={'name': 'lattice-scheduled-components', 'version': 1},
+        artifact_id='artifact:' + str(uuid.UUID(generation)), generated_at=time.strftime('%Y%m%dT%H%M%S'),
+        producer={'name': 'lattice-installer', 'version': '1.0.0'}, subject=str(target),
+        sources=[dict(ref=str(path), revision=None, sha256=digest) for path, digest in
+            [(home / name, digest) for name, digest in hashes.items()] +
+            [(target / 'runtime.json', runtime_hash), (target / '.venv/bin/python', interpreter_hash)]])
+    # The receipt is the sole commit point. Partial homes remain evidence and
+    # never replace the prior schedule; rollback restores its exact plist bytes.
+    write_atomic(target / 'scheduled-backup.json', json.dumps(receipt, sort_keys=True).encode(), mode=0o400)
+    return scheduled_components(target)
+
+
+def plist_payload(label: str, *, backup: bool, runtime_id: str | None = None, target: Path | None = None) -> dict:
     executable = str(CURRENT_LINK / ".venv" / "bin" / "lattice")
     selected_runtime = runtime_id or (CURRENT_LINK.resolve().name if CURRENT_LINK.is_symlink() and CURRENT_LINK.exists() else "unpublished")
     payload = {
@@ -1676,7 +2096,12 @@ def plist_payload(label: str, *, backup: bool, runtime_id: str | None = None) ->
         "StandardErrorPath": str(LOG_ROOT / ("backup.stderr.log" if backup else "service.stderr.log")),
     }
     if backup:
-        payload["ProgramArguments"] = [str(CURRENT_LINK / ".venv" / "bin" / "python"), str(AXISVI_ROOT / "axis" / "tools" / "storage" / "lattice_backup.py"), "--data-root", str(DEFAULT_DATA_ROOT)]
+        if target is None:
+            raise RuntimeError('scheduled publication requires an exact candidate')
+        selected = scheduled_components(target)
+        payload["ProgramArguments"] = [str(target.resolve() / '.venv/bin/python'), str(selected['home'] / 'lattice_backup.py'), '--data-root', str(DEFAULT_DATA_ROOT), '--operator-config', str(selected['home'] / 'operator.json')]
+        payload['WorkingDirectory'] = str(target.resolve())
+        payload['EnvironmentVariables'] = {'LATTICE_DATA_DIR': str(DEFAULT_DATA_ROOT), 'LATTICE_RUNTIME_ID': target.name, 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
         payload["StartCalendarInterval"] = {"Hour": 3, "Minute": 0}
     else:
         payload["RunAtLoad"] = True
@@ -1709,12 +2134,13 @@ def reload_job(label: str, path: Path) -> None:
 def install_launchd(target: Path) -> None:
     if sys.platform != "darwin":
         raise RuntimeError("the current supervised Lattice deployment supports macOS launchd")
+    backup_payload = plist_payload(BACKUP_LABEL, backup=True, runtime_id=target.name, target=target)
     LOG_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
     service_path = LAUNCH_AGENTS / f"{SERVICE_LABEL}.plist"
     backup_path = LAUNCH_AGENTS / f"{BACKUP_LABEL}.plist"
     write_atomic(service_path, plistlib.dumps(plist_payload(SERVICE_LABEL, backup=False, runtime_id=target.name), sort_keys=True), mode=0o644)
-    write_atomic(backup_path, plistlib.dumps(plist_payload(BACKUP_LABEL, backup=True, runtime_id=target.name), sort_keys=True), mode=0o644)
+    write_atomic(backup_path, plistlib.dumps(backup_payload, sort_keys=True), mode=0o644)
     reload_job(BACKUP_LABEL, backup_path)
     reload_job(SERVICE_LABEL, service_path)
 
@@ -1743,60 +2169,525 @@ def verify_live_service(expected_runtime_id: str, expected_version: str, timeout
     raise RuntimeError(f"installed Lattice did not become healthy: {last_error}")
 
 
-def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate: Callable[[Path, Path | None], None], before_cutover: Callable[[], None]) -> None:
-    """Qualify online, then compare bounded identity under admission exclusion.
+class QualifiedInputs:
+    """Exact current-byte/membership evidence with constant open descriptors.
 
-    Full snapshot checks, semantic equality and candidate rehearsal run while
-    service remains available. The same read-only sentinel spans those checks
-    through the final writer reservation, idle check and publication-control
-    comparison. Migration and existing candidate-write recovery remain separate.
+    Inputs must remain immutable under cooperating ownership through cutover.
+    Sequential scans are not atomic snapshots against arbitrary writers. An
+    exact write/restore is equivalent; mutation history is not this predicate.
+    The private spool is retained for diagnosis, never reusable authority.
     """
-    prior = capture_publication_state()
-    print("Capturing pre-upgrade rollback snapshot while the service runs", flush=True)
-    snapshot = reuse_rollback_snapshot(rollback_snapshot) if rollback_snapshot else backup_before_upgrade()
-    candidate_manifest_sha256 = exact_sha256(target / "runtime.json")
-    with qualified_cutover_identity(target, snapshot) as identity:
-        print("Verifying candidate compatibility with the rollback snapshot", flush=True)
-        verify_candidate(target, snapshot)
-        # Legacy snapshots have no source token: bind through the full logical
-        # comparison here, before taking admission locks or stopping service.
-        verify_rollback_snapshot_current(snapshot)
-        if identity is not None:
-            identity.bind_snapshot(snapshot)
-            identity.assert_unchanged()
-            identity.qualified = True
-            identity.verify()
-        before_cutover()
+    def __init__(self, *, limits, home=None, cancelled=lambda: False):
+        from lattice.migration_permit import PreparationBudget
+        self.limits, self.cancelled = limits, cancelled
+        self.started = time.monotonic()
+        self.deadline = self.started + limits.seconds
+        self.closed = False
+        self.home = Path(home) if home else DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
+        self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.path = self.home/'inputs.sqlite3'
+        self.budget = PreparationBudget(limits)
+        self.budget.add(self.path)
+        self.count = self.hashed_bytes = 0
+        self.db = None
         try:
-            with upgrade_quiescence():
-                print("Comparing bounded cutover identity", flush=True)
-                if identity is not None:
-                    identity.verify()
-                elif (DEFAULT_DATA_ROOT / "lattice.sqlite3").exists():
-                    raise RollbackSnapshotStale("database appeared during first-install qualification")
-                if exact_sha256(target / "runtime.json") != candidate_manifest_sha256:
-                    raise RollbackSnapshotStale("candidate runtime manifest changed; service was not stopped")
-                if capture_publication_state() != prior:
-                    raise RollbackSnapshotStale("publication controls changed; service was not stopped")
-                write_maintenance_record(phase="stopped", prior=prior, snapshot=snapshot, target=target, target_version=installed_runtime_version(target))
-                print("Stopping service for cutover", flush=True)
-                unload_job(SERVICE_LABEL)
-                unload_job(BACKUP_LABEL)
-            # The cutover sentinel must end before expected migration/startup DDL.
-            if identity is not None:
-                identity.close()
-            publish_runtime(target, snapshot=snapshot, prior=prior, record=True)
-        except BaseException as upgrade_error:
-            if identity is not None:
-                identity.close()
-            # The record, not a flag set after writing, is authoritative.
-            if read_maintenance_record() is not None:
-                try:
-                    with rollback_section():
-                        recover_maintenance()
-                except BaseException as rollback_error:
-                    raise BaseExceptionGroup("Lattice upgrade and recovery both failed", [upgrade_error, rollback_error])
+            fd = os.open(self.path, os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600)
+            os.close(fd)
+            self.db = sqlite3.connect(self.path)
+            for pragma in ('cache_size=-2048', 'temp_store=FILE', 'mmap_size=0', 'page_size=4096'):
+                self.db.execute('PRAGMA '+pragma)
+            self.db.execute('PRAGMA max_page_count='+str(max(1,limits.spool_bytes//4096)))
+            self.db.executescript("""CREATE TABLE roots(id INTEGER PRIMARY KEY,path TEXT UNIQUE,kind TEXT);
+                CREATE TABLE anchors(path TEXT PRIMARY KEY,dev INTEGER,ino INTEGER);
+                CREATE TABLE baseline(root INTEGER,path TEXT,kind TEXT,dev INTEGER,ino INTEGER,size INTEGER,sha TEXT,mode INTEGER,PRIMARY KEY(root,path));
+                CREATE TABLE observed(root INTEGER,path TEXT,kind TEXT,dev INTEGER,ino INTEGER,size INTEGER,sha TEXT,mode INTEGER,PRIMARY KEY(root,path));
+                CREATE TABLE queue(id INTEGER PRIMARY KEY,path TEXT);""")
+            self.db.set_progress_handler(self._progress, 100)
+        except BaseException as error:
+            from lattice.migration_permit import preparation_error
+            self.close()
+            classified = preparation_error(error)
+            if classified is not error:
+                raise classified from error
             raise
+
+    def _progress(self):
+        # Returning nonzero cancels SQLite joins; Python work calls tick directly.
+        from lattice.migration_permit import PreparationDeferred
+        try:
+            self.tick()
+            return 0
+        except PreparationDeferred:
+            return 1
+
+    def tick(self):
+        from lattice.migration_permit import PreparationDeferred
+        if self.closed:
+            raise RollbackSnapshotStale('qualified input evidence is closed')
+        if self.cancelled() or time.monotonic() >= self.deadline:
+            raise PreparationDeferred('qualification deadline/cancellation exhausted; no cutover authorized')
+        self.budget.check()
+
+    def _open(self, path, *, directory=False, recording=False):
+        """openat/O_NOFOLLOW every lexical component, retaining at most two fds."""
+        from lattice.migration_permit import PreparationDeferred
+        path = Path(os.path.abspath(path))
+        if len(os.fsencode(path)) > min(self.limits.row_bytes, 32768):
+            from lattice.migration_permit import PreparationDeferred
+            raise PreparationDeferred('qualification path budget exhausted')
+        descriptor = os.open('/', os.O_RDONLY|os.O_DIRECTORY)
+        prefix = Path('/')
+        try:
+            for index, part in enumerate(path.parts[1:]):
+                self.tick()
+                final = index == len(path.parts)-2
+                flags = os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+                if not final or directory:
+                    flags |= os.O_DIRECTORY
+                following = os.open(part, flags, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = following
+                prefix /= part
+                info = os.fstat(descriptor)
+                if not final:
+                    identity = (info.st_dev,info.st_ino)
+                    expected = self.db.execute('SELECT dev,ino FROM anchors WHERE path=?',(str(prefix),)).fetchone()
+                    if expected is None and recording:
+                        self.db.execute('INSERT INTO anchors VALUES(?,?,?)',(str(prefix),*identity))
+                    elif expected != identity:
+                        raise RollbackSnapshotStale('qualified input ancestor identity changed: '+str(prefix))
+            return descriptor
+        except PreparationDeferred:
+            os.close(descriptor)
+            raise
+        except OSError as error:
+            os.close(descriptor)
+            raise RollbackSnapshotStale('qualified input symlink/missing/replaced component: '+str(path)) from error
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+    def _entry(self, root, relative, *, recording):
+        path = root/relative
+        fd = self._open(path, recording=recording)
+        try:
+            info = os.fstat(fd)
+            if stat.S_ISDIR(info.st_mode):
+                return ('directory',info.st_dev,info.st_ino,0,'',info.st_mode & 0o111)
+            if not stat.S_ISREG(info.st_mode):
+                raise RollbackSnapshotStale('qualified input unsupported object: '+str(path))
+            digest = hashlib.sha256()
+            size = 0
+            while True:
+                self.tick()
+                chunk = os.read(fd,1024*1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                self.hashed_bytes += len(chunk)
+                digest.update(chunk)
+            after = os.fstat(fd)
+            if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns) != (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns) or size != info.st_size:
+                raise RollbackSnapshotStale('qualified input changed while hashing')
+            check = self._open(path, recording=recording)
+            try:
+                current = os.fstat(check)
+                if (current.st_dev,current.st_ino) != (info.st_dev,info.st_ino):
+                    raise RollbackSnapshotStale('qualified input pathname replaced while hashing')
+            finally:
+                os.close(check)
+            return ('file',info.st_dev,info.st_ino,size,digest.hexdigest(),info.st_mode & 0o111)
+        finally:
+            os.close(fd)
+
+    def _scan(self, identifier, root, kind, table):
+        recording = table == 'baseline'
+        self.db.execute('DELETE FROM queue')
+        self.db.execute("INSERT INTO queue(path) VALUES ('')")
+        count, queued = 0, 1
+        while row := self.db.execute('SELECT id,path FROM queue ORDER BY id LIMIT 1').fetchone():
+            queue_id, relative = row
+            entry = self._entry(root,relative,recording=recording)
+            count += 1
+            if (recording and self.count + count > self.limits.qualified_entries) or count > self.limits.qualified_entries:
+                from lattice.migration_permit import PreparationDeferred
+                raise PreparationDeferred('qualification input-count budget exhausted')
+            self.db.execute('INSERT INTO '+table+' VALUES(?,?,?,?,?,?,?,?)',(identifier,relative,*entry))
+            if entry[0] == 'directory':
+                if kind != 'tree':
+                    raise RollbackSnapshotStale('qualified file became a directory')
+                fd = self._open(root/relative,directory=True,recording=recording)
+                try:
+                    with os.scandir(fd) as children:
+                        for child in children:
+                            self.tick()
+                            mode = child.stat(follow_symlinks=False).st_mode
+                            if stat.S_ISDIR(mode) and child.name == '__pycache__':
+                                continue
+                            if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                                raise RollbackSnapshotStale('qualified input contains symlink/unsupported object')
+                            if stat.S_ISREG(mode) and child.name.endswith('.pyc'):
+                                continue
+                            childpath = str(Path(relative)/child.name)
+                            self.db.execute('INSERT INTO queue(path) VALUES(?)',(childpath,))
+                            queued += 1
+                            if queued + count + (self.count if recording else 0) > self.limits.qualified_entries:
+                                from lattice.migration_permit import PreparationDeferred
+                                raise PreparationDeferred('qualification input-count budget exhausted')
+                finally:
+                    os.close(fd)
+            self.db.execute('DELETE FROM queue WHERE id=?',(queue_id,))
+            queued -= 1
+            if count % 100 == 0:
+                self.tick()
+                self.db.commit()
+                self.tick()
+        if recording:
+            self.count += count
+        self.tick()
+        self.db.commit()
+        self.tick()
+
+    def _qualify(self, path, kind):
+        if '..' in Path(path).parts:
+            error = RollbackSnapshotStale('qualified input lexical parent traversal refused')
+            self._failed(error)
+            raise error
+        path = Path(os.path.abspath(path))
+        if self.home == path or self.home.is_relative_to(path):
+            raise ValueError('qualification spool must be outside all qualified trees')
+        if self.db.execute('SELECT 1 FROM roots WHERE path=?',(str(path),)).fetchone():
+            return
+        try:
+            cursor = self.db.execute('INSERT INTO roots(path,kind) VALUES(?,?)',(str(path),kind))
+            self._scan(cursor.lastrowid,path,kind,'baseline')
+        except BaseException as error:
+            from lattice.migration_permit import preparation_error
+            classified = preparation_error(error)
+            self._failed(classified)
+            if classified is not error:
+                raise classified from error
+            raise
+
+    def tree(self, root):
+        self._qualify(root,'tree')
+
+    def file(self, path):
+        self._qualify(path,'file')
+
+    def _failed(self, error):
+        from lattice.migration_permit import inert_status
+        self.close()
+        inert_status(self.home/'inputs.status.json',dict(phase='refused',error=str(error),entries=self.count,hashed_bytes=self.hashed_bytes))
+
+    def verify(self, *, deadline=None):
+        verification_started = time.monotonic()
+        self.deadline = min(time.monotonic()+self.limits.seconds,deadline) if deadline is not None else time.monotonic()+self.limits.seconds
+        try:
+            self.tick()
+            self.db.execute('DELETE FROM observed')
+            for identifier,path,kind in self.db.execute('SELECT id,path,kind FROM roots ORDER BY id'):
+                self._scan(identifier,Path(path),kind,'observed')
+            for left,right in (('baseline','observed'),('observed','baseline')):
+                if self.db.execute('SELECT 1 FROM '+left+' a LEFT JOIN '+right+' b ON a.root=b.root AND a.path=b.path WHERE b.path IS NULL LIMIT 1').fetchone():
+                    raise RollbackSnapshotStale('qualified input tree membership changed')
+            if self.db.execute('SELECT 1 FROM baseline b JOIN observed o USING(root,path) WHERE b.kind!=o.kind OR b.dev!=o.dev OR b.ino!=o.ino OR b.size!=o.size OR b.sha!=o.sha OR b.mode!=o.mode LIMIT 1').fetchone():
+                raise RollbackSnapshotStale('qualified input bytes or identity changed')
+            self.tick()
+            self.last_verification_seconds = time.monotonic()-verification_started
+            from lattice.migration_permit import inert_status
+            inert_status(self.home/'inputs.status.json',dict(phase='verified-current-bytes',entries=self.count,hashed_bytes=self.hashed_bytes,verification_seconds=self.last_verification_seconds,spool_bytes=self.path.stat().st_size,limits=vars(self.limits),assumption='cooperative immutable ownership; sequential scan is not an atomic snapshot'))
+        except BaseException as error:
+            from lattice.migration_permit import preparation_error
+            classified = preparation_error(error)
+            self._failed(classified)
+            if classified is not error:
+                raise classified from error
+            raise
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+        self.closed = True
+
+
+class PublicationPermit:
+    """One rendezvous with the candidate, authorized by this caller's live lease.
+
+    The socket is not persisted or reopened by number. The source sentinel stays
+    alive until the candidate asks immediately before Store's first DDL. The
+    inherited snapshot lease survives installer death after that authorization;
+    recovery's separate writer lock prevents racing a surviving migration child.
+    """
+    def __init__(self, target, snapshot, identity, inputs, evidence, catalog, *, limits):
+        from lattice.migration_permit import Preservation
+        self.target, self.snapshot = target, snapshot
+        self.identity, self.inputs = identity, inputs
+        self.home, self.catalog, self.limits = evidence, catalog, limits
+        self.baseline = Preservation(evidence/'originals.sqlite3',limits=limits,budget=inputs.budget).capture(DEFAULT_DATA_ROOT)
+        self.source_schema = int(json.loads((snapshot/'snapshot.json').read_bytes())['schema_version'])
+        self.target_schema = None
+        self.lease = None
+        self.lease_identity = None
+        self.used = False
+        self.source_root_identity = DEFAULT_DATA_ROOT.stat().st_dev, DEFAULT_DATA_ROOT.stat().st_ino
+        self.module = Path(json.loads((target/'runtime.json').read_bytes())['module_locations']['lattice']).resolve().parent/'store.py'
+        self.snapshot_digest = exact_sha256(snapshot/'snapshot.json')
+
+    def bind_lease(self, descriptor):
+        if not isinstance(descriptor, SnapshotLease) or not descriptor.active or descriptor.owner != os.getpid():
+            raise RollbackSnapshotStale('migration reuse requires this caller-owned live snapshot lease')
+        self.lease = descriptor
+        info = os.fstat(descriptor)
+        self.lease_identity = (info.st_dev,info.st_ino)
+        self.verify_lease()
+
+    def verify_lease(self):
+        if self.lease is None or not self.lease.active or self.lease.owner != os.getpid():
+            raise RollbackSnapshotStale('migration reuse has no caller-owned exclusion lease')
+        info = os.fstat(self.lease)
+        path = DEFAULT_DATA_ROOT/SNAPSHOT_MAINTENANCE_LOCK
+        current = path.stat()
+        if (info.st_dev,info.st_ino) != self.lease_identity or (current.st_dev,current.st_ino) != self.lease_identity:
+            raise RollbackSnapshotStale('migration exclusion lease was replaced')
+        # Probe without ever reacquiring/converting the inherited description.
+        # A closed or explicitly unlocked lease must not manufacture ownership.
+        probe = os.open(path,os.O_RDWR|os.O_NOFOLLOW)
+        try:
+            try:
+                fcntl.flock(probe,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Blocking the probe establishes exclusion, but another process
+                # could own it after our descriptor was explicitly unlocked.
+                # Reasserting the same EX mode leaves an owned description
+                # unchanged and refuses a foreign holder on this exact file.
+                try:
+                    fcntl.flock(self.lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise RollbackSnapshotStale('migration exclusion lease belongs to another description') from error
+                return
+            raise RollbackSnapshotStale('migration exclusion lease was lost')
+        finally:
+            os.close(probe)
+
+    def authorize(self, request, *, deadline=None):
+        from lattice.store import SCHEMA_VERSION
+        from lattice.migration_permit import remaining_seconds
+        if deadline is not None:
+            remaining_seconds(deadline)
+        expected = dict(contract='LatticeMigrationReuse/1.0',root=str(DEFAULT_DATA_ROOT.resolve(strict=True)),
+                        current_schema=self.source_schema,target_schema=SCHEMA_VERSION,module=str(self.module),pid=request.get('pid'))
+        if self.used or request != expected or type(request.get('pid')) is not int:
+            raise RollbackSnapshotStale('migration reuse request has wrong root/schema/candidate or was replayed')
+        current = DEFAULT_DATA_ROOT.stat()
+        if (current.st_dev,current.st_ino) != self.source_root_identity:
+            raise RollbackSnapshotStale('migration source root was replaced')
+        self.verify_lease()
+        self.inputs.verify(deadline=deadline) if deadline is not None else self.inputs.verify()
+        self.identity.verify()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RollbackSnapshotStale('migration authorization deadline expired')
+        self.used = True
+        # No source writes happened since independent verification. This ends
+        # the sentinel before the expected candidate DDL, never by rebasing it.
+        self.identity.close()
+        return dict(approved=True,request=request,snapshot=str(self.snapshot),manifest_sha256=self.snapshot_digest)
+
+    def run(self, writer_descriptor):
+        from lattice.canonical import canonical_bytes
+        from lattice.migration_permit import remaining_seconds, receive_permit_message
+        deadline = time.monotonic()+self.limits.seconds
+        parent,child = socket.socketpair()
+        command = [str(self.target/'.venv/bin/python'),'-B','-c',
+            'import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; '
+            'from lattice.migration_permit import MigrationPermit; '
+            'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])),migration_permit=MigrationPermit(int(sys.argv[3]),deadline=float(sys.argv[4])))',
+            str(DEFAULT_DATA_ROOT),str(AXISVI_ROOT),str(child.fileno()),str(deadline)]
+        output = self.home/'canonical-migration.log'
+        process = None
+        try:
+            with output.open('xb',buffering=0) as log:
+                write_atomic(self.home/'canonical-command.json',json.dumps(dict(command=command,cwd=str(self.target),
+                    snapshot=str(self.snapshot),snapshot_manifest_sha256=self.snapshot_digest,
+                    candidate_manifest_sha256=exact_sha256(self.target/'runtime.json'))).encode(),mode=0o600)
+                process = subprocess.Popen(command,cwd=self.target,stdin=subprocess.DEVNULL,stdout=log,stderr=log,
+                    pass_fds=(writer_descriptor,self.lease,child.fileno()))
+                child.close()
+                raw = receive_permit_message(parent, deadline)
+                request = json.loads(raw)
+                if request.get('pid') != process.pid:
+                    raise RollbackSnapshotStale('migration reuse process identity differs')
+                response = self.authorize(request,deadline=deadline)
+                parent.settimeout(remaining_seconds(deadline))
+                parent.sendall(canonical_bytes(response)+b'\n')
+                parent.close()
+                # A bounded preparation budget is also the migration wait budget.
+                # On timeout retain the process and inherited writer lease: recovery
+                # excludes it, and must never restore underneath its possible DDL.
+                result = process.wait(timeout=remaining_seconds(deadline))
+                write_atomic(self.home/'canonical-process.json',json.dumps(dict(returncode=result,pid=process.pid)).encode(),mode=0o600)
+                if result:
+                    raise RuntimeError(f'canonical migration failed ({result}); see {output}')
+        finally:
+            parent.close()
+            child.close()
+
+    def verify_outcome(self):
+        """Read actual canonical state, independently of Store's open result."""
+        from lattice.migration_permit import inert_status
+        from lattice.snapshot_verification import schema_and_ledger, required_objects, validation_spool, ValidationLimits
+        self.verify_lease()
+        self.inputs.verify()
+        self.baseline.verify(DEFAULT_DATA_ROOT,catalog=self.catalog)
+        limits = ValidationLimits(spool_bytes=self.limits.spool_bytes)
+        with closing(sqlite3.connect((DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro',uri=True)) as db, closing(validation_spool(self.home/'outcome.sqlite3',limits)) as spool:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            db.set_progress_handler(lambda: int(time.monotonic()-started > self.limits.seconds),1000)
+            started = time.monotonic()
+            version = db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0]
+            from lattice.store import SCHEMA_VERSION
+            if version != SCHEMA_VERSION:
+                raise RollbackSnapshotStale(f'canonical migration schema {version} differs from authorized target schema {SCHEMA_VERSION}')
+            _,counts = schema_and_ledger(db,spool,dict(schema_version=version),limits)
+            required_objects(db,spool,DEFAULT_DATA_ROOT,limits,membership=False)
+            inert_status(self.home/'outcome.json',dict(schema_version=version,counts=counts,
+                preserved=self.baseline.counts(),candidate_manifest_sha256=exact_sha256(self.target/'runtime.json'),
+                snapshot_manifest_sha256=self.snapshot_digest,proof='actual-canonical-rows-prefixes-catalog-and-independent-ledger'))
+
+
+def prepare_upgrade_admission(target, prior):
+    if prior.current_target is None or not prior.service_loaded:
+        return None
+    from lattice.client import LatticeClientError
+    client = installer_maintenance_client()
+    try:
+        return AdmissionHandover.prepare(client,prior=prior,snapshot=None,target=target)
+    except LatticeClientError as error:
+        if not isinstance(error.__cause__, urllib.error.HTTPError) or error.__cause__.code != 404:
+            raise
+        print('Installed runtime has no maintenance endpoint: quiet callers are required; final writer and active-work refusal remain mandatory',flush=True)
+        return None
+
+
+def release_publication_admission(target, version):
+    """Wait for the exact candidate's held endpoint, then explicitly release it."""
+    record = read_maintenance_record()
+    if record is None or record['phase'] not in ('stopped','launching','restored') or 'admission' not in record:
+        raise MaintenanceRecoveryRefused('publication has no retained owned admission handover')
+    # Identity/owner checks are exactly AdmissionHandover's public protocol.
+    # Restored DB identity adoption belongs to the lifecycle owner; no exception
+    # to that requirement is invented here.
+    client = installer_maintenance_client()
+    from lattice.client import LatticeClientError
+    deadline = time.monotonic()+60
+    while True:
+        try:
+            health = client._request('GET','/api/health',timeout=2)
+            if (health.get('runtime_id') != target.name or health.get('version') != version
+                or Path(health.get('data_root','')).resolve() != DEFAULT_DATA_ROOT.resolve()):
+                raise MaintenanceRecoveryRefused('held endpoint is not the exact candidate runtime')
+            AdmissionHandover(client,record,_publication=True).transition('release')
+            break
+        except LatticeClientError as error:
+            if isinstance(error.__cause__,urllib.error.HTTPError) or time.monotonic()>=deadline:
+                raise
+            time.sleep(0.25)
+
+
+def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate: Callable[[Path, Path | None], None], before_cutover: Callable[[], None], scheduled_sources: ScheduledSources | None = None) -> None:
+    """Build first; hold admissions through capture, qualification and publication.
+
+    Drain/freeze precede the verified rollback generation. Reads stay available
+    throughout preparation. No ledger-tail exemption or data_version rebase is
+    needed. Old binaries without the endpoint retain the quiet-caller bootstrap
+    limit and final active-work/writer refusal. Normal backups are unchanged.
+    """
+    from lattice.migration_permit import PreparationLimits
+    limits = PreparationLimits()
+    prior = capture_publication_state()
+    input_home = DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
+    inputs = QualifiedInputs(limits=limits,home=input_home)
+    identity = None
+    try:
+        scheduled = prepare_scheduled_components(target, scheduled_sources)
+        inputs.file(target / 'scheduled-backup.json')
+        for name in scheduled['files']:
+            inputs.file(scheduled['home'] / name)
+        # Bind the already-built candidate before any evidence is accepted.
+        inputs.file(target/'runtime.json')
+        manifest = json.loads((target/'runtime.json').read_bytes())
+        locations = manifest['module_locations']
+        inputs.tree(Path(locations['lattice']).resolve(strict=True).parent)
+        if installed_tree_inventories(locations) != manifest['source_trees']:
+            raise RollbackSnapshotStale('candidate package bytes differ from manifest before admission hold')
+        admission = prepare_upgrade_admission(target,prior)
+        if admission is not None:
+            print('Draining execution admissions; reads remain available',flush=True)
+            admission.drain_and_freeze()
+            print('Admissions frozen for rollback capture and qualification; reads remain available',flush=True)
+        print('Capturing pre-upgrade rollback snapshot while service reads remain available',flush=True)
+        snapshot = reuse_rollback_snapshot(rollback_snapshot) if rollback_snapshot else backup_before_upgrade()
+        if admission is not None:
+            admission.record['snapshot'] = None if snapshot is None else str(snapshot)
+            admission._save()
+        if snapshot is not None:
+            inputs.tree(snapshot)
+        with qualified_cutover_identity(target,snapshot) as identity:
+            print('Verifying candidate compatibility with the exact frozen rollback baseline',flush=True)
+            verify_candidate(target,snapshot)
+            verify_rollback_snapshot_current(snapshot)
+            permit = None
+            if identity is not None:
+                identity.bind_snapshot(snapshot)
+                identity.assert_unchanged()
+                identity.qualified = True
+                evidence = DEFAULT_DATA_ROOT/'acceptance'/'canonical-migrations'/uuid.uuid4().hex
+                evidence.mkdir(parents=True,mode=0o700)
+                write_atomic(evidence/'preparation.json',json.dumps(dict(phase='preparing',limits=vars(limits),
+                    snapshot=str(snapshot),snapshot_manifest_sha256=exact_sha256(snapshot/'snapshot.json'),
+                    candidate_manifest_sha256=exact_sha256(target/'runtime.json'))).encode(),mode=0o600)
+                catalog = candidate_provider_profile_catalog(target)
+                permit = PublicationPermit(target,snapshot,identity,inputs,evidence,catalog,limits=limits)
+                identity.verify()
+            inputs.verify()
+            before_cutover()
+            # Own rollback capture and all its expensive work finish before this
+            # shared scheduler lock. The candidate skips only its duplicate copy.
+            with snapshot_maintenance_exclusion() as lease:
+                if permit is not None:
+                    permit.bind_lease(lease)
+                with upgrade_quiescence():
+                    if identity is not None:
+                        identity.verify()
+                    elif (DEFAULT_DATA_ROOT/'lattice.sqlite3').exists():
+                        raise RollbackSnapshotStale('database appeared during first-install qualification')
+                    inputs.verify()
+                    if capture_publication_state() != prior:
+                        raise RollbackSnapshotStale('publication controls changed; service was not stopped')
+                    extra = {} if permit is None else {'migration_evidence':str(permit.home)}
+                    write_maintenance_record(phase='stopped',prior=prior,snapshot=snapshot,target=target,
+                        target_version=installed_runtime_version(target),extra=extra)
+                    print('Stopping service for cutover',flush=True)
+                    unload_job(SERVICE_LABEL)
+                    unload_job(BACKUP_LABEL)
+                if permit is None:
+                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True)
+                else:
+                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True,migration_permit=permit)
+    except BaseException as upgrade_error:
+        if identity is not None:
+            identity.close()
+        if read_maintenance_record() is not None:
+            try:
+                with rollback_section():
+                    recover_maintenance()
+            except BaseException as rollback_error:
+                raise BaseExceptionGroup('Lattice upgrade and recovery both failed',[upgrade_error,rollback_error])
+        raise
+    finally:
+        inputs.close()
 
 
 def default_candidate_verification(target: Path, snapshot: Path | None) -> None:
@@ -1811,6 +2702,9 @@ def main() -> None:
     parser.add_argument("--skip-tests", action="store_true", help="reserved for recovery; normal upgrades must run assurance")
     parser.add_argument("--rollback-snapshot", type=Path, help="reuse a verified snapshot only if its database state still matches the stopped service")
     parser.add_argument("--recover", action="store_true", help="only resolve an interrupted maintenance record; do not build or publish")
+    parser.add_argument('--scheduled-wrapper', type=Path)
+    parser.add_argument('--scheduled-storage', type=Path)
+    parser.add_argument('--backup-operator-config', type=Path)
     args = parser.parse_args()
     with maintenance_lock(), cancellation_scope():
         # Interrupted state is consumed explicitly before any new attempt captures
@@ -1819,6 +2713,8 @@ def main() -> None:
         if args.recover:
             print("Recovered interrupted maintenance" if recovered else "No interrupted maintenance recorded", flush=True)
             return
+        if not all((args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config)):
+            parser.error('installation requires --scheduled-wrapper, --scheduled-storage and --backup-operator-config')
         lattice_revision = git_revision(SOURCE_ROOT) if args.skip_tests else verify_source()
         migrate_legacy_data(args.legacy_data_root.expanduser().resolve())
         target = install_runtime(lattice_revision)
@@ -1827,7 +2723,7 @@ def main() -> None:
             if git_revision(SOURCE_ROOT) != lattice_revision:
                 raise RuntimeError("source revision changed before runtime publication")
 
-        perform_upgrade(target, rollback_snapshot=args.rollback_snapshot, verify_candidate=default_candidate_verification, before_cutover=revision_unchanged)
+        perform_upgrade(target, rollback_snapshot=args.rollback_snapshot, verify_candidate=default_candidate_verification, before_cutover=revision_unchanged, scheduled_sources=ScheduledSources(args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config))
     print(f"Installed Lattice runtime {target.name}")
     print(f"CLI: {SHIM}")
     print(f"State: {DEFAULT_DATA_ROOT}")

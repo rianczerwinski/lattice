@@ -22,11 +22,36 @@ from pathlib import Path
 import pytest
 
 from ops import install as deployment
+from test_migration_permit import candidate
 
 OPS = Path(deployment.__file__).resolve().parent
 SERVICE = deployment.SERVICE_LABEL
 BACKUP = deployment.BACKUP_LABEL
 CHILDREN = []
+
+
+def isolate_routes(module, root, monkeypatch):
+    """Keep import-time deployment defaults and subprocess inheritance private."""
+    home = root / "home"
+    axis = root / "axisvi"
+    for path in (home, axis / "axis", axis / "sui", root / "tmp"):
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AXISVI_ROOT", str(axis))
+    monkeypatch.setenv("TMPDIR", str(root / "tmp"))
+    for name, path in {
+        "AXISVI_ROOT": axis, "DEFAULT_DATA_ROOT": root,
+        "DEFAULT_LEGACY_ROOT": root / "legacy", "RUNTIME_ROOT": root,
+        "VERSIONS_ROOT": root / "versions", "CURRENT_LINK": root / "current",
+        "PREVIOUS_LINK": root / "previous", "SHIM": root / "shim",
+        "LAUNCH_AGENTS": root / "agents", "LOG_ROOT": root / "logs",
+    }.items():
+        monkeypatch.setattr(module, name, path)
+
+
+@pytest.fixture(autouse=True)
+def private_routes(tmp_path, monkeypatch):
+    isolate_routes(deployment, tmp_path / "isolation", monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -42,11 +67,14 @@ def reap_test_children():
     CHILDREN.clear()
 
 HARNESS = textwrap.dedent('''
-    import json, os, signal, sys, time
+    import json, os, signal, sys, time, shutil, shlex
     from contextlib import closing, contextmanager
     from pathlib import Path
+    sys.path.insert(0, str(Path(sys.argv[1]).parent))
     sys.path.insert(0, sys.argv[1])
     import install
+    import lattice
+    assert Path(lattice.__file__).resolve().is_relative_to(Path(sys.argv[1]).parent.resolve())
     root = Path(sys.argv[2]); plan = json.loads(sys.argv[3]); argv = sys.argv[4:]
     log = root / "calls.jsonl"
     def note(*event):
@@ -61,6 +89,11 @@ HARNESS = textwrap.dedent('''
     install.CURRENT_LINK = root / "current"
     install.PREVIOUS_LINK = root / "previous"
     install.SHIM = root / "shim"
+    install.RUNTIME_ROOT = root
+    install.VERSIONS_ROOT = root / "versions"
+    install.DEFAULT_LEGACY_ROOT = root / "legacy"
+    install.LOG_ROOT = root / "logs"
+    install.AXISVI_ROOT = root / "axisvi"
     state = root / "launchd.json"
     def loaded():
         return json.loads(state.read_text()) if state.exists() else {}
@@ -80,7 +113,45 @@ HARNESS = textwrap.dedent('''
     install.git_revision = lambda _root, **_k: "rev"
     install.migrate_legacy_data = lambda _root: None
     target = root / "versions" / "candidate"; target.mkdir(parents=True, exist_ok=True)
-    (target / "runtime.json").write_text("synthetic-runtime")
+    package = target / "package/lattice"
+    package.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(Path(sys.argv[1]).parent / "lattice", package, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    if not (target / "lattice").exists():
+        (target / "lattice").symlink_to(package, target_is_directory=True)
+    (target / ".venv/bin").mkdir(parents=True, exist_ok=True)
+    interpreter = target / ".venv/bin/python"
+    interpreter.write_text("#!/bin/sh\\nexec " + shlex.quote(sys.executable) + ' "$@"\\n')
+    interpreter.chmod(0o755)
+    (target / "runtime.json").write_text(json.dumps({"module_locations":{"lattice":str(target/"package/lattice/__init__.py")},"source_trees":{}}))
+    # This suite's minimal version1 SQL rows exercise OS ownership/cancellation,
+    # not candidate qualification. Real schema/catalog/preservation and the new
+    # public admission path are covered by test_installer_publication.py.
+    class SyntheticInputs:
+        def __init__(self, **_kwargs): pass
+        def file(self, _path): pass
+        def tree(self, _path): pass
+        def verify(self): pass
+        def close(self): pass
+    install.QualifiedInputs = SyntheticInputs
+    install.installed_tree_inventories = lambda _locations: {}
+    install.prepare_upgrade_admission = lambda *_args: None
+    install.candidate_provider_profile_catalog = lambda _target: {}
+    class SyntheticPermit:
+        def __init__(self, target, snapshot, identity, inputs, evidence, catalog, **kwargs):
+            self.home = evidence
+        def bind_lease(self, _descriptor): pass
+        def verify_outcome(self): pass
+        def run(self, descriptor):
+            # The orphan scenario replaces run with a local shell and needs the
+            # actual inherited writer descriptor, independently of fake SQL.
+            install.run([str(target/".venv/bin/python")],pass_fds=(descriptor,))
+    install.PublicationPermit = SyntheticPermit
+    sys.path.insert(0, str(Path(sys.argv[1]).parent / "tests"))
+    from scheduled_fixture import scheduled_sources
+    sources = scheduled_sources(root, root / "scheduler")
+    install.prepare_scheduled_components(target, sources)
+    if "--recover" not in argv:
+        argv += ["--scheduled-wrapper", str(sources.wrapper), "--scheduled-storage", str(sources.storage), "--backup-operator-config", str(sources.configuration)]
     install.install_runtime = lambda _revision: target
     install.installed_runtime_version = lambda _target: "0.0.0"
     def backup():
@@ -117,9 +188,12 @@ HARNESS = textwrap.dedent('''
             return real_run(["/bin/sh", "-c", "echo $$ > " + str(root / "orphan.pid") + "; exec sleep 60"], pass_fds=options.get("pass_fds", ()))
         install.run = run_orphan
     else:
-        def migrate(_target, _snapshot):
+        def migrate(_target, _snapshot, **_kwargs):
             note("migrate"); pause("migrate")
         install.migrate_database_for_publication = migrate
+        def unexpected_command(arguments, **options):
+            raise AssertionError("unexpected subprocess in ownership fixture: " + repr(arguments))
+        install.run = unexpected_command
     install.install_links = lambda _target: note("links")
     def admit():
         import sqlite3
@@ -178,8 +252,15 @@ def data_root(tmp_path: Path) -> Path:
 
 
 def launch(root: Path, plan: dict | None = None, *argv: str) -> subprocess.Popen:
+    # No inherited provider credentials, Python path, deployment roots or HOME.
+    for path in (root / "home", root / "axisvi/axis", root / "axisvi/sui", root / "tmp"):
+        path.mkdir(parents=True, exist_ok=True)
+    environment = {"HOME": str(root / "home"), "PATH": os.defpath,
+                   "AXISVI_ROOT": str(root / "axisvi"), "TMPDIR": str(root / "tmp"),
+                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
     process = subprocess.Popen([sys.executable, str(root.parent / "harness.py"), str(OPS), str(root), json.dumps(plan or {}), *argv],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                               cwd=root, env=environment, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     CHILDREN.append((root, process))
     return process
 
@@ -467,35 +548,39 @@ def test_recover_flag_only_recovers(tmp_path):
     assert names(root) == ["done"]
 
 
-def test_readiness_upgrade_holds_the_same_lock_and_lifecycle(tmp_path, monkeypatch):
+def test_readiness_upgrade_holds_the_same_lock_and_lifecycle(tmp_path, monkeypatch, candidate):
     sys.path.insert(0, str(OPS))
     import readiness_upgrade as upgrade
 
     root = tmp_path / "state"
     root.mkdir()
+    isolate_routes(upgrade.install, root, monkeypatch)
+    monkeypatch.setattr(upgrade.install, "VERSIONS_ROOT", candidate.parent)
+    monkeypatch.setattr(upgrade, "NEW_RUNTIME", candidate.name)
     old = tmp_path / upgrade.OLD_RUNTIME
     old.mkdir()
+    # The readiness receipt binds both actual runtime manifests.
+    (old / "runtime.json").write_bytes((candidate / "runtime.json").read_bytes())
     current = tmp_path / "current"
     current.symlink_to(old)
     monkeypatch.setattr(upgrade.install, "DEFAULT_DATA_ROOT", root)
     monkeypatch.setattr(upgrade.install, "CURRENT_LINK", current)
     monkeypatch.setattr(upgrade, "prove", lambda *args: {})
-    monkeypatch.setattr(upgrade.install, "capture_publication_state", lambda: object())
+    prior = upgrade.install.PublicationState(old, None, None, None, None, False, False)
+    monkeypatch.setattr(upgrade.install, "capture_publication_state", lambda: prior)
     monkeypatch.setattr(upgrade.install, "reuse_rollback_snapshot", lambda path: path)
     monkeypatch.setattr(upgrade.install, "installed_runtime_version", lambda _target: "0.3.1")
-    monkeypatch.setattr(upgrade.install, "exact_sha256", lambda _path: "0" * 64)
+    from scheduled_fixture import scheduled_sources
+    upgrade.install.prepare_scheduled_components(candidate, scheduled_sources(root, root / "scheduler"))
     restored = []
     monkeypatch.setattr(upgrade.install, "restore_publication_state", restored.append)
     monkeypatch.setattr(upgrade.install, "verify_rollback_snapshot_current", lambda _snapshot: None)
 
     @contextmanager
     def synthetic_identity(_target, _snapshot):
-        class Identity:
-            def assert_unchanged(self): pass
-            def bind_snapshot(self, _snapshot): pass
-            def verify(self): pass
-            def close(self): pass
-        yield Identity()
+        # This fixture has no database. Keep the real first-install branch;
+        # candidate migration/preservation is outside this ownership assertion.
+        yield None
     monkeypatch.setattr(upgrade.install, "qualified_cutover_identity", synthetic_identity)
 
     @contextmanager
@@ -504,7 +589,10 @@ def test_readiness_upgrade_holds_the_same_lock_and_lifecycle(tmp_path, monkeypat
         yield
 
     monkeypatch.setattr(upgrade.install, "upgrade_quiescence", busy)
-    monkeypatch.setattr(sys, "argv", ["readiness_upgrade", "--rollback-snapshot", str(tmp_path)])
+    snapshot = root / "backups/snapshot"
+    snapshot.mkdir(parents=True)
+    (snapshot / "snapshot.json").write_text("{}")
+    monkeypatch.setattr(sys, "argv", ["readiness_upgrade", "--rollback-snapshot", str(snapshot)])
     with pytest.raises(RuntimeError, match="busy"):
         upgrade.main()
     assert restored == [] and (root / deployment.MAINTENANCE_LOCK).exists() and not (root / deployment.MAINTENANCE_RECORD).exists()

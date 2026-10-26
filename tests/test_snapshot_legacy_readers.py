@@ -17,6 +17,7 @@ from lattice import LatticeConfig, LatticeStore, snapshot
 from lattice.contracts import ProjectCreate
 from lattice.diagnostics import assess_backup, assess_data_root
 from ops import install, verify_execution_consolidation as verifier
+from test_migration_permit import candidate
 
 
 def encoded(value):
@@ -103,14 +104,11 @@ def test_repeated_verify_assess_and_independent_reader_preserve_source(legacy):
 
 
 @pytest.mark.oracle
-def test_actual_upgrade_and_candidate_subprocess_preserve_source(legacy, tmp_path, monkeypatch):
+def test_actual_upgrade_and_candidate_subprocess_preserve_source(legacy, tmp_path, monkeypatch, candidate):
     _config, root, _manifest, _report, unchanged = legacy
-    target = tmp_path / "candidate"
-    target.mkdir()
-    # Preserve the interpreter's qualified environment, not just its executable:
-    # a bare executable symlink loses pyvenv.cfg and its installed dependencies.
-    (target / ".venv").symlink_to(sys.prefix, target_is_directory=True)
-    (target / "runtime.json").write_text('{"runtime_id":"synthetic-candidate"}')
+    target = candidate
+    from scheduled_fixture import prepare_schedule
+    prepare_schedule(target, _config.data_root, tmp_path / 'scheduler')
     prior = install.PublicationState(None, None, None, None, None, False, False)
     monkeypatch.setattr(install, "capture_publication_state", lambda: prior)
     monkeypatch.setattr(install, "installed_runtime_version", lambda _target: "0.0.0")

@@ -6,6 +6,7 @@ bytes. No provider, launchd, live data, or installer execution is involved.
 from __future__ import annotations
 
 import json
+import os
 import select
 import shutil
 import sqlite3
@@ -17,10 +18,39 @@ import pytest
 from lattice import LatticeConfig, LatticeStore
 from lattice.contracts import ProjectCreate
 from ops import install as deployment
+from test_migration_permit import candidate
+
+
+@pytest.fixture(autouse=True)
+def private_installer_routes(tmp_path, monkeypatch):
+    """No fallback selector, backup CLI, plist or environment may reach HOME."""
+    root = tmp_path / "deployment"
+    for path in (root / "home", root / "axisvi/axis", root / "axisvi/sui", root / "tmp"):
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(root / "home"))
+    monkeypatch.setenv("AXISVI_ROOT", str(root / "axisvi"))
+    monkeypatch.setenv("TMPDIR", str(root / "tmp"))
+    for name, path in {
+        "AXISVI_ROOT": root / "axisvi", "DEFAULT_DATA_ROOT": root / "state",
+        "DEFAULT_LEGACY_ROOT": root / "legacy", "RUNTIME_ROOT": root / "runtime",
+        "VERSIONS_ROOT": root / "runtime/versions", "CURRENT_LINK": root / "runtime/current",
+        "PREVIOUS_LINK": root / "runtime/previous", "SHIM": root / "shim",
+        "LAUNCH_AGENTS": root / "agents", "LOG_ROOT": root / "logs",
+    }.items():
+        monkeypatch.setattr(deployment, name, path)
+    real_run = deployment.run
+    def confined_run(arguments, **options):
+        assert Path(arguments[0]).resolve().is_relative_to(tmp_path.resolve()), "subprocess escaped synthetic runtime"
+        assert Path(options["cwd"]).resolve().is_relative_to(tmp_path.resolve()), "subprocess escaped synthetic cwd"
+        options["env"] = {"HOME": str(root / "home"), "PATH": os.defpath,
+                          "AXISVI_ROOT": str(root / "axisvi"), "TMPDIR": str(root / "tmp"),
+                          "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
+        return real_run(arguments, **options)
+    monkeypatch.setattr(deployment, "run", confined_run)
 
 
 @pytest.fixture
-def baseline(tmp_path, monkeypatch):
+def baseline(tmp_path, monkeypatch, candidate):
     config = LatticeConfig(data_root=tmp_path / "state", axisvi_root=None)
     store = LatticeStore(config)
     project = store.create_project(ProjectCreate(title="baseline"))
@@ -31,9 +61,10 @@ def baseline(tmp_path, monkeypatch):
         source.backup(destination)
     digest, version = deployment.live_database_generation()
     (snapshot / "snapshot.json").write_text(json.dumps({"state_digest": digest, "schema_version": version}))
-    target = tmp_path / "candidate"
-    target.mkdir()
-    (target / "runtime.json").write_text('{"runtime_id":"candidate"}')
+    target = candidate
+    monkeypatch.setattr(deployment, "installed_runtime_version", lambda _target: "0.0.0")
+    from scheduled_fixture import prepare_schedule
+    prepare_schedule(target, config.data_root, tmp_path / "scheduler")
     return config, store, project, snapshot, target
 
 

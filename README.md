@@ -12,10 +12,9 @@ This document is the canonical product and architecture contract for Lattice. Th
 
 ## Run it
 
-Install or upgrade the supervised runtime from a clean committed Lattice revision:
+Follow the [installation instructions](ops/README.md) from a clean committed Lattice revision, supplying the scheduled-backup wrapper, storage helper and operator configuration required by the installer. After installation:
 
 ```bash
-./.venv/bin/python ops/install.py
 lattice status
 lattice open
 lattice doctor

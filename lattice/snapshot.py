@@ -849,10 +849,28 @@ def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool) 
         raise
 
 
-def pre_migration_snapshot_if_needed(data_root: Path, *, target_schema_version: int) -> Path | None:
+def pre_migration_snapshot_if_needed(data_root: Path, *, target_schema_version: int, migration_permit=None, migration_connection=None) -> Path | None:
     """Freeze legacy bytes before Store executes any schema-changing statement."""
 
     database = data_root / "lattice.sqlite3"
+    if migration_permit is not None:
+        from .migration_permit import MigrationPermit
+        if type(migration_permit) is not MigrationPermit:
+            raise TypeError('migration requires an inherited MigrationPermit')
+        connection = migration_connection
+        if connection is None or not connection.in_transaction:
+            raise OSError('migration permit requires the held migration writer transaction')
+        attached = connection.execute('PRAGMA database_list').fetchall()
+        main = next(Path(row[2]).resolve() for row in attached if row[1] == 'main')
+        if main != database.resolve(strict=True):
+            raise OSError('migration permit connection has wrong database root')
+        versions = [row[0] for row in connection.execute('SELECT version FROM schema_migrations ORDER BY version')]
+        current = versions[-1] if versions else 0
+        if versions != list(range(1, current + 1)) or not 0 < current <= target_schema_version:
+            raise OSError('migration permit has unsupported source schema')
+        # Same-schema runtime publication still requires the parent to approve
+        # this exact source binding under the retained writer reservation.
+        return migration_permit.consume(data_root, current_schema=current, target_schema=target_schema_version)
     if not database.exists():
         return None
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)

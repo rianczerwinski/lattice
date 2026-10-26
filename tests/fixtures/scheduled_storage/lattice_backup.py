@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Admit the installed Lattice backup against the shared volume reservation."""
+from __future__ import annotations
+
+import argparse
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+
+import storage
+
+
+def estimate(data_root, files, roots, *, deadline=None):
+    database = data_root / files[0]
+    if not database.is_file() or database.is_symlink():
+        raise OSError('canonical Lattice database is absent or redirected')
+    items = []
+    # Consistent SQLite image, compressed representation, independent restore.
+    total = 3 * (database.stat().st_size + sum(p.stat().st_size for p in (Path(str(database)+'-wal'),) if p.exists()))
+    for name in (*files[1:], *roots):
+        path = data_root / name
+        if path.is_symlink():
+            raise OSError('reservation estimate contains redirected content: ' + str(path))
+        if path.exists():
+            # Directory iterators retain one entry at a time. The old storage
+            # census queued every sibling in Python before reservation admission.
+            item = _measure(path, deadline=deadline)
+            total += item['logicalBytes']
+            items.append({'path': str(path), **item})
+        else:
+            items.append({'path': str(path), 'absentOptionalContent': True})
+    return total, items
+
+
+def _measure(path, *, deadline):
+    logical = allocated = files = 0
+    pending = path
+    stack = []
+    try:
+        while pending is not None or stack:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError('backup reservation estimate deadline exceeded')
+            if pending is None:
+                entry = next(stack[-1], None)
+                if entry is None:
+                    stack.pop().close()
+                    continue
+                pending = Path(entry.path)
+            if len(str(pending).encode()) > 4096:
+                raise OSError('reservation estimate path exceeds 4096 bytes')
+            info = pending.lstat()
+            allocated += info.st_blocks * 512
+            if stat.S_ISDIR(info.st_mode):
+                if len(stack) >= 256:
+                    raise OSError('reservation estimate depth exceeds 256')
+                stack.append(os.scandir(pending))
+            elif stat.S_ISREG(info.st_mode):
+                logical += info.st_size
+                files += 1
+            else:
+                raise OSError('reservation estimate contains redirected/unsupported content: ' + str(pending))
+            pending = None
+    finally:
+        for iterator in stack:
+            iterator.close()
+    return {'logicalBytes': logical, 'reportedAllocatedBytes': allocated, 'files': files,
+            'physicalReclaimableBytes': None, 'allocationLimit': 'logical conservative estimate; clone sharing and concurrent growth unknown'}
+
+
+def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=None, estimate_seconds=30, control_context=None):
+    status_path = state / 'lattice-backup.json'
+    status = {'started': time.time(), 'checked_at': time.time(), 'dataRoot': str(data_root), 'phase': 'estimating', 'severity': 'warn', 'headline': 'estimating installed Lattice backup'}
+    status.update(control_context or {})
+    storage.atomic_json(status_path, status)
+    try:
+        total, items = estimate(data_root, files, roots, deadline=time.monotonic() + estimate_seconds)
+        status.update(plannedBytes=total, sources=items)
+        gate = reserve or storage.reservation
+        with gate(data_root, total, owner='lattice-backup', state=state) as fd:
+            status.update(phase='running', checked_at=time.time(), headline='installed Lattice backup running under disk reservation')
+            storage.atomic_json(status_path, status)
+            result = invoke(fd)
+            status['protection'] = {'status': 'unknown'}
+            if result is not None:
+                status['job'] = dict(result)
+                status['protection'] = status['job'].pop('protection', status['protection'])
+        # Successful capture may be historical or older than the configured
+        # recovery window. Only current qualified protection earns green status.
+        protection_state = status['protection']['status']
+        status.update(phase='complete', ended=time.time(), checked_at=time.time(),
+                      severity='ok' if protection_state == 'protected' else 'warn',
+                      headline='installed Lattice backup verified and published; current protection: ' + protection_state)
+        storage.atomic_json(status_path, status)
+        return 0
+    except storage.InsufficientSpace as error:
+        status.update(phase='deferred-space', reason=str(error), ended=time.time(), checked_at=time.time(), severity='warn', headline=str(error))
+        storage.atomic_json(status_path, status)
+        print(str(error), flush=True)
+        return 0
+    except Exception as error:
+        status.update(phase='failed', reason=str(error), ended=time.time(), checked_at=time.time(), severity='alert', headline=str(error))
+        storage.atomic_json(status_path, status)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data-root', type=Path, required=True)
+    parser.add_argument('--operator-config', type=Path)
+    parser.add_argument('--resume-job')
+    args = parser.parse_args()
+    # The launch agent invokes this with its immutable installed interpreter,
+    # so source roots and the backup behavior belong to that exact runtime.
+    from lattice.snapshot import SNAPSHOT_CONTENT_FILES, SNAPSHOT_CONTENT_ROOTS
+    from lattice import backup_operator as operator
+    from lattice import backup_worker as worker
+    from lattice.config import LatticeConfig
+    if LatticeConfig.from_environment().data_root.resolve() != args.data_root.resolve():
+        raise RuntimeError('admitted data root differs from installed backup configuration')
+    config_path = args.operator_config or args.data_root / 'backup-operator.json'
+    try:
+        _, config = operator.configuration(config_path)
+        if Path(config['source']).resolve() != args.data_root.resolve():
+            raise ValueError('operator source differs from admitted data root')
+        allocation_root = Path(config['control_root'])
+        while not allocation_root.exists():
+            allocation_root = allocation_root.parent
+        if allocation_root.stat().st_dev != args.data_root.stat().st_dev:
+            raise ValueError('backup control/generation volume differs from the admitted storage volume')
+        operator.verifier_module()
+    except (FileNotFoundError, operator.VerifierUnavailable) as error:
+        storage.atomic_json(storage.STATE / 'lattice-backup.json', {
+            'phase': 'deferred-configuration', 'severity': 'warn', 'checked_at': time.time(),
+            'dataRoot': str(args.data_root), 'headline': str(error), 'reason': str(error)})
+        return 0  # Existing schedule argv remains accepted; activation is explicit.
+    except Exception as error:
+        storage.atomic_json(storage.STATE / 'lattice-backup.json', {
+            'phase': 'failed', 'severity': 'alert', 'checked_at': time.time(),
+            'dataRoot': str(args.data_root), 'headline': str(error), 'reason': str(error)})
+        raise
+    controller = worker.BackupWorker(Path(config['control_root']))
+    if args.resume_job:
+        retained = worker._read(controller.home(args.resume_job) / 'request.json')
+        if retained.get('consumer', {}).get('configuration') != config:
+            raise ValueError('resume configuration differs from retained job')
+    def invoke(fd):
+        # Popen.pass_fds transfers the actual locked open description twice:
+        # wrapper -> detached supervisor -> capture/independent verifier child.
+        if args.resume_job:
+            admitted = operator.resume(controller.root, args.resume_job, lease_fds=(fd,))
+        else:
+            admitted = operator.start(config_path, lease_fds=(fd,), external_paths=(Path(__file__), Path(storage.__file__)))
+        job_id = admitted['job_id']
+        previous_phase = None
+        while True:
+            status = controller.status(job_id)
+            phase = status.get('phase', status['state']) if status['ownership_held'] else status['state']
+            observation = {
+                'phase': 'running' if status['ownership_held'] else status['state'],
+                'severity': 'warn', 'checked_at': time.time(), 'dataRoot': str(args.data_root),
+                'job_id': job_id, 'control_root': str(controller.root), 'status': status,
+                'headline': 'online backup; service lifetime independent'}
+            # Worker status is the live observation surface. Flush this wrapper
+            # receipt on transitions, never duplicate its durability per poll.
+            if phase != previous_phase:
+                storage.atomic_json(storage.STATE / 'lattice-backup.json', observation)
+                previous_phase = phase
+            if not status['ownership_held']:
+                if status['state'] == 'complete' and status.get('publication', {}).get('independent_validation'):
+                    return {'job_id': job_id, 'control_root': str(controller.root),
+                            'state': status['state'], 'generation': status['generation'],
+                            'publication': status['publication'], 'publication_scope': status['publication_scope'],
+                            'protection': operator.protection(controller.root, max_age_seconds=config['max_age_seconds'])}
+                raise RuntimeError('backup outcome requires inspection; no automatic retry: ' + status['state'])
+            time.sleep(config['worker_limits'].get('poll_seconds', 0.5))
+    return execute(args.data_root, SNAPSHOT_CONTENT_FILES, SNAPSHOT_CONTENT_ROOTS, invoke,
+                   state=storage.STATE, estimate_seconds=config['worker_limits']['wall_seconds'],
+                   control_context={'control_root': str(controller.root), 'operator_configuration': str(config_path.resolve())})
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

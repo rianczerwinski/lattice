@@ -681,32 +681,40 @@ class LatticeStore:
     NEIGHBORHOOD_MAX_NODES = 5000
     NEIGHBORHOOD_MAX_EDGES = 10000
 
-    def __init__(self, config: LatticeConfig) -> None:
+    def __init__(self, config: LatticeConfig, *, migration_permit=None) -> None:
+        if migration_permit is not None:
+            from .migration_permit import MigrationPermit
+            if type(migration_permit) is not MigrationPermit:
+                raise TypeError("migration requires an inherited MigrationPermit")
         self.config = config
         self.open_validation = {'mode': 'migration', 'current_rows_verified': False}
         from .historical_restore import check_boundary
         self.historical_restore = check_boundary(config.data_root.resolve())
         # Refuse held schema changes before snapshot, trigger or backfill work.
         # Recheck under the migration writer reservation below to close races.
-        if self.config.database.exists():
+        if migration_permit is None and self.config.database.exists():
             with closing(sqlite3.connect(self.config.database.resolve().as_uri() + '?mode=ro', uri=True)) as preview:
                 preview.row_factory = sqlite3.Row
                 self._require_initialization_authority(preview)
         self.config.data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.config.data_root, 0o700)
-        pre_migration_snapshot_if_needed(self.config.data_root, target_schema_version=SCHEMA_VERSION)
+        if migration_permit is None:
+            pre_migration_snapshot_if_needed(self.config.data_root, target_schema_version=SCHEMA_VERSION)
         self.blobs = BlobStore(config.blobs)
         self._write_lock = threading.RLock()
         self.publication_owners = maintenance.PublicationOwners()
-        if self.config.database.exists():
+        if migration_permit is None and self.config.database.exists():
             with closing(sqlite3.connect(self.config.database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
                 conn.row_factory = sqlite3.Row
                 if self._open_current_schema(conn):
                     return
-        with journal_startup_guard(self.config.data_root), self._connect() as conn:
-            if self._qualify_current_schema(conn):
-                return
-            self._initialize_schema(conn)
+        with journal_startup_guard(self.config.data_root), self._connect(set_journal_mode=migration_permit is None) as conn:
+            if migration_permit is None:
+                if self._qualify_current_schema(conn):
+                    return
+                self._initialize_schema(conn)
+            else:
+                self._initialize_schema(conn, migration_permit=migration_permit)
 
     @staticmethod
     def _require_initialization_authority(conn: sqlite3.Connection) -> None:
@@ -718,7 +726,7 @@ class LatticeStore:
             if current['phase'] != 'serving':
                 raise maintenance.MaintenanceDeferred(current, 'schema initialization')
 
-    def _initialize_schema(self, conn: sqlite3.Connection) -> None:
+    def _initialize_schema(self, conn: sqlite3.Connection, *, migration_permit=None) -> None:
         # One writer reservation covers DDL, backfills, helper migrations and
         # qualification. A hold either precedes it and refuses all work, or
         # follows its commit. Legacy table reconstruction needs FK checks
@@ -726,7 +734,24 @@ class LatticeStore:
         conn.execute('PRAGMA foreign_keys=OFF')
         conn.execute('BEGIN IMMEDIATE')
         try:
-            self._require_initialization_authority(conn)
+            if migration_permit is None:
+                self._require_initialization_authority(conn)
+            else:
+                current = maintenance.state(conn)
+                if (current['phase'] != 'serving' and current.get('identity') != maintenance.identity(self, conn)
+                        and not migration_permit.rehearsal):
+                    raise maintenance.MaintenanceDeferred(current, 'migration identity mismatch')
+                # The parent verifies its unchanged database sentinel while this
+                # exact reservation excludes foreign writers. Keep it through
+                # all DDL/savepoints/backfills; a receipt alone grants nothing.
+                pre_migration_snapshot_if_needed(
+                    self.config.data_root, target_schema_version=SCHEMA_VERSION,
+                    migration_permit=migration_permit, migration_connection=conn)
+                # Only the distinct, destination-bound rehearsal handshake may
+                # initialize an isolated copy carrying a foreign historical hold.
+                if (current['phase'] != 'serving' and current.get('identity') != maintenance.identity(self, conn)
+                        and not migration_permit.rehearsal_authorized):
+                    raise maintenance.MaintenanceDeferred(current, 'migration identity mismatch')
             # complete_statement understands trigger bodies containing semicolons;
             # executescript would implicitly COMMIT and lose the hold exclusion.
             statement = ''
@@ -880,7 +905,7 @@ class LatticeStore:
             self._register_provider_profiles(conn)
             self._verify_integrity_chain(conn)
             self._verify_current_views_against_change_ledger(conn)
-            self._record_open_contract(conn)
+            self._record_open_contract(conn, migration_authorized=migration_permit is not None)
             self.open_validation = {'mode': 'migration', 'current_rows_verified': True}
 
             if conn.execute('PRAGMA foreign_key_check').fetchone() is not None:
@@ -914,8 +939,8 @@ class LatticeStore:
         # This deliberately binds source, not an unversioned producer boolean.
         return sha256_bytes(Path(__file__).read_bytes())
 
-    def _record_open_contract(self, conn: sqlite3.Connection) -> None:
-        if maintenance.state(conn)['phase'] != 'serving':
+    def _record_open_contract(self, conn: sqlite3.Connection, *, migration_authorized: bool = False) -> None:
+        if not migration_authorized and maintenance.state(conn)['phase'] != 'serving':
             return  # Opening a held database grants no mutation authority.
         self._event(conn, project_id=None, event_type='store.open-contract',
                     subject_type='store-schema', subject_id='ordinary-open', payload={
@@ -1180,11 +1205,15 @@ class LatticeStore:
         finally:
             conn.execute("PRAGMA foreign_keys=ON")
 
-    def _open_connection(self) -> sqlite3.Connection:
+    def _open_connection(self, *, set_journal_mode: bool = True) -> sqlite3.Connection:
         conn = sqlite3.connect(self.config.database, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA journal_mode=WAL")
+        # Permit initialization preserves the source mode until authorization.
+        # Changing DELETE to WAL here invalidates the parent data_version
+        # sentinel before its writer-reserved authorization can run.
+        if set_journal_mode:
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
         if sys.platform == "darwin":
             conn.execute("PRAGMA fullfsync=ON")
@@ -1205,10 +1234,10 @@ class LatticeStore:
         return conn
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, set_journal_mode: bool = True) -> Iterator[sqlite3.Connection]:
         """Own exactly one SQLite connection and close it at the lexical boundary."""
 
-        conn = self._open_connection()
+        conn = self._open_connection() if set_journal_mode else self._open_connection(set_journal_mode=False)
         try:
             yield conn
         finally:

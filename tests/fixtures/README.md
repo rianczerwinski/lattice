@@ -3,3 +3,5 @@
 Portable test-only inputs that keep Lattice's assurance suite independent of any external AXISVI project checkout.
 
 `provider-partial-messages.jsonl` is a synthetic 1,024-record provider stream used to compare production, transport and derived-index progress.
+
+`scheduled_storage/` retains the exact backup wrapper and storage reservation implementation used by installer scheduler tests. Their digests are asserted in `test_scheduler_publication.py`; tests copy them into private candidate generations and run the candidate's actual configuration parser and verifier without an external checkout or environment override.
