@@ -195,7 +195,7 @@ def historical_store(tmp_path, monkeypatch):
     # Construct the supported database before its first schema qualification;
     # no existing receipt or history is deleted/rewritten to make the fixture.
     with monkeypatch.context() as fixture:
-        fixture.setattr(LatticeStore, '_record_open_contract', lambda *args: None)
+        fixture.setattr(LatticeStore, '_record_open_contract', lambda *args, **kwargs: None)
         store = LatticeStore(config)
     store.create_project(ProjectCreate(title='historical schema, exact history'))
     with store._connect() as conn:

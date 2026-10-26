@@ -8,6 +8,8 @@ import pytest
 OPS = Path(__file__).resolve().parents[1] / 'ops'
 sys.path.insert(0, str(OPS))
 import readiness_upgrade as upgrade
+from test_migration_permit import candidate
+from scheduled_fixture import scheduled_sources
 
 
 def fixture():
@@ -57,8 +59,11 @@ def test_rejects_changed_entry_and_noncurrent_schema():
         validate(fixture(), saved_schema=15)
 
 
-def test_busy_upgrade_does_not_restore_or_reload_unrelated_work(tmp_path, monkeypatch):
+def test_busy_upgrade_does_not_restore_or_reload_unrelated_work(tmp_path, monkeypatch, candidate):
     monkeypatch.setattr(upgrade.install, 'DEFAULT_DATA_ROOT', tmp_path)
+    monkeypatch.setattr(upgrade.install, 'VERSIONS_ROOT', candidate.parent)
+    monkeypatch.setattr(upgrade, 'NEW_RUNTIME', candidate.name)
+    upgrade.install.prepare_scheduled_components(candidate, scheduled_sources(tmp_path, tmp_path / 'scheduler'))
     monkeypatch.setattr(upgrade.install, 'reuse_rollback_snapshot', lambda path: path)
     # This fixture isolates busy refusal; actual-store online qualification is
     # independently exercised in test_maintenance_token.py.
@@ -72,7 +77,7 @@ def test_busy_upgrade_does_not_restore_or_reload_unrelated_work(tmp_path, monkey
     current.symlink_to(old)
     monkeypatch.setattr(upgrade.install, 'CURRENT_LINK', current)
     monkeypatch.setattr(upgrade, 'prove', lambda *args: {})
-    monkeypatch.setattr(upgrade.install, 'capture_publication_state', lambda: object())
+    monkeypatch.setattr(upgrade.install, 'capture_publication_state', lambda: upgrade.install.PublicationState(None, None, None, None, None, False, False))
     restored = []
     monkeypatch.setattr(upgrade.install, 'restore_publication_state', restored.append)
     stopped, restored_databases, reloaded = [], [], []
@@ -84,7 +89,10 @@ def test_busy_upgrade_does_not_restore_or_reload_unrelated_work(tmp_path, monkey
         raise RuntimeError('busy')
         yield
     monkeypatch.setattr(upgrade.install, 'upgrade_quiescence', busy)
-    monkeypatch.setattr(sys, 'argv', ['readiness_upgrade', '--rollback-snapshot', str(tmp_path)])
+    snapshot = tmp_path / 'rollback'
+    snapshot.mkdir()
+    (snapshot / 'snapshot.json').write_text('{}')
+    monkeypatch.setattr(sys, 'argv', ['readiness_upgrade', '--rollback-snapshot', str(snapshot)])
     with pytest.raises(RuntimeError, match='busy'):
         upgrade.main()
     assert restored == []

@@ -31,6 +31,16 @@ from lattice.snapshot import create_snapshot, restore_snapshot, verify_snapshot
 from ops import install as deployment
 
 from conftest import completed_invocation
+from test_migration_permit import candidate
+from scheduled_fixture import scheduled_sources
+
+
+def installer_arguments(monkeypatch, tmp_path):
+    """Real candidate/scheduler input binding, with all selectors kept private."""
+    monkeypatch.setattr(deployment, "CURRENT_LINK", tmp_path / "uninstalled-current")
+    sources = scheduled_sources(deployment.DEFAULT_DATA_ROOT, tmp_path / "scheduler")
+    return ["install.py", "--scheduled-wrapper", str(sources.wrapper),
+            "--scheduled-storage", str(sources.storage), "--backup-operator-config", str(sources.configuration)]
 
 
 @pytest.mark.oracle
@@ -361,17 +371,21 @@ def test_candidate_must_verify_the_exact_prepublication_backup(monkeypatch, tmp_
     with pytest.raises(RuntimeError, match="unsupported"):
         deployment.verify_candidate_backup(target, snapshot)
     assert observed[0][0][0] == str(target / ".venv" / "bin" / "python")
-    assert observed[0][0][-1] == str(snapshot)
+    assert observed[0][0][3] == str(snapshot)
+    assert 0 < float(observed[0][0][-1]) <= observed[0][1]["timeout"]
 
 
 @pytest.mark.regression
-def test_installer_never_publishes_when_candidate_rejects_backup(monkeypatch, tmp_path) -> None:
+def test_installer_never_publishes_when_candidate_rejects_backup(monkeypatch, tmp_path, candidate) -> None:
     monkeypatch.setattr(deployment, "verify_candidate_workflow_packs", lambda _target: None)
     monkeypatch.setattr(deployment, 'DEFAULT_DATA_ROOT', tmp_path)
     snapshot = tmp_path / "backup"
-    target = tmp_path / "candidate"
+    target = candidate
+    snapshot.mkdir()
     calls = []
     monkeypatch.setattr(deployment, 'upgrade_quiescence', nullcontext)
+    # Snapshot identity is outside this rejection oracle; candidate inputs remain real.
+    monkeypatch.setattr(deployment, 'qualified_cutover_identity', lambda *_args: nullcontext(None))
     monkeypatch.setattr(deployment, "capture_publication_state", lambda: deployment.PublicationState(None, None, None, None, None, False, False))
     monkeypatch.setattr(deployment, "unload_job", lambda _label: None)
     monkeypatch.setattr(deployment, "restore_publication_state", lambda _prior: None)
@@ -383,7 +397,7 @@ def test_installer_never_publishes_when_candidate_rejects_backup(monkeypatch, tm
     monkeypatch.setattr(deployment, "install_runtime", lambda _revision: target)
     monkeypatch.setattr(deployment, "verify_candidate_backup", lambda _target, _snapshot: (_ for _ in ()).throw(RuntimeError("incompatible backup")))
     monkeypatch.setattr(deployment, "publish_runtime", lambda _target: calls.append("published"))
-    monkeypatch.setattr("sys.argv", ["install.py"])
+    monkeypatch.setattr("sys.argv", installer_arguments(monkeypatch, tmp_path))
 
     with pytest.raises(RuntimeError, match="incompatible backup"):
         deployment.main()
@@ -391,11 +405,13 @@ def test_installer_never_publishes_when_candidate_rejects_backup(monkeypatch, tm
 
 
 @pytest.mark.regression
-def test_installer_refuses_publication_after_release_revision_changes(monkeypatch, tmp_path) -> None:
+def test_installer_refuses_publication_after_release_revision_changes(monkeypatch, tmp_path, candidate) -> None:
     monkeypatch.setattr(deployment, "verify_candidate_workflow_packs", lambda _target: None)
     monkeypatch.setattr(deployment, 'DEFAULT_DATA_ROOT', tmp_path)
     calls = []
     monkeypatch.setattr(deployment, 'upgrade_quiescence', nullcontext)
+    # Snapshot identity is outside this rejection oracle; candidate inputs remain real.
+    monkeypatch.setattr(deployment, 'qualified_cutover_identity', lambda *_args: nullcontext(None))
     monkeypatch.setattr(deployment, "capture_publication_state", lambda: deployment.PublicationState(None, None, None, None, None, False, False))
     monkeypatch.setattr(deployment, "unload_job", lambda _label: None)
     monkeypatch.setattr(deployment, "restore_publication_state", lambda _prior: None)
@@ -403,11 +419,13 @@ def test_installer_refuses_publication_after_release_revision_changes(monkeypatc
     monkeypatch.setattr(deployment, "verify_source", lambda: "verified-revision")
     monkeypatch.setattr(deployment, "git_revision", lambda _root: "changed-revision")
     monkeypatch.setattr(deployment, "migrate_legacy_data", lambda _root: None)
+    (tmp_path / "backup").mkdir()
     monkeypatch.setattr(deployment, "backup_before_upgrade", lambda: tmp_path / "backup")
-    monkeypatch.setattr(deployment, "install_runtime", lambda _revision: tmp_path / "candidate")
+    monkeypatch.setattr(deployment, "verify_rollback_snapshot_current", lambda _snapshot: None)
+    monkeypatch.setattr(deployment, "install_runtime", lambda _revision: candidate)
     monkeypatch.setattr(deployment, "verify_candidate_backup", lambda _target, _snapshot: None)
     monkeypatch.setattr(deployment, "publish_runtime", lambda _target: calls.append("published"))
-    monkeypatch.setattr("sys.argv", ["install.py"])
+    monkeypatch.setattr("sys.argv", installer_arguments(monkeypatch, tmp_path))
 
     with pytest.raises(RuntimeError, match="revision changed before runtime publication"):
         deployment.main()
@@ -453,13 +471,18 @@ def test_installer_uses_scalable_source_writer_only_for_known_legacy_overflow(mo
     monkeypatch.setattr(deployment, "DEFAULT_DATA_ROOT", data_root)
     monkeypatch.setattr(deployment, "import_source_modules", lambda: None)
     monkeypatch.setattr(deployment, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("canonical JSON exceeds 100000 structural nodes")))
-    monkeypatch.setattr("lattice.diagnostics.assess_data_root", lambda _root: {"state_digest": "state", "schema_version": 15})
-    monkeypatch.setattr("lattice.diagnostics.assess_backup", lambda path: observed.setdefault("verified", path))
-    monkeypatch.setattr("lattice.snapshot.create_snapshot", lambda *args, **kwargs: observed.setdefault("created", (args, kwargs)) and tmp_path / "backup")
+    monkeypatch.setattr("lattice.snapshot_verification.verify_snapshot_v5", lambda path, **kwargs: observed.setdefault("verified", path))
+    monkeypatch.setattr("lattice.snapshot.create_online_snapshot", lambda *args, **kwargs: observed.setdefault("created", (args, kwargs)) and tmp_path / "backup")
 
     assert deployment.backup_before_upgrade() == tmp_path / "backup"
     assert observed["created"][1]["reason"] == "pre-runtime-upgrade"
     assert observed["verified"] == tmp_path / "backup"
+
+    def reject_capture(*args, **kwargs):
+        raise OSError("planted independent verification refusal")
+    monkeypatch.setattr("lattice.snapshot_verification.verify_snapshot_v5", reject_capture)
+    with pytest.raises(OSError, match="independent verification refusal"):
+        deployment.backup_before_upgrade()
 
     monkeypatch.setattr(deployment, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("backup state is corrupt")))
     with pytest.raises(RuntimeError, match="state is corrupt"):
@@ -595,10 +618,14 @@ def test_negative_control_restore_rejects_missing_blob_even_when_database_is_rea
     snapshot = create_snapshot(lattice_env["config"].data_root, backup_root=tmp_path / "backups", reason="missing-blob-negative-control", source_revision=source["state_digest"], schema_version=source["schema_version"], state_digest=source["state_digest"])
     manifest = verify_snapshot(snapshot)
     blob = next(snapshot / item["path"] for item in manifest["inventory"] if item["path"].startswith("blobs/"))
-    blob.unlink()
+    blob.rename(tmp_path / "retained-missing-blob")
+    with snapshot_runtime.materialized_snapshot_database(snapshot, manifest) as database:
+        with sqlite3.connect(database) as connection:
+            assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
-    with pytest.raises(OSError, match="inventory"):
+    with pytest.raises(OSError, match="undeclared or missing files") as rejected:
         restore_snapshot(snapshot, tmp_path / "must-not-exist")
+    assert blob.relative_to(snapshot).as_posix() in str(rejected.value)
     assert not (tmp_path / "must-not-exist").exists()
 
 
@@ -886,15 +913,31 @@ def test_negative_control_doctor_receipt_refuses_a_failing_run(tmp_path) -> None
 
 
 @pytest.mark.contract
-def test_launchd_and_cli_installation_bind_only_the_current_verified_runtime() -> None:
+def test_launchd_and_cli_installation_bind_only_the_current_verified_runtime(tmp_path, monkeypatch, candidate) -> None:
+    monkeypatch.setattr(deployment, "DEFAULT_DATA_ROOT", tmp_path / "data")
+    monkeypatch.setattr(deployment, "CURRENT_LINK", tmp_path / "current")
+    binaries = {}
+    for name in ("outport", "claude", "codex"):
+        binary = tmp_path / "bin" / name
+        binary.parent.mkdir(exist_ok=True)
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o755)
+        binaries[name] = binary
+    real_which = deployment.shutil.which
+    monkeypatch.setattr(deployment, "required_binary", binaries.__getitem__)
+    monkeypatch.setattr(deployment.shutil, "which", lambda name, path=None: binaries.get(name) if path is None else real_which(name, path=path))
+    selected = deployment.prepare_scheduled_components(candidate, scheduled_sources(deployment.DEFAULT_DATA_ROOT, tmp_path / "scheduler"))
     service = deployment.plist_payload(deployment.SERVICE_LABEL, backup=False, runtime_id="test-runtime")
-    backup = deployment.plist_payload(deployment.BACKUP_LABEL, backup=True, runtime_id="test-runtime")
+    backup = deployment.plist_payload(deployment.BACKUP_LABEL, backup=True, runtime_id="test-runtime", target=candidate)
     shim = deployment.shim_payload().decode("utf-8")
 
     assert service["ProgramArguments"] == [str(deployment.CURRENT_LINK / ".venv" / "bin" / "lattice"), "serve"]
     assert service["RunAtLoad"] is True and service["KeepAlive"] is True and service["ThrottleInterval"] == 10
     assert service["ProcessType"] == "Interactive"
-    assert backup["ProgramArguments"] == [str(deployment.CURRENT_LINK / ".venv" / "bin" / "python"), str(deployment.AXISVI_ROOT / "axis/tools/storage/lattice_backup.py"), "--data-root", str(deployment.DEFAULT_DATA_ROOT)]
+    assert backup["ProgramArguments"] == [str(candidate / ".venv/bin/python"), str(selected["home"] / "lattice_backup.py"), "--data-root", str(deployment.DEFAULT_DATA_ROOT), "--operator-config", str(selected["home"] / "operator.json")]
+    assert backup["WorkingDirectory"] == str(candidate)
+    assert backup["EnvironmentVariables"]["LATTICE_RUNTIME_ID"] == candidate.name
+    assert "AXISVI_ROOT" not in backup["EnvironmentVariables"]
     assert backup["StartCalendarInterval"] == {"Hour": 3, "Minute": 0}
     assert backup["ProcessType"] == "Background"
     assert service["EnvironmentVariables"]["OUTPORT_BIN"] == str(deployment.required_binary("outport"))
@@ -1636,7 +1679,7 @@ def test_failed_candidate_restores_saved_database_before_old_runtime(lattice_env
         lattice_env['store'].create_project(ProjectCreate(title='candidate-only', purpose='retained in failed upgrade evidence'))
         with sqlite3.connect(root / 'lattice.sqlite3') as conn:
             conn.execute('CREATE TABLE candidate_schema_marker(value TEXT)')
-            conn.execute("INSERT INTO schema_migrations VALUES(17, '20261010T000000')")
+            conn.execute("INSERT INTO schema_migrations VALUES(?, ?)", (source["schema_version"] + 1, "20261010T000000"))
     monkeypatch.setattr(deployment, 'migrate_database_for_publication', migrate_candidate)
     monkeypatch.setattr(deployment, 'install_launchd', lambda _target: None)
     monkeypatch.setattr(deployment, 'installed_runtime_version', lambda _target: '0.3.1')
@@ -1653,7 +1696,7 @@ def test_failed_candidate_restores_saved_database_before_old_runtime(lattice_env
         assert len(archives) == 1
         with sqlite3.connect(archives[0]) as conn:
             assert conn.execute("SELECT count(*) FROM projects WHERE title='candidate-only'").fetchone()[0] == 1
-            assert conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 17
+            assert conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == source['schema_version'] + 1
         calls.append(('restart', 'prior'))
     monkeypatch.setattr(deployment, 'restore_publication_state', restore_prior)
     def verify(runtime_id, _version):
@@ -1685,14 +1728,18 @@ def test_candidate_migration_runs_on_copy_and_rejects_changed_source_rows(lattic
     source = assess_data_root(lattice_env['config'].data_root)
     snapshot = create_snapshot(lattice_env['config'].data_root, backup_root=tmp_path / 'backups', reason='candidate-migration-oracle', source_revision=source['state_digest'], schema_version=source['schema_version'], state_digest=source['state_digest'])
     reached = []
-    def candidate(command, **_kwargs):
-        root = Path(command[-1])
+    def corrupt_rehearsal(_target, _snapshot, root, _evidence):
         assert root != lattice_env['config'].data_root
         assert assess_data_root(root)['state_digest'] == source['state_digest']
         reached.append(root)
         from lattice import LatticeStore
         LatticeStore(LatticeConfig(data_root=root, axisvi_root=None)).create_project(ProjectCreate(title='invented by migration', purpose='must reject'))
-    monkeypatch.setattr(deployment, 'run', candidate)
+        return ['planted-corrupt-rehearsal']
+    monkeypatch.setattr(deployment, 'DEFAULT_DATA_ROOT', lattice_env['config'].data_root)
+    monkeypatch.setattr(deployment, 'rehearse_candidate_initialization', corrupt_rehearsal)
+    target = tmp_path / 'candidate'
+    target.mkdir()
+    (target / 'runtime.json').write_bytes(b'candidate-runtime-fixture')
     monkeypatch.setattr(deployment, 'candidate_provider_profile_catalog', lambda _target: {})
     with pytest.raises(OSError, match='changed source-schema rows in projects'):
         deployment.qualify_candidate_migration(tmp_path / 'candidate', snapshot)
@@ -1809,7 +1856,7 @@ def test_every_captured_integrity_scan_releases_live_writer_lock(lattice_env, tm
 
 
 @pytest.mark.oracle
-def test_installer_does_not_stop_or_restart_active_provider_work(lattice_env, tmp_path, monkeypatch):
+def test_installer_does_not_stop_or_restart_active_provider_work(lattice_env, tmp_path, monkeypatch, candidate):
     monkeypatch.setattr(deployment, "verify_candidate_workflow_packs", lambda _target: None)
     store = lattice_env['store']
     draft = store.create_draft(DraftCreate(project_id=lattice_env['project']['project_id'], role_session_id=lattice_env['session']['role_session_id'], prompt='Unrelated work must remain running.', route=lattice_env['route']))
@@ -1820,7 +1867,7 @@ def test_installer_does_not_stop_or_restart_active_provider_work(lattice_env, tm
     monkeypatch.setattr(deployment, 'verify_source', lambda: 'revision')
     monkeypatch.setattr(deployment, 'git_revision', lambda _root: 'revision')
     monkeypatch.setattr(deployment, 'migrate_legacy_data', lambda _root: None)
-    monkeypatch.setattr(deployment, 'install_runtime', lambda _revision: tmp_path / 'candidate')
+    monkeypatch.setattr(deployment, 'install_runtime', lambda _revision: candidate)
     monkeypatch.setattr(deployment, 'capture_publication_state', lambda: deployment.PublicationState(None, None, None, None, None, True, True))
     calls = []
     monkeypatch.setattr(deployment, 'unload_job', lambda label: calls.append(('stop', label)))
@@ -1829,7 +1876,9 @@ def test_installer_does_not_stop_or_restart_active_provider_work(lattice_env, tm
     monkeypatch.setattr(deployment, 'verify_candidate_backup', lambda *_args: None)
     monkeypatch.setattr(deployment, 'qualify_candidate_migration', lambda *_args: None)
     monkeypatch.setattr(deployment, 'publish_runtime', lambda *_args, **_kwargs: calls.append(('publish', 'candidate')))
-    monkeypatch.setattr('sys.argv', ['install.py'])
+    # Qualification is substituted; the real public entry and active-work fence remain.
+    monkeypatch.setattr(deployment, 'qualified_cutover_identity', lambda *_args: nullcontext(None))
+    monkeypatch.setattr('sys.argv', installer_arguments(monkeypatch, tmp_path))
     with pytest.raises(RuntimeError, match='durable work is active'):
         deployment.main()
     assert calls == []

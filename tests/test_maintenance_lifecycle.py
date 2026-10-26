@@ -159,7 +159,7 @@ def test_initialization_retains_writer_through_helper_migrations(tmp_path, monke
 
 def test_frozen_unqualified_current_schema_appends_no_receipt(tmp_path, monkeypatch):
     with monkeypatch.context() as fixture:
-        fixture.setattr(LatticeStore, '_record_open_contract', lambda *a: None)
+        fixture.setattr(LatticeStore, '_record_open_contract', lambda *a, **kw: None)
         store = LatticeStore(LatticeConfig(data_root=tmp_path / 'unqualified', axisvi_root=None))
     freeze(store, 'frozen')
     before = history(store)
