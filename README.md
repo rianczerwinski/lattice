@@ -12,7 +12,9 @@ This document is the canonical product and architecture contract for Lattice. Th
 
 ## Run it
 
-Follow the [installation instructions](ops/README.md) from a clean committed Lattice revision, supplying the scheduled-backup wrapper, storage helper and operator configuration required by the installer. After installation:
+For first setup or an upgrade, follow the [installation instructions](ops/README.md#install-or-upgrade) from a clean committed Lattice revision. First setup supplies the scheduled-backup wrapper, storage helper and operator configuration. Later upgrades reuse the exact installed settings unless all three replacements are supplied.
+
+After installation:
 
 ```bash
 lattice status
@@ -20,7 +22,7 @@ lattice open
 lattice doctor
 ```
 
-The exact `fe9e85d` → `4aea75f` readiness repair can use [`ops/readiness_upgrade.py`](ops/readiness_upgrade.py) with a verified current `--rollback-snapshot`. It proves the installed store, schema, dependencies and migration entry are unchanged before substituting that identity proof for a copied-store rehearsal; full rollback verification and automatic rollback remain required. Other runtime pairs use the general installer. See [backup checkpoints](dev/decisions/004-backup-checkpoints.md#upgrade-reuse).
+The installed runtime remains `0.3.1-4aea75faf143-ecdca2e239e5`. The source interfaces described here have not undergone live cutover or production resource calibration. Source validation does not qualify installed behavior.
 
 Submit an ordinary model call as a one-node graph through the same boundary used by compound workflows:
 
@@ -57,9 +59,13 @@ The local durable-run adapter executes trusted project workers under a foregroun
 
 ## Backup operation
 
-Complete local snapshots protect recovery of the database, blobs and journals. The write lock covers the database, mutable-file copies and one source hash per file; copied bytes are compared to those captured hashes during inventory verification after live writers are released. The large immutable blob copy also runs outside the lock, with every addressed blob checked against its captured hash. Capture progress records the measured writer-reservation duration. Copy checkpoints use macOS’s native full-volume synchronization with completion waiting, retaining exact byte comparisons. Platforms or sandboxes without that operation use per-file filesystem synchronization followed by grouped physical drive-cache flushes. Unpublished captures and their sibling `.progress.json` records survive interruption; a later backup automatically revalidates and reuses a source-bound capture. `lattice backup --resume PATH` explicitly adopts a legacy partial capture. Resumption takes a fresh consistent database image and repairs changed or partial files; it never rewrites a published snapshot. Progress reports copy counts, reuse, remaining files, throughput, phase, elapsed time, resource use and a qualified copy ETA. Busy maintenance refuses promptly rather than waiting indefinitely behind provider work.
+`lattice backup` runs an online Backup/5 worker through the installed storage wrapper. The wrapper owns the volume reservation; the command reports success only for its own independently verified publication. The service can continue accepting work while SQLite fixes a consistent recovery boundary and the worker copies immutable admitted evidence. Raw files are diagnostic observations over a capture interval; later writes and provider-private state are outside the recovery point. Unqualified active legacy attempts cause refusal.
 
-Upgrade rollback and archive custody are different jobs. `ops/install.py --rollback-snapshot PATH` reuses an existing verified snapshot only while its logical database still matches at the guarded cutover; candidate migration and rollback checks remain in force. Snapshot verification and migration rehearsal finish before service shutdown. An interrupted maintenance record is recovered with `./.venv/bin/python ops/install.py --recover` or automatically by the next installer; see [maintenance recovery](ops/README.md). This avoids a duplicate archive copy for an unchanged database. Local backups do not establish off-machine protection. See [backup checkpoints](dev/decisions/004-backup-checkpoints.md).
+Use `lattice backup --action status --job JOB_ID` to inspect retained progress, `--action cancel --job JOB_ID` to request cancellation, and `--resume-job JOB_ID` to resume the exact retained job. Resume binds the generation, runtime, configuration and source identity; changed inputs refuse. `lattice status` reports backup protection separately from service health. Protection age starts at the SQLite seal, so finishing a long copy does not make its recovery point younger.
+
+`lattice restore --to NEW_DESTINATION` discovers and verifies available published recovery generations, selecting the newest unambiguous recovery boundary. An explicit snapshot path selects a specific generation. Restore publishes an independently usable destination, preserves provenance and detaches captured executions from live ownership; it does not signal old processes, replay input or resume providers automatically.
+
+Explicit budgets and resource observations do not establish hard aggregate memory/disk caps, a maximum operating-system I/O duration or production responsiveness. `lattice backup-legacy` provides the separate guarded maintenance capture; installer rollback protection is also separate from scheduled online protection. See [operations](ops/README.md) for setup, exact controls and recovery. Local snapshots alone do not establish off-machine protection.
 
 ## Durable child conversations
 
