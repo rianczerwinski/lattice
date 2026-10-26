@@ -339,10 +339,15 @@ assert sys.stdin.buffer.read()==b''
 
 
 @pytest.mark.oracle
-def test_restore_lock_refusal_preserves_active_owner_status(tmp_path):
+def test_restore_lock_refusal_preserves_active_owner_status(tmp_path, monkeypatch):
     import fcntl
     manifest = {'fixture': 'lock-owner'}
     destination = tmp_path / 'restored'
+    source = tmp_path / 'unused-source'
+    source.mkdir()
+    def entered(*_args, **_kwargs):
+        pytest.fail('contender entered the active owner restore body')
+    monkeypatch.setattr(boundary, '_restore_online', entered)
     digest = hashlib.sha256(canonical_bytes(manifest)).hexdigest()
     work = tmp_path / ('.restored.restore-' + digest + '.work')
     work.mkdir()
@@ -352,7 +357,7 @@ def test_restore_lock_refusal_preserves_active_owner_status(tmp_path):
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError, match='another restore owns'):
-            boundary.restore_online(tmp_path / 'unused-source', destination, manifest)
+            boundary.restore_online(source, destination, manifest)
         assert (work / 'status.json').read_bytes() == status
         assert not destination.exists()
     finally:

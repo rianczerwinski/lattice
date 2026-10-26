@@ -201,13 +201,14 @@ def test_sealed_but_unpublished_snapshot_is_not_the_latest_backup(tmp_path):
 def test_torn_unpublished_manifest_does_not_trap_completed_copies(tmp_path, monkeypatch):
     root = source_tree(tmp_path)
     verify = snapshot.verify_snapshot
-    def interrupt(staging):
+    def interrupt(staging, **kwargs):
         (staging / "snapshot.json").write_bytes(b'{"torn":')
         raise OSError("interrupted manifest publication")
     monkeypatch.setattr(snapshot, "verify_snapshot", interrupt)
     with pytest.raises(OSError, match="interrupted"):
         capture(root)
     staging = next(p for p in (root / "backups").iterdir() if p.is_dir())
+    assert (staging / "snapshot.json").read_bytes() == b'{"torn":'
     inode = (staging / "blobs" / "a").stat().st_ino
     monkeypatch.setattr(snapshot, "verify_snapshot", verify)
     saved = capture(root)
@@ -282,14 +283,31 @@ def test_blob_address_is_an_independent_copy_oracle(tmp_path, monkeypatch):
 
 @pytest.mark.oracle
 def test_backup_command_validates_captured_state_without_duplicate_live_scans(lattice_env, monkeypatch, capsys):
-    from lattice import cli
+    """The guarded maintenance CLI scans its captured generation exactly once."""
+    from lattice import cli, diagnostics
     from lattice.diagnostics import assess_backup, assess_data_root
     root = lattice_env["config"].data_root
     expected = assess_data_root(root)["state_digest"]
     monkeypatch.setattr(cli.LatticeConfig, "from_environment", lambda: lattice_env["config"])
-    monkeypatch.setattr(cli, "assess_data_root", lambda *_: pytest.fail("redundant live scan"))
-    monkeypatch.setattr(cli, "assess_backup", lambda *_: pytest.fail("redundant post-publication scan"))
-    assert cli.command_backup(SimpleNamespace(to=None, reason="bounded-command", resume=None, json=True)) == 0
+    scans, verifications = [], []
+    verify = snapshot.verify_snapshot
+    def assess_captured(path, **kwargs):
+        assert path != root, "redundant live scan"
+        scans.append(path)
+        return assess_data_root(path, **kwargs)
+    def verify_captured(path, **kwargs):
+        assert path.name.startswith(".lattice-snapshot-"), "redundant post-publication verification"
+        verifications.append(path)
+        return verify(path, **kwargs)
+    with monkeypatch.context() as guarded:
+        guarded.setattr(cli, "assess_data_root", lambda *_a, **_k: pytest.fail("redundant live scan"))
+        guarded.setattr(diagnostics, "assess_data_root", assess_captured)
+        guarded.setattr(snapshot, "verify_snapshot", verify_captured)
+        guarded.setattr(diagnostics, "verify_snapshot", verify_captured)
+        args = cli.parser().parse_args(["backup-legacy", "--reason", "bounded-command", "--json"])
+        assert args.handler(args) == 0
+    assert len(scans) == len(verifications) == 1
+    assert scans == verifications
     result = json.loads(capsys.readouterr().out)
     # The independent consumer still resolves and verifies the emitted artifact.
     actual = assess_backup(Path(result["snapshot"]))

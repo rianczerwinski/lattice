@@ -97,7 +97,7 @@ def test_temporary_restore_rejects_corruption_even_without_sync(lattice_env, tmp
             planted.append(destination)
 
     monkeypatch.setattr(snapshots, "_copy_regular", corrupt)
-    with pytest.raises(OSError, match="reproduce the snapshot inventory"):
+    with pytest.raises(OSError, match="disagrees with its inventory: blobs/"):
         with snapshots.temporary_restored_snapshot(saved):
             pytest.fail("corrupt restore must not be yielded")
     assert planted

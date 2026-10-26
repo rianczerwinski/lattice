@@ -227,19 +227,42 @@ def test_corrupt_copy_transport_is_rejected(legacy, monkeypatch, reader):
     _config, root, manifest, _report, unchanged = legacy
     monkeypatch.setattr(snapshot, "_try_clone_regular", lambda *_a: False)
     monkeypatch.setattr(verifier.sys, "platform", "no-native-clone")
-    original = shutil.copyfileobj
+    original_open = Path.open
     destinations = []
-    def corrupt(source, destination, **kwargs):
-        original(source, destination, **kwargs)
-        destinations.append(Path(destination.name))
-        destination.seek(0)
-        destination.write(b"corrupt SQLite header")
-        destination.flush()
-    monkeypatch.setattr(shutil, "copyfileobj", corrupt)
+    class CorruptWriter:
+        def __init__(self, handle, path):
+            self.handle, self.path = handle, path
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+        def write(self, data):
+            count = self.handle.write(data)
+            if not destinations:
+                destinations.append(self.path)
+                self.handle.seek(0)
+                self.handle.write(b"corrupt SQLite header")
+                self.handle.seek(0, os.SEEK_END)
+                self.handle.flush()
+            return count
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+    def corrupt_open(path, mode="r", *args, **kwargs):
+        handle = original_open(path, mode, *args, **kwargs)
+        # Both transports write here before their independent byte proofs.
+        # Do not patch a copy helper: the readers use different implementations.
+        if mode == "xb" and path.name == "lattice.sqlite3":
+            return CorruptWriter(handle, path)
+        return handle
+    monkeypatch.setattr(Path, "open", corrupt_open)
     boundary = snapshot.materialized_snapshot_database if reader == "shared" else verifier._snapshot_database
     with pytest.raises((OSError, verifier.ConsolidationVerificationError), match="copy changed bytes"):
-        with boundary(root, manifest):
+        if reader == "shared":
+            assess_backup(root)  # public consumer must reject before state assessment
             pytest.fail("corrupt clone/copy must not be admitted")
+        else:
+            with boundary(root, manifest):
+                pytest.fail("corrupt clone/copy must not be admitted")
     assert len(destinations) == 1 and not destinations[0].parent.exists()
     unchanged("corrupt-transport")
 
