@@ -705,6 +705,81 @@ def verify_rollback_snapshot_current(snapshot: Path | None) -> None:
 
 
 
+def _compatible_database_schema(connection: sqlite3.Connection) -> list[tuple]:
+    """Check supported trigger templates using schema only; grant no authority."""
+    from lattice.store import CHANGE_TABLES, DDL, LatticeStore
+
+    schema = [tuple(row) for row in connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name")]
+    tables = {row[1] for row in schema if row[0] == "table"}
+    streams = {"events", "ledger_changes", "append_integrity", "schema_migrations"}
+    if not streams <= tables or tables - set(CHANGE_TABLES) - streams - {"sqlite_sequence"}:
+        raise RollbackSnapshotStale("database has missing streams or unclassified tables")
+    # No live-store initialization: build only schema in a private memory DB.
+    reference = sqlite3.connect(":memory:")
+    reference.row_factory = sqlite3.Row
+    try:
+        for kind, name, _table, sql in schema:
+            if kind == "table" and name in CHANGE_TABLES:
+                reference.execute(sql)
+        reference.executescript(DDL)
+        LatticeStore._install_change_triggers(reference)
+        expected = {row[0]: row[1] for row in reference.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (" + ",".join("?" for _ in tables) + ")", tuple(tables))}
+    finally:
+        reference.close()
+    actual = {row[1]: row[3] for row in schema if row[0] == "trigger"}
+
+    def normalized(sql: str) -> tuple[str, ...]:
+        # Compare only the shipped trigger templates' lexical grammar. This
+        # is not SQL semantic equivalence: comments and unknown punctuation
+        # refuse; quoted contents remain exact (including whitespace).
+        # The only identifier aliases are the three registered by _open_connection.
+        grammar = r'''\s+|'(?:[^']|'')*'|"(?:[^"]|"")*"|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|<>|[(),.;=]'''
+        aliases = {"loom_replaying": "lattice_replaying", "loom_integrity_hash": "lattice_integrity_hash", "loom_stamp": "lattice_stamp"}
+        tokens = []
+        offset = 0
+        for match in re.finditer(grammar, sql):
+            if match.start() != offset:
+                raise RollbackSnapshotStale("database trigger contains unsupported SQL spelling")
+            offset = match.end()
+            token = match.group()
+            if not token.isspace():
+                tokens.append(aliases.get(token, token))
+        if offset != len(sql):
+            raise RollbackSnapshotStale("database trigger contains unsupported SQL spelling")
+        return tuple(tokens)
+
+    # Only these four fixed immutability templates classify their one
+    # RAISE(ABORT, <literal>) argument as diagnostic. Every other token remains
+    # exact, including all predicates, event tags, hashes and other literals.
+    diagnostic_templates = {
+        "events_no_update", "events_no_delete",
+        "ledger_changes_no_update", "ledger_changes_no_delete",
+    }
+
+    def supported(name: str, sql: str) -> bool:
+        observed = normalized(actual[name])
+        current = normalized(sql)
+        if name in diagnostic_templates:
+            arguments = [index + 4 for index in range(len(current) - 5)
+                         if current[index:index + 4] == ("RAISE", "(", "ABORT", ",")
+                         and current[index + 5] == ")"]
+            if len(arguments) != 1 or len(observed) != len(current):
+                return False
+            argument = arguments[0]
+            if any(re.fullmatch(r"'(?:[^']|'')*'", tokens[argument]) is None
+                   for tokens in (observed, current)):
+                return False
+            # Mask precisely the expected argument position on both sides.
+            # Expressions, concatenation and additional arguments cannot match.
+            observed = observed[:argument] + ("<immutability-diagnostic>",) + observed[argument + 1:]
+            current = current[:argument] + ("<immutability-diagnostic>",) + current[argument + 1:]
+        return observed == current
+
+    if actual.keys() != expected.keys() or any(not supported(name, sql) for name, sql in expected.items()):
+        raise RollbackSnapshotStale("database trigger coverage or definitions changed")
+    return schema
+
+
 def database_change_token(connection: sqlite3.Connection, *, schema_cookie: bool = True) -> dict:
     """Schema-sized coverage checks and indexed heads; never an integrity proof.
 
@@ -712,53 +787,11 @@ def database_change_token(connection: sqlite3.Connection, *, schema_cookie: bool
     schemas. Fixed stream/immutability triggers come from the shipped DDL. The
     full semantic verifier remains the independent baseline authority.
     """
-    from lattice.store import CHANGE_TABLES, DDL, LatticeStore
-
     if connection.in_transaction:
         raise RuntimeError("change token requires its own short read transaction")
     connection.execute("BEGIN")
     try:
-        schema = [tuple(row) for row in connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name")]
-        tables = {row[1] for row in schema if row[0] == "table"}
-        streams = {"events", "ledger_changes", "append_integrity", "schema_migrations"}
-        if not streams <= tables or tables - set(CHANGE_TABLES) - streams - {"sqlite_sequence"}:
-            raise RollbackSnapshotStale("database has missing streams or unclassified tables")
-        # No live-store initialization: build only schema in a private memory DB.
-        reference = sqlite3.connect(":memory:")
-        reference.row_factory = sqlite3.Row
-        try:
-            for kind, name, _table, sql in schema:
-                if kind == "table" and name in CHANGE_TABLES:
-                    reference.execute(sql)
-            reference.executescript(DDL)
-            LatticeStore._install_change_triggers(reference)
-            expected = {row[0]: row[1] for row in reference.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (" + ",".join("?" for _ in tables) + ")", tuple(tables))}
-        finally:
-            reference.close()
-        actual = {row[1]: row[3] for row in schema if row[0] == "trigger"}
-
-        def normalized(sql: str) -> tuple[str, ...]:
-            # Compare only the shipped trigger templates' lexical grammar. This
-            # is not SQL semantic equivalence: comments and unknown punctuation
-            # refuse; quoted contents remain exact (including whitespace).
-            # The only identifier aliases are the three registered by _open_connection.
-            grammar = r'''\s+|'(?:[^']|'')*'|"(?:[^"]|"")*"|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|<>|[(),.;=]'''
-            aliases = {"loom_replaying": "lattice_replaying", "loom_integrity_hash": "lattice_integrity_hash", "loom_stamp": "lattice_stamp"}
-            tokens = []
-            offset = 0
-            for match in re.finditer(grammar, sql):
-                if match.start() != offset:
-                    raise RollbackSnapshotStale("database trigger contains unsupported SQL spelling")
-                offset = match.end()
-                token = match.group()
-                if not token.isspace():
-                    tokens.append(aliases.get(token, token))
-            if offset != len(sql):
-                raise RollbackSnapshotStale("database trigger contains unsupported SQL spelling")
-            return tuple(tokens)
-
-        if actual.keys() != expected.keys() or any(normalized(actual[name]) != normalized(sql) for name, sql in expected.items()):
-            raise RollbackSnapshotStale("database trigger coverage or definitions changed")
+        schema = _compatible_database_schema(connection)
         heads = {}
         for table, columns in (("events", "seq"), ("ledger_changes", "seq"), ("append_integrity", "seq,entry_sha256")):
             row = connection.execute(f'SELECT {columns} FROM "{table}" ORDER BY seq DESC LIMIT 1').fetchone()
@@ -773,6 +806,59 @@ def database_change_token(connection: sqlite3.Connection, *, schema_cookie: bool
         return token
     finally:
         connection.rollback()
+
+
+def preflight_upgrade_schema(rollback_snapshot: Path | None = None, *, preparation_limits=None) -> None:
+    """Refuse incompatible schemas before expensive preparation, then close.
+
+    This reads no history or payload rows and retains no identity/qualification.
+    A supplied published standalone image is opened immutable so a WAL header
+    needs no writable sidecars. Legacy compressed or sidecar-bearing images
+    require the existing private materializer; that cost is database-sized.
+    Full snapshot verification and all later drift/baseline checks still run.
+    """
+    from lattice.migration_permit import current_preparation_limits, preparation_deadline, remaining_seconds
+    from lattice.snapshot_index import InventoryLimits, read_bounded_document
+
+    limits = preparation_limits if preparation_limits is not None else current_preparation_limits()
+    deadline = preparation_deadline(limits.seconds)
+    live = DEFAULT_DATA_ROOT / 'lattice.sqlite3'
+
+    def check(database: Path, *, sealed: bool = False) -> None:
+        if sealed:
+            if database.is_symlink() or not database.is_file():
+                raise RollbackSnapshotStale('snapshot preflight database is not a regular standalone image')
+            if live.exists() and database.samefile(live):
+                raise RollbackSnapshotStale('snapshot preflight cannot treat the live database as immutable')
+        uri = database.resolve(strict=True).as_uri() + '?mode=ro' + ('&immutable=1' if sealed else '')
+        with closing(sqlite3.connect(uri, uri=True, timeout=min(5, remaining_seconds(deadline)))) as connection:
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            connection.execute('BEGIN')
+            _compatible_database_schema(connection)
+            remaining_seconds(deadline)
+
+    if live.exists():
+        check(live)
+    if rollback_snapshot is None:
+        return
+    snapshot = rollback_snapshot.expanduser().resolve(strict=True)
+    manifest = json.loads(read_bounded_document(snapshot / 'snapshot.json', InventoryLimits(document_bytes=limits.row_bytes)))
+    sidecars = any((snapshot / ('lattice.sqlite3' + suffix)).exists()
+                   or (snapshot / ('lattice.sqlite3' + suffix)).is_symlink()
+                   for suffix in ('-wal', '-shm', '-journal'))
+    if manifest.get('contract_version') == 'LatticeBackup/5.0' and sidecars:
+        raise RollbackSnapshotStale('sealed Backup/5 preflight image must be standalone')
+    if manifest.get('contract_version') in {'LatticeBackup/3.0', 'LatticeBackup/4.0'} or sidecars:
+        from dataclasses import replace
+        from lattice.migration_permit import preparation_scope
+        from lattice.snapshot import materialized_snapshot_database
+        # Main's early check has no surrounding preparation scope yet. Legacy
+        # materialization must inherit the selected spool cap and remaining time.
+        with preparation_scope(replace(limits, seconds=remaining_seconds(deadline))):
+            with materialized_snapshot_database(snapshot, manifest) as database:
+                check(database)
+    else:
+        check(snapshot / 'lattice.sqlite3', sealed=True)
 
 
 class WatchedControl:
@@ -2674,6 +2760,7 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
     """
     from lattice.migration_permit import current_preparation_limits, preparation_deadline
     limits = current_preparation_limits()
+    preflight_upgrade_schema(rollback_snapshot)
     prior = capture_publication_state()
     input_home = DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
     inputs = QualifiedInputs(limits=limits,home=input_home)
@@ -2796,6 +2883,7 @@ def main() -> None:
         if args.recover:
             print("Recovered interrupted maintenance" if recovered else "No interrupted maintenance recorded", flush=True)
             return
+        preflight_upgrade_schema(args.rollback_snapshot, preparation_limits=preparation_limits)
         lattice_revision = git_revision(SOURCE_ROOT) if args.skip_tests else verify_source()
         from lattice.migration_permit import preparation_scope
         with preparation_scope(preparation_limits or PreparationLimits()):

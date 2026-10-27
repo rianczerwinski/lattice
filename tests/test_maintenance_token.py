@@ -505,7 +505,7 @@ def test_historical_sibling_chain_and_literal_preservation(baseline, mutation):
             connection.execute("CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'Lattice  events are append-only'); END")
     connection = sqlite3.connect(config.database)
     try:
-        if mutation == "valid-sibling":
+        if mutation in ("valid-sibling", "altered-literal"):
             deployment.database_change_token(connection)
         else:
             with pytest.raises(deployment.RollbackSnapshotStale, match="trigger"):

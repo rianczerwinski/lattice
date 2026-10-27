@@ -1,0 +1,1610 @@
+[
+  {
+    "type": "index",
+    "name": "conversation_one_pending",
+    "tbl_name": "conversation_rounds",
+    "sql": "CREATE UNIQUE INDEX conversation_one_pending ON conversation_rounds(conversation_id)\n    WHERE state IN ('queued','active','needs_attention')"
+  },
+  {
+    "type": "index",
+    "name": "conversations_owner",
+    "tbl_name": "conversations",
+    "sql": "CREATE INDEX conversations_owner ON conversations(project_id,owning_task_ref,conversation_id)"
+  },
+  {
+    "type": "index",
+    "name": "edges_source",
+    "tbl_name": "edges",
+    "sql": "CREATE INDEX edges_source ON edges(source_type, source_id)"
+  },
+  {
+    "type": "index",
+    "name": "edges_target",
+    "tbl_name": "edges",
+    "sql": "CREATE INDEX edges_target ON edges(target_type, target_id)"
+  },
+  {
+    "type": "index",
+    "name": "events_project_seq",
+    "tbl_name": "events",
+    "sql": "CREATE INDEX events_project_seq ON events(project_id, seq)"
+  },
+  {
+    "type": "index",
+    "name": "events_subject_seq",
+    "tbl_name": "events",
+    "sql": "CREATE INDEX events_subject_seq ON events(subject_type, subject_id, event_type, seq)"
+  },
+  {
+    "type": "index",
+    "name": "invocations_project_created",
+    "tbl_name": "invocations",
+    "sql": "CREATE INDEX invocations_project_created ON invocations(project_id,created_at)"
+  },
+  {
+    "type": "index",
+    "name": "ledger_changes_current",
+    "tbl_name": "ledger_changes",
+    "sql": "CREATE INDEX ledger_changes_current ON ledger_changes(table_name, primary_key_json, seq DESC)"
+  },
+  {
+    "type": "index",
+    "name": "one_active_invocation_lease",
+    "tbl_name": "leases",
+    "sql": "CREATE UNIQUE INDEX one_active_invocation_lease\nON leases(invocation_id) WHERE state='active'"
+  },
+  {
+    "type": "index",
+    "name": "one_active_native_session_lease",
+    "tbl_name": "native_session_leases",
+    "sql": "CREATE UNIQUE INDEX one_active_native_session_lease\nON native_session_leases(provider,native_session_id) WHERE state='active'"
+  },
+  {
+    "type": "index",
+    "name": "one_active_run_attempt",
+    "tbl_name": "run_attempts",
+    "sql": "CREATE UNIQUE INDEX one_active_run_attempt\nON run_attempts(run_id) WHERE state IN ('running','waiting','stopping')"
+  },
+  {
+    "type": "index",
+    "name": "one_running_workflow_command",
+    "tbl_name": "workflow_commands",
+    "sql": "CREATE UNIQUE INDEX one_running_workflow_command\nON workflow_commands(project_id) WHERE state='running'"
+  },
+  {
+    "type": "index",
+    "name": "run_artifacts_run_class",
+    "tbl_name": "run_artifacts",
+    "sql": "CREATE INDEX run_artifacts_run_class ON run_artifacts(run_id,artifact_class,state)"
+  },
+  {
+    "type": "index",
+    "name": "run_units_state",
+    "tbl_name": "run_units",
+    "sql": "CREATE INDEX run_units_state ON run_units(run_id,state,ordinal)"
+  },
+  {
+    "type": "index",
+    "name": "runs_project_created",
+    "tbl_name": "runs",
+    "sql": "CREATE INDEX runs_project_created ON runs(project_id,created_at)"
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_append_integrity_1",
+    "tbl_name": "append_integrity",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_artifacts_1",
+    "tbl_name": "artifacts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_attempts_1",
+    "tbl_name": "attempts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_attempts_2",
+    "tbl_name": "attempts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_attempts_3",
+    "tbl_name": "attempts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_block_status_1",
+    "tbl_name": "block_status",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_context_blocks_1",
+    "tbl_name": "context_blocks",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_checkpoints_1",
+    "tbl_name": "conversation_checkpoints",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_checkpoints_2",
+    "tbl_name": "conversation_checkpoints",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_executions_1",
+    "tbl_name": "conversation_executions",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_executions_2",
+    "tbl_name": "conversation_executions",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_executions_3",
+    "tbl_name": "conversation_executions",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_import_turns_1",
+    "tbl_name": "conversation_import_turns",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_imports_1",
+    "tbl_name": "conversation_imports",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_imports_2",
+    "tbl_name": "conversation_imports",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_mutations_1",
+    "tbl_name": "conversation_mutations",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_rounds_1",
+    "tbl_name": "conversation_rounds",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_rounds_2",
+    "tbl_name": "conversation_rounds",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_steering_1",
+    "tbl_name": "conversation_steering",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversation_steering_2",
+    "tbl_name": "conversation_steering",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_conversations_1",
+    "tbl_name": "conversations",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_drafts_1",
+    "tbl_name": "drafts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_edges_1",
+    "tbl_name": "edges",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_edges_2",
+    "tbl_name": "edges",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_events_1",
+    "tbl_name": "events",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_external_operations_1",
+    "tbl_name": "external_operations",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_external_operations_2",
+    "tbl_name": "external_operations",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_external_operations_3",
+    "tbl_name": "external_operations",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_external_projects_1",
+    "tbl_name": "external_projects",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_external_projects_2",
+    "tbl_name": "external_projects",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_historical_execution_imports_1",
+    "tbl_name": "historical_execution_imports",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_historical_execution_imports_2",
+    "tbl_name": "historical_execution_imports",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_invocation_batch_members_1",
+    "tbl_name": "invocation_batch_members",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_invocation_batch_members_2",
+    "tbl_name": "invocation_batch_members",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_invocation_batch_members_3",
+    "tbl_name": "invocation_batch_members",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_invocation_batches_1",
+    "tbl_name": "invocation_batches",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_invocation_batches_2",
+    "tbl_name": "invocation_batches",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_invocations_1",
+    "tbl_name": "invocations",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_invocations_2",
+    "tbl_name": "invocations",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_leases_1",
+    "tbl_name": "leases",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_leases_2",
+    "tbl_name": "leases",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_ledger_changes_1",
+    "tbl_name": "ledger_changes",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_native_session_leases_1",
+    "tbl_name": "native_session_leases",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_native_session_leases_2",
+    "tbl_name": "native_session_leases",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_project_context_defaults_1",
+    "tbl_name": "project_context_defaults",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_project_context_defaults_2",
+    "tbl_name": "project_context_defaults",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_projects_1",
+    "tbl_name": "projects",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_provider_profiles_1",
+    "tbl_name": "provider_profiles",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_provider_qualifications_1",
+    "tbl_name": "provider_qualifications",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_role_context_defaults_1",
+    "tbl_name": "role_context_defaults",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_role_sessions_1",
+    "tbl_name": "role_sessions",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_roles_1",
+    "tbl_name": "roles",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_roles_2",
+    "tbl_name": "roles",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_run_artifacts_1",
+    "tbl_name": "run_artifacts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_run_artifacts_2",
+    "tbl_name": "run_artifacts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_run_attempts_1",
+    "tbl_name": "run_attempts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_run_attempts_2",
+    "tbl_name": "run_attempts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_run_attempts_3",
+    "tbl_name": "run_attempts",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_run_units_1",
+    "tbl_name": "run_units",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_run_units_2",
+    "tbl_name": "run_units",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_runs_1",
+    "tbl_name": "runs",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_runs_2",
+    "tbl_name": "runs",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_slices_1",
+    "tbl_name": "slices",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_slices_2",
+    "tbl_name": "slices",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_workflow_commands_1",
+    "tbl_name": "workflow_commands",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_workflow_commands_2",
+    "tbl_name": "workflow_commands",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_workflow_instances_1",
+    "tbl_name": "workflow_instances",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_workflow_transitions_1",
+    "tbl_name": "workflow_transitions",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_workflow_transitions_2",
+    "tbl_name": "workflow_transitions",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_workflow_triggers_1",
+    "tbl_name": "workflow_triggers",
+    "sql": null
+  },
+  {
+    "type": "table",
+    "name": "append_integrity",
+    "tbl_name": "append_integrity",
+    "sql": "CREATE TABLE append_integrity(\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    stream TEXT NOT NULL CHECK(stream IN ('event','ledger-change')),\n    source_seq INTEGER NOT NULL,\n    prev_sha256 TEXT NOT NULL CHECK(length(prev_sha256)=64),\n    entry_sha256 TEXT NOT NULL CHECK(length(entry_sha256)=64),\n    created_at TEXT NOT NULL,\n    UNIQUE(stream, source_seq)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "artifacts",
+    "tbl_name": "artifacts",
+    "sql": "CREATE TABLE artifacts(\n    artifact_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    artifact_kind TEXT NOT NULL,\n    generated_json TEXT NOT NULL CHECK(json_valid(generated_json)),\n    content_sha256 TEXT NOT NULL,\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "attempts",
+    "tbl_name": "attempts",
+    "sql": "CREATE TABLE attempts(\n    attempt_id TEXT PRIMARY KEY,\n    invocation_id TEXT NOT NULL REFERENCES invocations(invocation_id),\n    attempt_number INTEGER NOT NULL CHECK(attempt_number>0),\n    idempotency_key TEXT NOT NULL UNIQUE,\n    state TEXT NOT NULL,\n    owner_boot_id TEXT,\n    lease_id TEXT,\n    journal_path TEXT,\n    output_sha256 TEXT,\n    failure_kind TEXT,\n    error_text TEXT,\n    started_at TEXT NOT NULL,\n    heartbeat_at TEXT,\n    completed_at TEXT, runtime_receipt_json TEXT CHECK(runtime_receipt_json IS NULL OR json_valid(runtime_receipt_json)),\n    UNIQUE(invocation_id, attempt_number)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "block_status",
+    "tbl_name": "block_status",
+    "sql": "CREATE TABLE block_status(\n    block_id TEXT PRIMARY KEY REFERENCES context_blocks(block_id),\n    status TEXT NOT NULL,\n    revision INTEGER NOT NULL,\n    event_id TEXT NOT NULL REFERENCES events(event_id)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "context_blocks",
+    "tbl_name": "context_blocks",
+    "sql": "CREATE TABLE context_blocks(\n    block_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    semantic_type TEXT NOT NULL,\n    content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),\n    byte_count INTEGER NOT NULL CHECK(byte_count>=0),\n    initial_status TEXT NOT NULL,\n    producing_invocation_id TEXT,\n    source_ref TEXT,\n    source_sha256 TEXT,\n    authority TEXT NOT NULL,\n    evidence_level TEXT NOT NULL,\n    sensitivity TEXT NOT NULL,\n    transformation_json TEXT CHECK(transformation_json IS NULL OR json_valid(transformation_json)),\n    created_at TEXT NOT NULL\n, issuer_kind TEXT NOT NULL DEFAULT 'legacy-unknown', issuer_ref TEXT) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "conversation_checkpoints",
+    "tbl_name": "conversation_checkpoints",
+    "sql": "CREATE TABLE conversation_checkpoints(\n    checkpoint_id TEXT PRIMARY KEY,\n    round_id TEXT NOT NULL UNIQUE REFERENCES conversation_rounds(round_id),\n    content_json TEXT NOT NULL CHECK(json_valid(content_json)),\n    content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "conversation_executions",
+    "tbl_name": "conversation_executions",
+    "sql": "CREATE TABLE conversation_executions(\n    execution_id TEXT PRIMARY KEY,\n    round_id TEXT NOT NULL REFERENCES conversation_rounds(round_id),\n    ordinal INTEGER NOT NULL CHECK(ordinal>=1),\n    invocation_id TEXT UNIQUE REFERENCES invocations(invocation_id),\n    recovery_json TEXT NOT NULL CHECK(json_valid(recovery_json)),\n    created_at TEXT NOT NULL,\n    UNIQUE(round_id,ordinal)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "conversation_import_turns",
+    "tbl_name": "conversation_import_turns",
+    "sql": "CREATE TABLE conversation_import_turns(\n    import_id TEXT NOT NULL REFERENCES conversation_imports(import_id),\n    ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n    prompt_sha256 TEXT NOT NULL CHECK(length(prompt_sha256)=64),\n    response_sha256 TEXT NOT NULL CHECK(length(response_sha256)=64),\n    response_state TEXT NOT NULL DEFAULT 'present' CHECK(response_state IN ('present','absent')),\n    draft_id TEXT REFERENCES drafts(draft_id),\n    invocation_id TEXT REFERENCES invocations(invocation_id),\n    output_block_id TEXT REFERENCES context_blocks(block_id),\n    state TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    PRIMARY KEY(import_id, ordinal)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "conversation_imports",
+    "tbl_name": "conversation_imports",
+    "sql": "CREATE TABLE conversation_imports(\n    import_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    conversation_id TEXT NOT NULL,\n    provider TEXT NOT NULL,\n    transcript_sha256 TEXT NOT NULL CHECK(length(transcript_sha256)=64),\n    refs_sha256 TEXT NOT NULL CHECK(length(refs_sha256)=64),\n    state TEXT NOT NULL,\n    owner_boot_id TEXT NOT NULL,\n    result_sha256 TEXT,\n    role_session_id TEXT REFERENCES role_sessions(role_session_id),\n    proof_limit_block_id TEXT REFERENCES context_blocks(block_id),\n    error_text TEXT,\n    started_at TEXT NOT NULL,\n    completed_at TEXT,\n    UNIQUE(project_id,conversation_id,provider,transcript_sha256,refs_sha256)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "conversation_mutations",
+    "tbl_name": "conversation_mutations",
+    "sql": "CREATE TABLE conversation_mutations(\n    scope TEXT NOT NULL,\n    idempotency_key TEXT NOT NULL,\n    request_sha256 TEXT NOT NULL,\n    receipt_json TEXT NOT NULL CHECK(json_valid(receipt_json)),\n    created_at TEXT NOT NULL,\n    PRIMARY KEY(scope,idempotency_key)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "conversation_rounds",
+    "tbl_name": "conversation_rounds",
+    "sql": "CREATE TABLE conversation_rounds(\n    round_id TEXT PRIMARY KEY,\n    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),\n    ordinal INTEGER NOT NULL CHECK(ordinal>=1),\n    request_json TEXT NOT NULL CHECK(json_valid(request_json)),\n    request_sha256 TEXT NOT NULL CHECK(length(request_sha256)=64),\n    admission_revision INTEGER NOT NULL,\n    state TEXT NOT NULL CHECK(state IN ('queued','active','needs_attention','completed','withdrawn')),\n    accepted_response_id TEXT REFERENCES context_blocks(block_id),\n    checkpoint_id TEXT,\n    created_at TEXT NOT NULL,\n    UNIQUE(conversation_id,ordinal)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "conversation_steering",
+    "tbl_name": "conversation_steering",
+    "sql": "CREATE TABLE conversation_steering(\n    steering_id TEXT PRIMARY KEY,\n    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),\n    target_round_id TEXT NOT NULL REFERENCES conversation_rounds(round_id),\n    ordinal INTEGER NOT NULL,\n    content TEXT NOT NULL,\n    state TEXT NOT NULL CHECK(state IN ('queued','dispatched','superseded')),\n    resulting_round_id TEXT REFERENCES conversation_rounds(round_id),\n    created_at TEXT NOT NULL,\n    UNIQUE(conversation_id,ordinal)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "conversations",
+    "tbl_name": "conversations",
+    "sql": "CREATE TABLE conversations(\n    conversation_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    title TEXT NOT NULL,\n    owning_task_ref TEXT NOT NULL,\n    parent_conversation_id TEXT REFERENCES conversations(conversation_id),\n    anchor_json TEXT CHECK(anchor_json IS NULL OR json_valid(anchor_json)),\n    revision INTEGER NOT NULL CHECK(revision>=1),\n    route_json TEXT NOT NULL CHECK(json_valid(route_json)),\n    recovery_policy TEXT NOT NULL CHECK(recovery_policy IN ('auto','native','portable')),\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "drafts",
+    "tbl_name": "drafts",
+    "sql": "CREATE TABLE \"drafts\"(\n                    draft_id TEXT PRIMARY KEY,\n                    project_id TEXT NOT NULL REFERENCES projects(project_id),\n                    actor_kind TEXT NOT NULL CHECK(actor_kind IN ('direct','role-session')),\n                    role_session_id TEXT REFERENCES role_sessions(role_session_id),\n                    prompt_block_id TEXT NOT NULL REFERENCES context_blocks(block_id),\n                    route_json TEXT NOT NULL CHECK(json_valid(route_json)),\n                    selections_json TEXT NOT NULL CHECK(json_valid(selections_json)),\n                    parents_json TEXT NOT NULL CHECK(json_valid(parents_json)),\n                    relation TEXT NOT NULL,\n                    context_mode TEXT NOT NULL DEFAULT 'standard',\n                    response_schema_json TEXT NOT NULL CHECK(json_valid(response_schema_json)),\n                    revision INTEGER NOT NULL DEFAULT 1,\n                    state TEXT NOT NULL,\n                    invocation_id TEXT,\n                    created_at TEXT NOT NULL,\n                    updated_at TEXT NOT NULL,\n                    CHECK((actor_kind='direct' AND role_session_id IS NULL) OR (actor_kind='role-session' AND role_session_id IS NOT NULL))\n                ) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "edges",
+    "tbl_name": "edges",
+    "sql": "CREATE TABLE edges(\n    edge_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    relation TEXT NOT NULL,\n    source_type TEXT NOT NULL,\n    source_id TEXT NOT NULL,\n    source_revision TEXT NOT NULL,\n    target_type TEXT NOT NULL,\n    target_id TEXT NOT NULL,\n    target_revision TEXT NOT NULL,\n    metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)),\n    created_at TEXT NOT NULL,\n    UNIQUE(relation, source_type, source_id, source_revision, target_type, target_id, target_revision)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "events",
+    "tbl_name": "events",
+    "sql": "CREATE TABLE events(\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    event_id TEXT NOT NULL UNIQUE,\n    project_id TEXT,\n    event_type TEXT NOT NULL,\n    subject_type TEXT NOT NULL,\n    subject_id TEXT NOT NULL,\n    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),\n    payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256)=64),\n    occurred_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "external_operations",
+    "tbl_name": "external_operations",
+    "sql": "CREATE TABLE external_operations(\n    external_project_key TEXT NOT NULL REFERENCES external_projects(external_project_key),\n    operation_key TEXT NOT NULL,\n    idempotency_key TEXT NOT NULL UNIQUE,\n    request_sha256 TEXT NOT NULL CHECK(length(request_sha256)=64),\n    request_json TEXT NOT NULL CHECK(json_valid(request_json)),\n    actor TEXT NOT NULL,\n    workflow_role TEXT,\n    state TEXT NOT NULL CHECK(state IN ('reserved','sealed','dispatched','terminal')),\n    invocation_id TEXT UNIQUE REFERENCES invocations(invocation_id),\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    PRIMARY KEY(external_project_key,operation_key)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "external_projects",
+    "tbl_name": "external_projects",
+    "sql": "CREATE TABLE external_projects(\n    external_project_key TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL UNIQUE REFERENCES projects(project_id),\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "historical_execution_imports",
+    "tbl_name": "historical_execution_imports",
+    "sql": "CREATE TABLE historical_execution_imports(\n    import_id TEXT PRIMARY KEY,\n    external_project_key TEXT NOT NULL REFERENCES external_projects(external_project_key),\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    operation_key TEXT NOT NULL,\n    source_ref TEXT NOT NULL,\n    source_census_sha256 TEXT NOT NULL CHECK(length(source_census_sha256)=64),\n    census_json TEXT NOT NULL CHECK(json_valid(census_json)),\n    request_sha256 TEXT NOT NULL CHECK(length(request_sha256)=64),\n    provider TEXT,\n    model TEXT,\n    original_invocation_id TEXT,\n    terminal_state TEXT,\n    imported_at TEXT NOT NULL,\n    UNIQUE(external_project_key,operation_key)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "invocation_batch_members",
+    "tbl_name": "invocation_batch_members",
+    "sql": "CREATE TABLE invocation_batch_members(\n    batch_id TEXT NOT NULL REFERENCES invocation_batches(batch_id),\n    ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n    spec_id TEXT NOT NULL,\n    assembly_sha256 TEXT NOT NULL CHECK(length(assembly_sha256)=64),\n    invocation_id TEXT NOT NULL UNIQUE REFERENCES invocations(invocation_id),\n    PRIMARY KEY(batch_id,ordinal),\n    UNIQUE(batch_id,spec_id)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "invocation_batches",
+    "tbl_name": "invocation_batches",
+    "sql": "CREATE TABLE invocation_batches(\n    batch_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    idempotency_key TEXT NOT NULL UNIQUE,\n    request_sha256 TEXT NOT NULL CHECK(length(request_sha256)=64),\n    preview_sha256 TEXT NOT NULL CHECK(length(preview_sha256)=64),\n    receipt_json TEXT NOT NULL CHECK(json_valid(receipt_json)),\n    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256)=64),\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "invocations",
+    "tbl_name": "invocations",
+    "sql": "CREATE TABLE \"invocations\"(\n                    invocation_id TEXT PRIMARY KEY,\n                    project_id TEXT NOT NULL REFERENCES projects(project_id),\n                    actor_kind TEXT NOT NULL CHECK(actor_kind IN ('direct','role-session')),\n                    role_session_id TEXT REFERENCES role_sessions(role_session_id),\n                    draft_id TEXT REFERENCES drafts(draft_id),\n                    manifest_artifact_id TEXT NOT NULL UNIQUE,\n                    manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),\n                    manifest_json TEXT NOT NULL CHECK(json_valid(manifest_json)),\n                    compiled_prompt_sha256 TEXT NOT NULL CHECK(length(compiled_prompt_sha256)=64),\n                    route_json TEXT NOT NULL CHECK(json_valid(route_json)),\n                    response_schema_json TEXT NOT NULL CHECK(json_valid(response_schema_json)),\n                    state TEXT NOT NULL,\n                    output_block_id TEXT REFERENCES context_blocks(block_id),\n                    terminal_kind TEXT,\n                    created_at TEXT NOT NULL,\n                    completed_at TEXT,\n                    CHECK((actor_kind='direct' AND role_session_id IS NULL) OR (actor_kind='role-session' AND role_session_id IS NOT NULL))\n                ) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "leases",
+    "tbl_name": "leases",
+    "sql": "CREATE TABLE leases(\n    lease_id TEXT PRIMARY KEY,\n    invocation_id TEXT NOT NULL REFERENCES invocations(invocation_id),\n    attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts(attempt_id),\n    owner_boot_id TEXT NOT NULL,\n    state TEXT NOT NULL,\n    acquired_at TEXT NOT NULL,\n    expires_at INTEGER NOT NULL,\n    released_at TEXT\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "ledger_changes",
+    "tbl_name": "ledger_changes",
+    "sql": "CREATE TABLE ledger_changes(\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    change_id TEXT NOT NULL UNIQUE,\n    table_name TEXT NOT NULL,\n    operation TEXT NOT NULL CHECK(operation IN ('baseline','insert','update','delete')),\n    primary_key_json TEXT NOT NULL CHECK(json_valid(primary_key_json)),\n    row_json TEXT CHECK(row_json IS NULL OR json_valid(row_json)),\n    occurred_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "native_session_leases",
+    "tbl_name": "native_session_leases",
+    "sql": "CREATE TABLE native_session_leases(\n    native_session_lease_id TEXT PRIMARY KEY,\n    provider TEXT NOT NULL,\n    native_session_id TEXT NOT NULL,\n    invocation_id TEXT NOT NULL REFERENCES invocations(invocation_id),\n    attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts(attempt_id),\n    owner_boot_id TEXT NOT NULL,\n    state TEXT NOT NULL CHECK(state IN ('active','released')),\n    acquired_at TEXT NOT NULL,\n    expires_at INTEGER NOT NULL,\n    released_at TEXT\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "project_context_defaults",
+    "tbl_name": "project_context_defaults",
+    "sql": "CREATE TABLE project_context_defaults(\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    block_id TEXT NOT NULL REFERENCES context_blocks(block_id),\n    module_id TEXT NOT NULL,\n    mode TEXT NOT NULL CHECK(mode IN ('project_default','workflow_required')),\n    active INTEGER NOT NULL CHECK(active IN (0,1)),\n    PRIMARY KEY(project_id,block_id),\n    UNIQUE(project_id,module_id)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "projects",
+    "tbl_name": "projects",
+    "sql": "CREATE TABLE projects(\n    project_id TEXT PRIMARY KEY,\n    title TEXT NOT NULL,\n    purpose TEXT NOT NULL,\n    workflow_pack TEXT,\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "provider_profiles",
+    "tbl_name": "provider_profiles",
+    "sql": "CREATE TABLE provider_profiles(\n    profile_id TEXT PRIMARY KEY,\n    provider_code TEXT NOT NULL,\n    harness TEXT NOT NULL,\n    model_code TEXT NOT NULL,\n    definition_json TEXT NOT NULL CHECK(json_valid(definition_json)),\n    definition_sha256 TEXT NOT NULL CHECK(length(definition_sha256)=64),\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "provider_qualifications",
+    "tbl_name": "provider_qualifications",
+    "sql": "CREATE TABLE provider_qualifications(\n    qualification_id TEXT PRIMARY KEY,\n    profile_id TEXT NOT NULL REFERENCES provider_profiles(profile_id),\n    binary_sha256 TEXT NOT NULL CHECK(length(binary_sha256)=64),\n    receipt_json TEXT NOT NULL CHECK(json_valid(receipt_json)),\n    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256)=64),\n    state TEXT NOT NULL CHECK(state IN ('passed','failed')),\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "role_context_defaults",
+    "tbl_name": "role_context_defaults",
+    "sql": "CREATE TABLE role_context_defaults(\n    role_id TEXT NOT NULL REFERENCES roles(role_id),\n    block_id TEXT NOT NULL REFERENCES context_blocks(block_id),\n    module_id TEXT NOT NULL,\n    mode TEXT NOT NULL,\n    active INTEGER NOT NULL CHECK(active IN (0,1)),\n    PRIMARY KEY(role_id, block_id)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "role_sessions",
+    "tbl_name": "role_sessions",
+    "sql": "CREATE TABLE role_sessions(\n    role_session_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    role_id TEXT NOT NULL REFERENCES roles(role_id),\n    label TEXT NOT NULL,\n    route_revision INTEGER NOT NULL DEFAULT 1,\n    created_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "roles",
+    "tbl_name": "roles",
+    "sql": "CREATE TABLE roles(\n    role_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    name TEXT NOT NULL,\n    instructions_block_id TEXT NOT NULL,\n    incentives_json TEXT NOT NULL CHECK(json_valid(incentives_json)),\n    authority_limits_json TEXT NOT NULL CHECK(json_valid(authority_limits_json)),\n    created_at TEXT NOT NULL, workflow_role_key TEXT, route_policy_json TEXT NOT NULL DEFAULT '{\"kind\":\"operator-selectable\"}' CHECK(json_valid(route_policy_json)),\n    UNIQUE(project_id, name)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "run_artifacts",
+    "tbl_name": "run_artifacts",
+    "sql": "CREATE TABLE run_artifacts(\n    artifact_id TEXT PRIMARY KEY,\n    run_id TEXT NOT NULL REFERENCES runs(run_id),\n    attempt_id TEXT REFERENCES run_attempts(attempt_id),\n    unit_key TEXT,\n    artifact_key TEXT NOT NULL,\n    record_sha256 TEXT NOT NULL CHECK(length(record_sha256)=64),\n    record_json TEXT NOT NULL CHECK(json_valid(record_json)),\n    name TEXT NOT NULL,\n    artifact_class TEXT NOT NULL CHECK(artifact_class IN ('durable_evidence','durable_report','checkpoint','disposable')),\n    sensitive INTEGER NOT NULL CHECK(sensitive IN (0,1)),\n    media_type TEXT NOT NULL,\n    byte_count INTEGER NOT NULL CHECK(byte_count>=0),\n    content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),\n    storage_locator TEXT NOT NULL,\n    regeneration_json TEXT CHECK(regeneration_json IS NULL OR json_valid(regeneration_json)),\n    state TEXT NOT NULL CHECK(state IN ('present','removed')),\n    created_at TEXT NOT NULL,\n    removed_at TEXT,\n    removal_reason TEXT,\n    UNIQUE(run_id,artifact_key),\n    FOREIGN KEY(run_id,unit_key) REFERENCES run_units(run_id,unit_key)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "run_attempts",
+    "tbl_name": "run_attempts",
+    "sql": "CREATE TABLE run_attempts(\n    attempt_id TEXT PRIMARY KEY,\n    run_id TEXT NOT NULL REFERENCES runs(run_id),\n    attempt_number INTEGER NOT NULL CHECK(attempt_number>0),\n    idempotency_key TEXT NOT NULL UNIQUE,\n    request_sha256 TEXT NOT NULL CHECK(length(request_sha256)=64),\n    request_json TEXT NOT NULL CHECK(json_valid(request_json)),\n    state TEXT NOT NULL CHECK(state IN ('running','waiting','stopping','stopped','failed','completed','orphaned')),\n    owner_boot_id TEXT NOT NULL,\n    executor_binding_json TEXT NOT NULL CHECK(json_valid(executor_binding_json)),\n    process_identity_json TEXT CHECK(process_identity_json IS NULL OR json_valid(process_identity_json)),\n    resumed_from_attempt_id TEXT REFERENCES run_attempts(attempt_id),\n    checkpoint_artifact_id TEXT REFERENCES run_artifacts(artifact_id),\n    failure_kind TEXT,\n    error_text TEXT,\n    started_at TEXT NOT NULL,\n    completed_at TEXT,\n    UNIQUE(run_id,attempt_number)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "run_units",
+    "tbl_name": "run_units",
+    "sql": "CREATE TABLE run_units(\n    run_id TEXT NOT NULL REFERENCES runs(run_id),\n    unit_key TEXT NOT NULL,\n    ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n    input_sha256 TEXT NOT NULL CHECK(length(input_sha256)=64),\n    depends_on_json TEXT NOT NULL CHECK(json_valid(depends_on_json)),\n    declaration_json TEXT NOT NULL CHECK(json_valid(declaration_json)),\n    state TEXT NOT NULL CHECK(state IN ('pending','eligible','running','completed','refused','failed')),\n    active_attempt_id TEXT REFERENCES run_attempts(attempt_id),\n    last_attempt_id TEXT REFERENCES run_attempts(attempt_id),\n    output_sha256 TEXT,\n    failure_kind TEXT,\n    error_text TEXT,\n    started_at TEXT,\n    completed_at TEXT,\n    PRIMARY KEY(run_id,unit_key),\n    UNIQUE(run_id,ordinal)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "runs",
+    "tbl_name": "runs",
+    "sql": "CREATE TABLE runs(\n    run_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    external_project_key TEXT NOT NULL REFERENCES external_projects(external_project_key),\n    operation_key TEXT NOT NULL,\n    name TEXT NOT NULL,\n    initiating_invocation_id TEXT REFERENCES invocations(invocation_id),\n    declaration_sha256 TEXT NOT NULL CHECK(length(declaration_sha256)=64),\n    declaration_json TEXT NOT NULL CHECK(json_valid(declaration_json)),\n    unit_manifest_sha256 TEXT NOT NULL CHECK(length(unit_manifest_sha256)=64),\n    authority_json TEXT NOT NULL CHECK(json_valid(authority_json)),\n    resume_strategy TEXT NOT NULL,\n    executor_identity TEXT NOT NULL,\n    state TEXT NOT NULL CHECK(state IN ('declared','admitted','running','waiting','stopping','stopped','failed','completed')),\n    latest_checkpoint_artifact_id TEXT REFERENCES run_artifacts(artifact_id),\n    created_at TEXT NOT NULL,\n    admitted_at TEXT,\n    updated_at TEXT NOT NULL,\n    terminal_at TEXT,\n    UNIQUE(external_project_key,operation_key)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "schema_migrations",
+    "tbl_name": "schema_migrations",
+    "sql": "CREATE TABLE schema_migrations(\n    version INTEGER PRIMARY KEY,\n    applied_at TEXT NOT NULL\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "slices",
+    "tbl_name": "slices",
+    "sql": "CREATE TABLE slices(\n    slice_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    name TEXT NOT NULL,\n    query_json TEXT NOT NULL CHECK(json_valid(query_json)),\n    external_ref TEXT UNIQUE,\n    revision INTEGER NOT NULL DEFAULT 1,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n, scope TEXT NOT NULL DEFAULT 'project') STRICT"
+  },
+  {
+    "type": "table",
+    "name": "sqlite_sequence",
+    "tbl_name": "sqlite_sequence",
+    "sql": "CREATE TABLE sqlite_sequence(name,seq)"
+  },
+  {
+    "type": "table",
+    "name": "workflow_commands",
+    "tbl_name": "workflow_commands",
+    "sql": "CREATE TABLE workflow_commands(\n    command_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    pack_id TEXT NOT NULL,\n    operation TEXT NOT NULL,\n    arguments_json TEXT NOT NULL CHECK(json_valid(arguments_json)),\n    idempotency_key TEXT NOT NULL UNIQUE,\n    state TEXT NOT NULL,\n    owner_boot_id TEXT NOT NULL,\n    result_sha256 TEXT,\n    receipt_json TEXT CHECK(receipt_json IS NULL OR json_valid(receipt_json)),\n    error_text TEXT,\n    started_at TEXT NOT NULL,\n    completed_at TEXT\n, expected_workflow_revision INTEGER, pack_canonical_sha256 TEXT, review_sha256 TEXT, review_json TEXT CHECK(review_json IS NULL OR json_valid(review_json))) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "workflow_instances",
+    "tbl_name": "workflow_instances",
+    "sql": "CREATE TABLE workflow_instances(\n    project_id TEXT PRIMARY KEY REFERENCES projects(project_id),\n    pack_id TEXT NOT NULL,\n    state TEXT NOT NULL,\n    revision INTEGER NOT NULL CHECK(revision>0),\n    automatic_grants_json TEXT NOT NULL CHECK(json_valid(automatic_grants_json)),\n    updated_at TEXT NOT NULL\n, selector_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(selector_json)), pack_canonical_sha256 TEXT, pack_definition_sha256 TEXT, current_blackboard_block_id TEXT REFERENCES context_blocks(block_id), state_entry_seq INTEGER NOT NULL DEFAULT 0 CHECK(state_entry_seq>=0)) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "workflow_transitions",
+    "tbl_name": "workflow_transitions",
+    "sql": "CREATE TABLE workflow_transitions(\n    transition_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    pack_id TEXT NOT NULL,\n    from_state TEXT NOT NULL,\n    to_state TEXT NOT NULL,\n    revision INTEGER NOT NULL,\n    evidence_block_ids_json TEXT NOT NULL CHECK(json_valid(evidence_block_ids_json)),\n    payload_sha256 TEXT NOT NULL,\n    created_at TEXT NOT NULL, pack_canonical_sha256 TEXT,\n    UNIQUE(project_id, revision)\n) STRICT"
+  },
+  {
+    "type": "table",
+    "name": "workflow_triggers",
+    "tbl_name": "workflow_triggers",
+    "sql": "CREATE TABLE workflow_triggers(\n    trigger_id TEXT PRIMARY KEY,\n    project_id TEXT NOT NULL REFERENCES projects(project_id),\n    trigger_name TEXT NOT NULL,\n    required_action TEXT NOT NULL,\n    state TEXT NOT NULL,\n    source_transition_id TEXT NOT NULL REFERENCES workflow_transitions(transition_id),\n    result_ref TEXT,\n    created_at TEXT NOT NULL,\n    completed_at TEXT\n, error_text TEXT, pack_canonical_sha256 TEXT, action_sha256 TEXT, action_json TEXT CHECK(action_json IS NULL OR json_valid(action_json))) STRICT"
+  },
+  {
+    "type": "trigger",
+    "name": "append_integrity_no_delete",
+    "tbl_name": "append_integrity",
+    "sql": "CREATE TRIGGER append_integrity_no_delete BEFORE DELETE ON append_integrity\nBEGIN SELECT RAISE(ABORT, 'Lattice integrity chain is append-only'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "append_integrity_no_update",
+    "tbl_name": "append_integrity",
+    "sql": "CREATE TRIGGER append_integrity_no_update BEFORE UPDATE ON append_integrity\nBEGIN SELECT RAISE(ABORT, 'Lattice integrity chain is append-only'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_checkpoint_immutable",
+    "tbl_name": "conversation_checkpoints",
+    "sql": "CREATE TRIGGER conversation_checkpoint_immutable BEFORE UPDATE ON conversation_checkpoints\nBEGIN SELECT RAISE(ABORT,'conversation checkpoints are immutable'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_checkpoint_retained",
+    "tbl_name": "conversation_checkpoints",
+    "sql": "CREATE TRIGGER conversation_checkpoint_retained BEFORE DELETE ON conversation_checkpoints\nBEGIN SELECT RAISE(ABORT,'conversation checkpoints are retained'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_completion_bound",
+    "tbl_name": "conversation_rounds",
+    "sql": "CREATE TRIGGER conversation_completion_bound BEFORE UPDATE ON conversation_rounds\nWHEN NEW.state='completed' AND (NEW.accepted_response_id IS NULL OR NEW.checkpoint_id IS NULL\n OR NOT EXISTS (SELECT 1 FROM conversation_checkpoints c WHERE c.checkpoint_id=NEW.checkpoint_id AND c.round_id=NEW.round_id\n   AND json_extract(c.content_json,'$.response_id')=NEW.accepted_response_id\n   AND json_extract(c.content_json,'$.request_sha256')=NEW.request_sha256))\nBEGIN SELECT RAISE(ABORT,'conversation completion requires its matching checkpoint and response'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_execution_immutable",
+    "tbl_name": "conversation_executions",
+    "sql": "CREATE TRIGGER conversation_execution_immutable BEFORE UPDATE ON conversation_executions\nBEGIN SELECT RAISE(ABORT,'conversation executions are immutable'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_execution_retained",
+    "tbl_name": "conversation_executions",
+    "sql": "CREATE TRIGGER conversation_execution_retained BEFORE DELETE ON conversation_executions\nBEGIN SELECT RAISE(ABORT,'conversation executions are retained'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_mutation_immutable",
+    "tbl_name": "conversation_mutations",
+    "sql": "CREATE TRIGGER conversation_mutation_immutable BEFORE UPDATE ON conversation_mutations\nBEGIN SELECT RAISE(ABORT,'conversation mutation receipts are immutable'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_mutation_retained",
+    "tbl_name": "conversation_mutations",
+    "sql": "CREATE TRIGGER conversation_mutation_retained BEFORE DELETE ON conversation_mutations\nBEGIN SELECT RAISE(ABORT,'conversation mutation receipts are retained'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_request_immutable",
+    "tbl_name": "conversation_rounds",
+    "sql": "CREATE TRIGGER conversation_request_immutable BEFORE UPDATE ON conversation_rounds\nWHEN NEW.round_id<>OLD.round_id OR NEW.conversation_id<>OLD.conversation_id OR NEW.ordinal<>OLD.ordinal\n OR NEW.request_json<>OLD.request_json OR NEW.request_sha256<>OLD.request_sha256 OR NEW.admission_revision<>OLD.admission_revision\n OR OLD.state IN ('completed','withdrawn')\nBEGIN SELECT RAISE(ABORT,'conversation requests and terminal rounds are immutable'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_round_retained",
+    "tbl_name": "conversation_rounds",
+    "sql": "CREATE TRIGGER conversation_round_retained BEFORE DELETE ON conversation_rounds\nBEGIN SELECT RAISE(ABORT,'conversation rounds are retained'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "conversation_steering_immutable",
+    "tbl_name": "conversation_steering",
+    "sql": "CREATE TRIGGER conversation_steering_immutable BEFORE UPDATE ON conversation_steering\nWHEN NEW.steering_id<>OLD.steering_id OR NEW.conversation_id<>OLD.conversation_id\n OR NEW.target_round_id<>OLD.target_round_id OR NEW.ordinal<>OLD.ordinal OR NEW.content<>OLD.content\n OR NEW.created_at<>OLD.created_at OR OLD.state IN ('dispatched','superseded')\nBEGIN SELECT RAISE(ABORT,'steering instructions and terminal dispositions are immutable'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "events_append_integrity",
+    "tbl_name": "events",
+    "sql": "CREATE TRIGGER events_append_integrity AFTER INSERT ON events WHEN lattice_replaying()=0\nBEGIN\n    INSERT INTO append_integrity(stream,source_seq,prev_sha256,entry_sha256,created_at)\n    VALUES(\n        'event',\n        NEW.seq,\n        COALESCE((SELECT entry_sha256 FROM append_integrity ORDER BY seq DESC LIMIT 1),'0000000000000000000000000000000000000000000000000000000000000000'),\n        lattice_integrity_hash('event',COALESCE((SELECT entry_sha256 FROM append_integrity ORDER BY seq DESC LIMIT 1),'0000000000000000000000000000000000000000000000000000000000000000'),NEW.seq,NEW.event_id,NEW.project_id,NEW.event_type,NEW.subject_type,NEW.subject_id,NEW.payload_json,NEW.payload_sha256,NEW.occurred_at),\n        lattice_stamp()\n    );\nEND"
+  },
+  {
+    "type": "trigger",
+    "name": "events_no_delete",
+    "tbl_name": "events",
+    "sql": "CREATE TRIGGER events_no_delete BEFORE DELETE ON events\nBEGIN SELECT RAISE(ABORT, 'Loom events are append-only'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "events_no_update",
+    "tbl_name": "events",
+    "sql": "CREATE TRIGGER events_no_update BEFORE UPDATE ON events\nBEGIN SELECT RAISE(ABORT, 'Loom events are append-only'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "historical_execution_imports_no_delete",
+    "tbl_name": "historical_execution_imports",
+    "sql": "CREATE TRIGGER historical_execution_imports_no_delete BEFORE DELETE ON historical_execution_imports\nBEGIN SELECT RAISE(ABORT, 'historical execution imports are immutable receipts'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "historical_execution_imports_no_update",
+    "tbl_name": "historical_execution_imports",
+    "sql": "CREATE TRIGGER historical_execution_imports_no_update BEFORE UPDATE ON historical_execution_imports\nBEGIN SELECT RAISE(ABORT, 'historical execution imports are immutable receipts'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_artifacts_delete",
+    "tbl_name": "artifacts",
+    "sql": "CREATE TRIGGER \"ledger_artifacts_delete\" AFTER DELETE ON \"artifacts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'artifacts','delete',json_object('artifact_id',OLD.\"artifact_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_artifacts_insert",
+    "tbl_name": "artifacts",
+    "sql": "CREATE TRIGGER \"ledger_artifacts_insert\" AFTER INSERT ON \"artifacts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'artifacts','insert',json_object('artifact_id',NEW.\"artifact_id\"),json_object('artifact_id',NEW.\"artifact_id\",'project_id',NEW.\"project_id\",'artifact_kind',NEW.\"artifact_kind\",'generated_json',NEW.\"generated_json\",'content_sha256',NEW.\"content_sha256\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_artifacts_update",
+    "tbl_name": "artifacts",
+    "sql": "CREATE TRIGGER \"ledger_artifacts_update\" AFTER UPDATE ON \"artifacts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'artifacts','update',json_object('artifact_id',NEW.\"artifact_id\"),json_object('artifact_id',NEW.\"artifact_id\",'project_id',NEW.\"project_id\",'artifact_kind',NEW.\"artifact_kind\",'generated_json',NEW.\"generated_json\",'content_sha256',NEW.\"content_sha256\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_attempts_delete",
+    "tbl_name": "attempts",
+    "sql": "CREATE TRIGGER \"ledger_attempts_delete\" AFTER DELETE ON \"attempts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'attempts','delete',json_object('attempt_id',OLD.\"attempt_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_attempts_insert",
+    "tbl_name": "attempts",
+    "sql": "CREATE TRIGGER \"ledger_attempts_insert\" AFTER INSERT ON \"attempts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'attempts','insert',json_object('attempt_id',NEW.\"attempt_id\"),json_object('attempt_id',NEW.\"attempt_id\",'invocation_id',NEW.\"invocation_id\",'attempt_number',NEW.\"attempt_number\",'idempotency_key',NEW.\"idempotency_key\",'state',NEW.\"state\",'owner_boot_id',NEW.\"owner_boot_id\",'lease_id',NEW.\"lease_id\",'journal_path',NEW.\"journal_path\",'output_sha256',NEW.\"output_sha256\",'failure_kind',NEW.\"failure_kind\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'heartbeat_at',NEW.\"heartbeat_at\",'completed_at',NEW.\"completed_at\",'runtime_receipt_json',NEW.\"runtime_receipt_json\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_attempts_update",
+    "tbl_name": "attempts",
+    "sql": "CREATE TRIGGER \"ledger_attempts_update\" AFTER UPDATE ON \"attempts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'attempts','update',json_object('attempt_id',NEW.\"attempt_id\"),json_object('attempt_id',NEW.\"attempt_id\",'invocation_id',NEW.\"invocation_id\",'attempt_number',NEW.\"attempt_number\",'idempotency_key',NEW.\"idempotency_key\",'state',NEW.\"state\",'owner_boot_id',NEW.\"owner_boot_id\",'lease_id',NEW.\"lease_id\",'journal_path',NEW.\"journal_path\",'output_sha256',NEW.\"output_sha256\",'failure_kind',NEW.\"failure_kind\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'heartbeat_at',NEW.\"heartbeat_at\",'completed_at',NEW.\"completed_at\",'runtime_receipt_json',NEW.\"runtime_receipt_json\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_block_status_delete",
+    "tbl_name": "block_status",
+    "sql": "CREATE TRIGGER \"ledger_block_status_delete\" AFTER DELETE ON \"block_status\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'block_status','delete',json_object('block_id',OLD.\"block_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_block_status_insert",
+    "tbl_name": "block_status",
+    "sql": "CREATE TRIGGER \"ledger_block_status_insert\" AFTER INSERT ON \"block_status\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'block_status','insert',json_object('block_id',NEW.\"block_id\"),json_object('block_id',NEW.\"block_id\",'status',NEW.\"status\",'revision',NEW.\"revision\",'event_id',NEW.\"event_id\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_block_status_update",
+    "tbl_name": "block_status",
+    "sql": "CREATE TRIGGER \"ledger_block_status_update\" AFTER UPDATE ON \"block_status\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'block_status','update',json_object('block_id',NEW.\"block_id\"),json_object('block_id',NEW.\"block_id\",'status',NEW.\"status\",'revision',NEW.\"revision\",'event_id',NEW.\"event_id\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_changes_append_integrity",
+    "tbl_name": "ledger_changes",
+    "sql": "CREATE TRIGGER ledger_changes_append_integrity AFTER INSERT ON ledger_changes WHEN lattice_replaying()=0\nBEGIN\n    INSERT INTO append_integrity(stream,source_seq,prev_sha256,entry_sha256,created_at)\n    VALUES(\n        'ledger-change',\n        NEW.seq,\n        COALESCE((SELECT entry_sha256 FROM append_integrity ORDER BY seq DESC LIMIT 1),'0000000000000000000000000000000000000000000000000000000000000000'),\n        lattice_integrity_hash('ledger-change',COALESCE((SELECT entry_sha256 FROM append_integrity ORDER BY seq DESC LIMIT 1),'0000000000000000000000000000000000000000000000000000000000000000'),NEW.seq,NEW.change_id,NEW.table_name,NEW.operation,NEW.primary_key_json,NEW.row_json,NEW.occurred_at),\n        lattice_stamp()\n    );\nEND"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_changes_no_delete",
+    "tbl_name": "ledger_changes",
+    "sql": "CREATE TRIGGER ledger_changes_no_delete BEFORE DELETE ON ledger_changes\nBEGIN SELECT RAISE(ABORT, 'Loom change ledger is append-only'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_changes_no_update",
+    "tbl_name": "ledger_changes",
+    "sql": "CREATE TRIGGER ledger_changes_no_update BEFORE UPDATE ON ledger_changes\nBEGIN SELECT RAISE(ABORT, 'Loom change ledger is append-only'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_context_blocks_delete",
+    "tbl_name": "context_blocks",
+    "sql": "CREATE TRIGGER \"ledger_context_blocks_delete\" AFTER DELETE ON \"context_blocks\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'context_blocks','delete',json_object('block_id',OLD.\"block_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_context_blocks_insert",
+    "tbl_name": "context_blocks",
+    "sql": "CREATE TRIGGER \"ledger_context_blocks_insert\" AFTER INSERT ON \"context_blocks\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'context_blocks','insert',json_object('block_id',NEW.\"block_id\"),json_object('block_id',NEW.\"block_id\",'project_id',NEW.\"project_id\",'semantic_type',NEW.\"semantic_type\",'content_sha256',NEW.\"content_sha256\",'byte_count',NEW.\"byte_count\",'initial_status',NEW.\"initial_status\",'producing_invocation_id',NEW.\"producing_invocation_id\",'source_ref',NEW.\"source_ref\",'source_sha256',NEW.\"source_sha256\",'authority',NEW.\"authority\",'evidence_level',NEW.\"evidence_level\",'sensitivity',NEW.\"sensitivity\",'transformation_json',NEW.\"transformation_json\",'created_at',NEW.\"created_at\",'issuer_kind',NEW.\"issuer_kind\",'issuer_ref',NEW.\"issuer_ref\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_context_blocks_update",
+    "tbl_name": "context_blocks",
+    "sql": "CREATE TRIGGER \"ledger_context_blocks_update\" AFTER UPDATE ON \"context_blocks\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'context_blocks','update',json_object('block_id',NEW.\"block_id\"),json_object('block_id',NEW.\"block_id\",'project_id',NEW.\"project_id\",'semantic_type',NEW.\"semantic_type\",'content_sha256',NEW.\"content_sha256\",'byte_count',NEW.\"byte_count\",'initial_status',NEW.\"initial_status\",'producing_invocation_id',NEW.\"producing_invocation_id\",'source_ref',NEW.\"source_ref\",'source_sha256',NEW.\"source_sha256\",'authority',NEW.\"authority\",'evidence_level',NEW.\"evidence_level\",'sensitivity',NEW.\"sensitivity\",'transformation_json',NEW.\"transformation_json\",'created_at',NEW.\"created_at\",'issuer_kind',NEW.\"issuer_kind\",'issuer_ref',NEW.\"issuer_ref\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_checkpoints_delete",
+    "tbl_name": "conversation_checkpoints",
+    "sql": "CREATE TRIGGER \"ledger_conversation_checkpoints_delete\" AFTER DELETE ON \"conversation_checkpoints\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_checkpoints','delete',json_object('checkpoint_id',OLD.\"checkpoint_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_checkpoints_insert",
+    "tbl_name": "conversation_checkpoints",
+    "sql": "CREATE TRIGGER \"ledger_conversation_checkpoints_insert\" AFTER INSERT ON \"conversation_checkpoints\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_checkpoints','insert',json_object('checkpoint_id',NEW.\"checkpoint_id\"),json_object('checkpoint_id',NEW.\"checkpoint_id\",'round_id',NEW.\"round_id\",'content_json',NEW.\"content_json\",'content_sha256',NEW.\"content_sha256\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_checkpoints_update",
+    "tbl_name": "conversation_checkpoints",
+    "sql": "CREATE TRIGGER \"ledger_conversation_checkpoints_update\" AFTER UPDATE ON \"conversation_checkpoints\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_checkpoints','update',json_object('checkpoint_id',NEW.\"checkpoint_id\"),json_object('checkpoint_id',NEW.\"checkpoint_id\",'round_id',NEW.\"round_id\",'content_json',NEW.\"content_json\",'content_sha256',NEW.\"content_sha256\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_executions_delete",
+    "tbl_name": "conversation_executions",
+    "sql": "CREATE TRIGGER \"ledger_conversation_executions_delete\" AFTER DELETE ON \"conversation_executions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_executions','delete',json_object('execution_id',OLD.\"execution_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_executions_insert",
+    "tbl_name": "conversation_executions",
+    "sql": "CREATE TRIGGER \"ledger_conversation_executions_insert\" AFTER INSERT ON \"conversation_executions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_executions','insert',json_object('execution_id',NEW.\"execution_id\"),json_object('execution_id',NEW.\"execution_id\",'round_id',NEW.\"round_id\",'ordinal',NEW.\"ordinal\",'invocation_id',NEW.\"invocation_id\",'recovery_json',NEW.\"recovery_json\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_executions_update",
+    "tbl_name": "conversation_executions",
+    "sql": "CREATE TRIGGER \"ledger_conversation_executions_update\" AFTER UPDATE ON \"conversation_executions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_executions','update',json_object('execution_id',NEW.\"execution_id\"),json_object('execution_id',NEW.\"execution_id\",'round_id',NEW.\"round_id\",'ordinal',NEW.\"ordinal\",'invocation_id',NEW.\"invocation_id\",'recovery_json',NEW.\"recovery_json\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_import_turns_delete",
+    "tbl_name": "conversation_import_turns",
+    "sql": "CREATE TRIGGER \"ledger_conversation_import_turns_delete\" AFTER DELETE ON \"conversation_import_turns\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_import_turns','delete',json_object('import_id',OLD.\"import_id\",'ordinal',OLD.\"ordinal\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_import_turns_insert",
+    "tbl_name": "conversation_import_turns",
+    "sql": "CREATE TRIGGER \"ledger_conversation_import_turns_insert\" AFTER INSERT ON \"conversation_import_turns\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_import_turns','insert',json_object('import_id',NEW.\"import_id\",'ordinal',NEW.\"ordinal\"),json_object('import_id',NEW.\"import_id\",'ordinal',NEW.\"ordinal\",'prompt_sha256',NEW.\"prompt_sha256\",'response_sha256',NEW.\"response_sha256\",'response_state',NEW.\"response_state\",'draft_id',NEW.\"draft_id\",'invocation_id',NEW.\"invocation_id\",'output_block_id',NEW.\"output_block_id\",'state',NEW.\"state\",'updated_at',NEW.\"updated_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_import_turns_update",
+    "tbl_name": "conversation_import_turns",
+    "sql": "CREATE TRIGGER \"ledger_conversation_import_turns_update\" AFTER UPDATE ON \"conversation_import_turns\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_import_turns','update',json_object('import_id',NEW.\"import_id\",'ordinal',NEW.\"ordinal\"),json_object('import_id',NEW.\"import_id\",'ordinal',NEW.\"ordinal\",'prompt_sha256',NEW.\"prompt_sha256\",'response_sha256',NEW.\"response_sha256\",'response_state',NEW.\"response_state\",'draft_id',NEW.\"draft_id\",'invocation_id',NEW.\"invocation_id\",'output_block_id',NEW.\"output_block_id\",'state',NEW.\"state\",'updated_at',NEW.\"updated_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_imports_delete",
+    "tbl_name": "conversation_imports",
+    "sql": "CREATE TRIGGER \"ledger_conversation_imports_delete\" AFTER DELETE ON \"conversation_imports\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_imports','delete',json_object('import_id',OLD.\"import_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_imports_insert",
+    "tbl_name": "conversation_imports",
+    "sql": "CREATE TRIGGER \"ledger_conversation_imports_insert\" AFTER INSERT ON \"conversation_imports\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_imports','insert',json_object('import_id',NEW.\"import_id\"),json_object('import_id',NEW.\"import_id\",'project_id',NEW.\"project_id\",'conversation_id',NEW.\"conversation_id\",'provider',NEW.\"provider\",'transcript_sha256',NEW.\"transcript_sha256\",'refs_sha256',NEW.\"refs_sha256\",'state',NEW.\"state\",'owner_boot_id',NEW.\"owner_boot_id\",'result_sha256',NEW.\"result_sha256\",'role_session_id',NEW.\"role_session_id\",'proof_limit_block_id',NEW.\"proof_limit_block_id\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'completed_at',NEW.\"completed_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_imports_update",
+    "tbl_name": "conversation_imports",
+    "sql": "CREATE TRIGGER \"ledger_conversation_imports_update\" AFTER UPDATE ON \"conversation_imports\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_imports','update',json_object('import_id',NEW.\"import_id\"),json_object('import_id',NEW.\"import_id\",'project_id',NEW.\"project_id\",'conversation_id',NEW.\"conversation_id\",'provider',NEW.\"provider\",'transcript_sha256',NEW.\"transcript_sha256\",'refs_sha256',NEW.\"refs_sha256\",'state',NEW.\"state\",'owner_boot_id',NEW.\"owner_boot_id\",'result_sha256',NEW.\"result_sha256\",'role_session_id',NEW.\"role_session_id\",'proof_limit_block_id',NEW.\"proof_limit_block_id\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'completed_at',NEW.\"completed_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_mutations_delete",
+    "tbl_name": "conversation_mutations",
+    "sql": "CREATE TRIGGER \"ledger_conversation_mutations_delete\" AFTER DELETE ON \"conversation_mutations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_mutations','delete',json_object('scope',OLD.\"scope\",'idempotency_key',OLD.\"idempotency_key\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_mutations_insert",
+    "tbl_name": "conversation_mutations",
+    "sql": "CREATE TRIGGER \"ledger_conversation_mutations_insert\" AFTER INSERT ON \"conversation_mutations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_mutations','insert',json_object('scope',NEW.\"scope\",'idempotency_key',NEW.\"idempotency_key\"),json_object('scope',NEW.\"scope\",'idempotency_key',NEW.\"idempotency_key\",'request_sha256',NEW.\"request_sha256\",'receipt_json',NEW.\"receipt_json\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_mutations_update",
+    "tbl_name": "conversation_mutations",
+    "sql": "CREATE TRIGGER \"ledger_conversation_mutations_update\" AFTER UPDATE ON \"conversation_mutations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_mutations','update',json_object('scope',NEW.\"scope\",'idempotency_key',NEW.\"idempotency_key\"),json_object('scope',NEW.\"scope\",'idempotency_key',NEW.\"idempotency_key\",'request_sha256',NEW.\"request_sha256\",'receipt_json',NEW.\"receipt_json\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_rounds_delete",
+    "tbl_name": "conversation_rounds",
+    "sql": "CREATE TRIGGER \"ledger_conversation_rounds_delete\" AFTER DELETE ON \"conversation_rounds\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_rounds','delete',json_object('round_id',OLD.\"round_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_rounds_insert",
+    "tbl_name": "conversation_rounds",
+    "sql": "CREATE TRIGGER \"ledger_conversation_rounds_insert\" AFTER INSERT ON \"conversation_rounds\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_rounds','insert',json_object('round_id',NEW.\"round_id\"),json_object('round_id',NEW.\"round_id\",'conversation_id',NEW.\"conversation_id\",'ordinal',NEW.\"ordinal\",'request_json',NEW.\"request_json\",'request_sha256',NEW.\"request_sha256\",'admission_revision',NEW.\"admission_revision\",'state',NEW.\"state\",'accepted_response_id',NEW.\"accepted_response_id\",'checkpoint_id',NEW.\"checkpoint_id\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_rounds_update",
+    "tbl_name": "conversation_rounds",
+    "sql": "CREATE TRIGGER \"ledger_conversation_rounds_update\" AFTER UPDATE ON \"conversation_rounds\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_rounds','update',json_object('round_id',NEW.\"round_id\"),json_object('round_id',NEW.\"round_id\",'conversation_id',NEW.\"conversation_id\",'ordinal',NEW.\"ordinal\",'request_json',NEW.\"request_json\",'request_sha256',NEW.\"request_sha256\",'admission_revision',NEW.\"admission_revision\",'state',NEW.\"state\",'accepted_response_id',NEW.\"accepted_response_id\",'checkpoint_id',NEW.\"checkpoint_id\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_steering_delete",
+    "tbl_name": "conversation_steering",
+    "sql": "CREATE TRIGGER \"ledger_conversation_steering_delete\" AFTER DELETE ON \"conversation_steering\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_steering','delete',json_object('steering_id',OLD.\"steering_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_steering_insert",
+    "tbl_name": "conversation_steering",
+    "sql": "CREATE TRIGGER \"ledger_conversation_steering_insert\" AFTER INSERT ON \"conversation_steering\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_steering','insert',json_object('steering_id',NEW.\"steering_id\"),json_object('steering_id',NEW.\"steering_id\",'conversation_id',NEW.\"conversation_id\",'target_round_id',NEW.\"target_round_id\",'ordinal',NEW.\"ordinal\",'content',NEW.\"content\",'state',NEW.\"state\",'resulting_round_id',NEW.\"resulting_round_id\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversation_steering_update",
+    "tbl_name": "conversation_steering",
+    "sql": "CREATE TRIGGER \"ledger_conversation_steering_update\" AFTER UPDATE ON \"conversation_steering\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversation_steering','update',json_object('steering_id',NEW.\"steering_id\"),json_object('steering_id',NEW.\"steering_id\",'conversation_id',NEW.\"conversation_id\",'target_round_id',NEW.\"target_round_id\",'ordinal',NEW.\"ordinal\",'content',NEW.\"content\",'state',NEW.\"state\",'resulting_round_id',NEW.\"resulting_round_id\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversations_delete",
+    "tbl_name": "conversations",
+    "sql": "CREATE TRIGGER \"ledger_conversations_delete\" AFTER DELETE ON \"conversations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversations','delete',json_object('conversation_id',OLD.\"conversation_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversations_insert",
+    "tbl_name": "conversations",
+    "sql": "CREATE TRIGGER \"ledger_conversations_insert\" AFTER INSERT ON \"conversations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversations','insert',json_object('conversation_id',NEW.\"conversation_id\"),json_object('conversation_id',NEW.\"conversation_id\",'project_id',NEW.\"project_id\",'title',NEW.\"title\",'owning_task_ref',NEW.\"owning_task_ref\",'parent_conversation_id',NEW.\"parent_conversation_id\",'anchor_json',NEW.\"anchor_json\",'revision',NEW.\"revision\",'route_json',NEW.\"route_json\",'recovery_policy',NEW.\"recovery_policy\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_conversations_update",
+    "tbl_name": "conversations",
+    "sql": "CREATE TRIGGER \"ledger_conversations_update\" AFTER UPDATE ON \"conversations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'conversations','update',json_object('conversation_id',NEW.\"conversation_id\"),json_object('conversation_id',NEW.\"conversation_id\",'project_id',NEW.\"project_id\",'title',NEW.\"title\",'owning_task_ref',NEW.\"owning_task_ref\",'parent_conversation_id',NEW.\"parent_conversation_id\",'anchor_json',NEW.\"anchor_json\",'revision',NEW.\"revision\",'route_json',NEW.\"route_json\",'recovery_policy',NEW.\"recovery_policy\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_drafts_delete",
+    "tbl_name": "drafts",
+    "sql": "CREATE TRIGGER \"ledger_drafts_delete\" AFTER DELETE ON \"drafts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'drafts','delete',json_object('draft_id',OLD.\"draft_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_drafts_insert",
+    "tbl_name": "drafts",
+    "sql": "CREATE TRIGGER \"ledger_drafts_insert\" AFTER INSERT ON \"drafts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'drafts','insert',json_object('draft_id',NEW.\"draft_id\"),json_object('draft_id',NEW.\"draft_id\",'project_id',NEW.\"project_id\",'actor_kind',NEW.\"actor_kind\",'role_session_id',NEW.\"role_session_id\",'prompt_block_id',NEW.\"prompt_block_id\",'route_json',NEW.\"route_json\",'selections_json',NEW.\"selections_json\",'parents_json',NEW.\"parents_json\",'relation',NEW.\"relation\",'context_mode',NEW.\"context_mode\",'response_schema_json',NEW.\"response_schema_json\",'revision',NEW.\"revision\",'state',NEW.\"state\",'invocation_id',NEW.\"invocation_id\",'created_at',NEW.\"created_at\",'updated_at',NEW.\"updated_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_drafts_update",
+    "tbl_name": "drafts",
+    "sql": "CREATE TRIGGER \"ledger_drafts_update\" AFTER UPDATE ON \"drafts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'drafts','update',json_object('draft_id',NEW.\"draft_id\"),json_object('draft_id',NEW.\"draft_id\",'project_id',NEW.\"project_id\",'actor_kind',NEW.\"actor_kind\",'role_session_id',NEW.\"role_session_id\",'prompt_block_id',NEW.\"prompt_block_id\",'route_json',NEW.\"route_json\",'selections_json',NEW.\"selections_json\",'parents_json',NEW.\"parents_json\",'relation',NEW.\"relation\",'context_mode',NEW.\"context_mode\",'response_schema_json',NEW.\"response_schema_json\",'revision',NEW.\"revision\",'state',NEW.\"state\",'invocation_id',NEW.\"invocation_id\",'created_at',NEW.\"created_at\",'updated_at',NEW.\"updated_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_edges_delete",
+    "tbl_name": "edges",
+    "sql": "CREATE TRIGGER \"ledger_edges_delete\" AFTER DELETE ON \"edges\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'edges','delete',json_object('edge_id',OLD.\"edge_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_edges_insert",
+    "tbl_name": "edges",
+    "sql": "CREATE TRIGGER \"ledger_edges_insert\" AFTER INSERT ON \"edges\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'edges','insert',json_object('edge_id',NEW.\"edge_id\"),json_object('edge_id',NEW.\"edge_id\",'project_id',NEW.\"project_id\",'relation',NEW.\"relation\",'source_type',NEW.\"source_type\",'source_id',NEW.\"source_id\",'source_revision',NEW.\"source_revision\",'target_type',NEW.\"target_type\",'target_id',NEW.\"target_id\",'target_revision',NEW.\"target_revision\",'metadata_json',NEW.\"metadata_json\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_edges_update",
+    "tbl_name": "edges",
+    "sql": "CREATE TRIGGER \"ledger_edges_update\" AFTER UPDATE ON \"edges\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'edges','update',json_object('edge_id',NEW.\"edge_id\"),json_object('edge_id',NEW.\"edge_id\",'project_id',NEW.\"project_id\",'relation',NEW.\"relation\",'source_type',NEW.\"source_type\",'source_id',NEW.\"source_id\",'source_revision',NEW.\"source_revision\",'target_type',NEW.\"target_type\",'target_id',NEW.\"target_id\",'target_revision',NEW.\"target_revision\",'metadata_json',NEW.\"metadata_json\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_external_operations_delete",
+    "tbl_name": "external_operations",
+    "sql": "CREATE TRIGGER \"ledger_external_operations_delete\" AFTER DELETE ON \"external_operations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'external_operations','delete',json_object('external_project_key',OLD.\"external_project_key\",'operation_key',OLD.\"operation_key\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_external_operations_insert",
+    "tbl_name": "external_operations",
+    "sql": "CREATE TRIGGER \"ledger_external_operations_insert\" AFTER INSERT ON \"external_operations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'external_operations','insert',json_object('external_project_key',NEW.\"external_project_key\",'operation_key',NEW.\"operation_key\"),json_object('external_project_key',NEW.\"external_project_key\",'operation_key',NEW.\"operation_key\",'idempotency_key',NEW.\"idempotency_key\",'request_sha256',NEW.\"request_sha256\",'request_json',NEW.\"request_json\",'actor',NEW.\"actor\",'workflow_role',NEW.\"workflow_role\",'state',NEW.\"state\",'invocation_id',NEW.\"invocation_id\",'created_at',NEW.\"created_at\",'updated_at',NEW.\"updated_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_external_operations_update",
+    "tbl_name": "external_operations",
+    "sql": "CREATE TRIGGER \"ledger_external_operations_update\" AFTER UPDATE ON \"external_operations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'external_operations','update',json_object('external_project_key',NEW.\"external_project_key\",'operation_key',NEW.\"operation_key\"),json_object('external_project_key',NEW.\"external_project_key\",'operation_key',NEW.\"operation_key\",'idempotency_key',NEW.\"idempotency_key\",'request_sha256',NEW.\"request_sha256\",'request_json',NEW.\"request_json\",'actor',NEW.\"actor\",'workflow_role',NEW.\"workflow_role\",'state',NEW.\"state\",'invocation_id',NEW.\"invocation_id\",'created_at',NEW.\"created_at\",'updated_at',NEW.\"updated_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_external_projects_delete",
+    "tbl_name": "external_projects",
+    "sql": "CREATE TRIGGER \"ledger_external_projects_delete\" AFTER DELETE ON \"external_projects\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'external_projects','delete',json_object('external_project_key',OLD.\"external_project_key\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_external_projects_insert",
+    "tbl_name": "external_projects",
+    "sql": "CREATE TRIGGER \"ledger_external_projects_insert\" AFTER INSERT ON \"external_projects\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'external_projects','insert',json_object('external_project_key',NEW.\"external_project_key\"),json_object('external_project_key',NEW.\"external_project_key\",'project_id',NEW.\"project_id\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_external_projects_update",
+    "tbl_name": "external_projects",
+    "sql": "CREATE TRIGGER \"ledger_external_projects_update\" AFTER UPDATE ON \"external_projects\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'external_projects','update',json_object('external_project_key',NEW.\"external_project_key\"),json_object('external_project_key',NEW.\"external_project_key\",'project_id',NEW.\"project_id\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_historical_execution_imports_delete",
+    "tbl_name": "historical_execution_imports",
+    "sql": "CREATE TRIGGER \"ledger_historical_execution_imports_delete\" AFTER DELETE ON \"historical_execution_imports\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'historical_execution_imports','delete',json_object('import_id',OLD.\"import_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_historical_execution_imports_insert",
+    "tbl_name": "historical_execution_imports",
+    "sql": "CREATE TRIGGER \"ledger_historical_execution_imports_insert\" AFTER INSERT ON \"historical_execution_imports\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'historical_execution_imports','insert',json_object('import_id',NEW.\"import_id\"),json_object('import_id',NEW.\"import_id\",'external_project_key',NEW.\"external_project_key\",'project_id',NEW.\"project_id\",'operation_key',NEW.\"operation_key\",'source_ref',NEW.\"source_ref\",'source_census_sha256',NEW.\"source_census_sha256\",'census_json',NEW.\"census_json\",'request_sha256',NEW.\"request_sha256\",'provider',NEW.\"provider\",'model',NEW.\"model\",'original_invocation_id',NEW.\"original_invocation_id\",'terminal_state',NEW.\"terminal_state\",'imported_at',NEW.\"imported_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_historical_execution_imports_update",
+    "tbl_name": "historical_execution_imports",
+    "sql": "CREATE TRIGGER \"ledger_historical_execution_imports_update\" AFTER UPDATE ON \"historical_execution_imports\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'historical_execution_imports','update',json_object('import_id',NEW.\"import_id\"),json_object('import_id',NEW.\"import_id\",'external_project_key',NEW.\"external_project_key\",'project_id',NEW.\"project_id\",'operation_key',NEW.\"operation_key\",'source_ref',NEW.\"source_ref\",'source_census_sha256',NEW.\"source_census_sha256\",'census_json',NEW.\"census_json\",'request_sha256',NEW.\"request_sha256\",'provider',NEW.\"provider\",'model',NEW.\"model\",'original_invocation_id',NEW.\"original_invocation_id\",'terminal_state',NEW.\"terminal_state\",'imported_at',NEW.\"imported_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocation_batch_members_delete",
+    "tbl_name": "invocation_batch_members",
+    "sql": "CREATE TRIGGER \"ledger_invocation_batch_members_delete\" AFTER DELETE ON \"invocation_batch_members\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocation_batch_members','delete',json_object('batch_id',OLD.\"batch_id\",'ordinal',OLD.\"ordinal\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocation_batch_members_insert",
+    "tbl_name": "invocation_batch_members",
+    "sql": "CREATE TRIGGER \"ledger_invocation_batch_members_insert\" AFTER INSERT ON \"invocation_batch_members\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocation_batch_members','insert',json_object('batch_id',NEW.\"batch_id\",'ordinal',NEW.\"ordinal\"),json_object('batch_id',NEW.\"batch_id\",'ordinal',NEW.\"ordinal\",'spec_id',NEW.\"spec_id\",'assembly_sha256',NEW.\"assembly_sha256\",'invocation_id',NEW.\"invocation_id\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocation_batch_members_update",
+    "tbl_name": "invocation_batch_members",
+    "sql": "CREATE TRIGGER \"ledger_invocation_batch_members_update\" AFTER UPDATE ON \"invocation_batch_members\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocation_batch_members','update',json_object('batch_id',NEW.\"batch_id\",'ordinal',NEW.\"ordinal\"),json_object('batch_id',NEW.\"batch_id\",'ordinal',NEW.\"ordinal\",'spec_id',NEW.\"spec_id\",'assembly_sha256',NEW.\"assembly_sha256\",'invocation_id',NEW.\"invocation_id\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocation_batches_delete",
+    "tbl_name": "invocation_batches",
+    "sql": "CREATE TRIGGER \"ledger_invocation_batches_delete\" AFTER DELETE ON \"invocation_batches\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocation_batches','delete',json_object('batch_id',OLD.\"batch_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocation_batches_insert",
+    "tbl_name": "invocation_batches",
+    "sql": "CREATE TRIGGER \"ledger_invocation_batches_insert\" AFTER INSERT ON \"invocation_batches\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocation_batches','insert',json_object('batch_id',NEW.\"batch_id\"),json_object('batch_id',NEW.\"batch_id\",'project_id',NEW.\"project_id\",'idempotency_key',NEW.\"idempotency_key\",'request_sha256',NEW.\"request_sha256\",'preview_sha256',NEW.\"preview_sha256\",'receipt_json',NEW.\"receipt_json\",'receipt_sha256',NEW.\"receipt_sha256\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocation_batches_update",
+    "tbl_name": "invocation_batches",
+    "sql": "CREATE TRIGGER \"ledger_invocation_batches_update\" AFTER UPDATE ON \"invocation_batches\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocation_batches','update',json_object('batch_id',NEW.\"batch_id\"),json_object('batch_id',NEW.\"batch_id\",'project_id',NEW.\"project_id\",'idempotency_key',NEW.\"idempotency_key\",'request_sha256',NEW.\"request_sha256\",'preview_sha256',NEW.\"preview_sha256\",'receipt_json',NEW.\"receipt_json\",'receipt_sha256',NEW.\"receipt_sha256\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocations_delete",
+    "tbl_name": "invocations",
+    "sql": "CREATE TRIGGER \"ledger_invocations_delete\" AFTER DELETE ON \"invocations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocations','delete',json_object('invocation_id',OLD.\"invocation_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocations_insert",
+    "tbl_name": "invocations",
+    "sql": "CREATE TRIGGER \"ledger_invocations_insert\" AFTER INSERT ON \"invocations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocations','insert',json_object('invocation_id',NEW.\"invocation_id\"),json_object('invocation_id',NEW.\"invocation_id\",'project_id',NEW.\"project_id\",'actor_kind',NEW.\"actor_kind\",'role_session_id',NEW.\"role_session_id\",'draft_id',NEW.\"draft_id\",'manifest_artifact_id',NEW.\"manifest_artifact_id\",'manifest_sha256',NEW.\"manifest_sha256\",'manifest_json',NEW.\"manifest_json\",'compiled_prompt_sha256',NEW.\"compiled_prompt_sha256\",'route_json',NEW.\"route_json\",'response_schema_json',NEW.\"response_schema_json\",'state',NEW.\"state\",'output_block_id',NEW.\"output_block_id\",'terminal_kind',NEW.\"terminal_kind\",'created_at',NEW.\"created_at\",'completed_at',NEW.\"completed_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_invocations_update",
+    "tbl_name": "invocations",
+    "sql": "CREATE TRIGGER \"ledger_invocations_update\" AFTER UPDATE ON \"invocations\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'invocations','update',json_object('invocation_id',NEW.\"invocation_id\"),json_object('invocation_id',NEW.\"invocation_id\",'project_id',NEW.\"project_id\",'actor_kind',NEW.\"actor_kind\",'role_session_id',NEW.\"role_session_id\",'draft_id',NEW.\"draft_id\",'manifest_artifact_id',NEW.\"manifest_artifact_id\",'manifest_sha256',NEW.\"manifest_sha256\",'manifest_json',NEW.\"manifest_json\",'compiled_prompt_sha256',NEW.\"compiled_prompt_sha256\",'route_json',NEW.\"route_json\",'response_schema_json',NEW.\"response_schema_json\",'state',NEW.\"state\",'output_block_id',NEW.\"output_block_id\",'terminal_kind',NEW.\"terminal_kind\",'created_at',NEW.\"created_at\",'completed_at',NEW.\"completed_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_leases_delete",
+    "tbl_name": "leases",
+    "sql": "CREATE TRIGGER \"ledger_leases_delete\" AFTER DELETE ON \"leases\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'leases','delete',json_object('lease_id',OLD.\"lease_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_leases_insert",
+    "tbl_name": "leases",
+    "sql": "CREATE TRIGGER \"ledger_leases_insert\" AFTER INSERT ON \"leases\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'leases','insert',json_object('lease_id',NEW.\"lease_id\"),json_object('lease_id',NEW.\"lease_id\",'invocation_id',NEW.\"invocation_id\",'attempt_id',NEW.\"attempt_id\",'owner_boot_id',NEW.\"owner_boot_id\",'state',NEW.\"state\",'acquired_at',NEW.\"acquired_at\",'expires_at',NEW.\"expires_at\",'released_at',NEW.\"released_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_leases_update",
+    "tbl_name": "leases",
+    "sql": "CREATE TRIGGER \"ledger_leases_update\" AFTER UPDATE ON \"leases\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'leases','update',json_object('lease_id',NEW.\"lease_id\"),json_object('lease_id',NEW.\"lease_id\",'invocation_id',NEW.\"invocation_id\",'attempt_id',NEW.\"attempt_id\",'owner_boot_id',NEW.\"owner_boot_id\",'state',NEW.\"state\",'acquired_at',NEW.\"acquired_at\",'expires_at',NEW.\"expires_at\",'released_at',NEW.\"released_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_native_session_leases_delete",
+    "tbl_name": "native_session_leases",
+    "sql": "CREATE TRIGGER \"ledger_native_session_leases_delete\" AFTER DELETE ON \"native_session_leases\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'native_session_leases','delete',json_object('native_session_lease_id',OLD.\"native_session_lease_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_native_session_leases_insert",
+    "tbl_name": "native_session_leases",
+    "sql": "CREATE TRIGGER \"ledger_native_session_leases_insert\" AFTER INSERT ON \"native_session_leases\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'native_session_leases','insert',json_object('native_session_lease_id',NEW.\"native_session_lease_id\"),json_object('native_session_lease_id',NEW.\"native_session_lease_id\",'provider',NEW.\"provider\",'native_session_id',NEW.\"native_session_id\",'invocation_id',NEW.\"invocation_id\",'attempt_id',NEW.\"attempt_id\",'owner_boot_id',NEW.\"owner_boot_id\",'state',NEW.\"state\",'acquired_at',NEW.\"acquired_at\",'expires_at',NEW.\"expires_at\",'released_at',NEW.\"released_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_native_session_leases_update",
+    "tbl_name": "native_session_leases",
+    "sql": "CREATE TRIGGER \"ledger_native_session_leases_update\" AFTER UPDATE ON \"native_session_leases\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'native_session_leases','update',json_object('native_session_lease_id',NEW.\"native_session_lease_id\"),json_object('native_session_lease_id',NEW.\"native_session_lease_id\",'provider',NEW.\"provider\",'native_session_id',NEW.\"native_session_id\",'invocation_id',NEW.\"invocation_id\",'attempt_id',NEW.\"attempt_id\",'owner_boot_id',NEW.\"owner_boot_id\",'state',NEW.\"state\",'acquired_at',NEW.\"acquired_at\",'expires_at',NEW.\"expires_at\",'released_at',NEW.\"released_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_project_context_defaults_delete",
+    "tbl_name": "project_context_defaults",
+    "sql": "CREATE TRIGGER \"ledger_project_context_defaults_delete\" AFTER DELETE ON \"project_context_defaults\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'project_context_defaults','delete',json_object('project_id',OLD.\"project_id\",'block_id',OLD.\"block_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_project_context_defaults_insert",
+    "tbl_name": "project_context_defaults",
+    "sql": "CREATE TRIGGER \"ledger_project_context_defaults_insert\" AFTER INSERT ON \"project_context_defaults\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'project_context_defaults','insert',json_object('project_id',NEW.\"project_id\",'block_id',NEW.\"block_id\"),json_object('project_id',NEW.\"project_id\",'block_id',NEW.\"block_id\",'module_id',NEW.\"module_id\",'mode',NEW.\"mode\",'active',NEW.\"active\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_project_context_defaults_update",
+    "tbl_name": "project_context_defaults",
+    "sql": "CREATE TRIGGER \"ledger_project_context_defaults_update\" AFTER UPDATE ON \"project_context_defaults\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'project_context_defaults','update',json_object('project_id',NEW.\"project_id\",'block_id',NEW.\"block_id\"),json_object('project_id',NEW.\"project_id\",'block_id',NEW.\"block_id\",'module_id',NEW.\"module_id\",'mode',NEW.\"mode\",'active',NEW.\"active\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_projects_delete",
+    "tbl_name": "projects",
+    "sql": "CREATE TRIGGER \"ledger_projects_delete\" AFTER DELETE ON \"projects\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'projects','delete',json_object('project_id',OLD.\"project_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_projects_insert",
+    "tbl_name": "projects",
+    "sql": "CREATE TRIGGER \"ledger_projects_insert\" AFTER INSERT ON \"projects\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'projects','insert',json_object('project_id',NEW.\"project_id\"),json_object('project_id',NEW.\"project_id\",'title',NEW.\"title\",'purpose',NEW.\"purpose\",'workflow_pack',NEW.\"workflow_pack\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_projects_update",
+    "tbl_name": "projects",
+    "sql": "CREATE TRIGGER \"ledger_projects_update\" AFTER UPDATE ON \"projects\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'projects','update',json_object('project_id',NEW.\"project_id\"),json_object('project_id',NEW.\"project_id\",'title',NEW.\"title\",'purpose',NEW.\"purpose\",'workflow_pack',NEW.\"workflow_pack\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_provider_profiles_delete",
+    "tbl_name": "provider_profiles",
+    "sql": "CREATE TRIGGER \"ledger_provider_profiles_delete\" AFTER DELETE ON \"provider_profiles\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'provider_profiles','delete',json_object('profile_id',OLD.\"profile_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_provider_profiles_insert",
+    "tbl_name": "provider_profiles",
+    "sql": "CREATE TRIGGER \"ledger_provider_profiles_insert\" AFTER INSERT ON \"provider_profiles\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'provider_profiles','insert',json_object('profile_id',NEW.\"profile_id\"),json_object('profile_id',NEW.\"profile_id\",'provider_code',NEW.\"provider_code\",'harness',NEW.\"harness\",'model_code',NEW.\"model_code\",'definition_json',NEW.\"definition_json\",'definition_sha256',NEW.\"definition_sha256\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_provider_profiles_update",
+    "tbl_name": "provider_profiles",
+    "sql": "CREATE TRIGGER \"ledger_provider_profiles_update\" AFTER UPDATE ON \"provider_profiles\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'provider_profiles','update',json_object('profile_id',NEW.\"profile_id\"),json_object('profile_id',NEW.\"profile_id\",'provider_code',NEW.\"provider_code\",'harness',NEW.\"harness\",'model_code',NEW.\"model_code\",'definition_json',NEW.\"definition_json\",'definition_sha256',NEW.\"definition_sha256\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_provider_qualifications_delete",
+    "tbl_name": "provider_qualifications",
+    "sql": "CREATE TRIGGER \"ledger_provider_qualifications_delete\" AFTER DELETE ON \"provider_qualifications\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'provider_qualifications','delete',json_object('qualification_id',OLD.\"qualification_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_provider_qualifications_insert",
+    "tbl_name": "provider_qualifications",
+    "sql": "CREATE TRIGGER \"ledger_provider_qualifications_insert\" AFTER INSERT ON \"provider_qualifications\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'provider_qualifications','insert',json_object('qualification_id',NEW.\"qualification_id\"),json_object('qualification_id',NEW.\"qualification_id\",'profile_id',NEW.\"profile_id\",'binary_sha256',NEW.\"binary_sha256\",'receipt_json',NEW.\"receipt_json\",'receipt_sha256',NEW.\"receipt_sha256\",'state',NEW.\"state\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_provider_qualifications_update",
+    "tbl_name": "provider_qualifications",
+    "sql": "CREATE TRIGGER \"ledger_provider_qualifications_update\" AFTER UPDATE ON \"provider_qualifications\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'provider_qualifications','update',json_object('qualification_id',NEW.\"qualification_id\"),json_object('qualification_id',NEW.\"qualification_id\",'profile_id',NEW.\"profile_id\",'binary_sha256',NEW.\"binary_sha256\",'receipt_json',NEW.\"receipt_json\",'receipt_sha256',NEW.\"receipt_sha256\",'state',NEW.\"state\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_role_context_defaults_delete",
+    "tbl_name": "role_context_defaults",
+    "sql": "CREATE TRIGGER \"ledger_role_context_defaults_delete\" AFTER DELETE ON \"role_context_defaults\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'role_context_defaults','delete',json_object('role_id',OLD.\"role_id\",'block_id',OLD.\"block_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_role_context_defaults_insert",
+    "tbl_name": "role_context_defaults",
+    "sql": "CREATE TRIGGER \"ledger_role_context_defaults_insert\" AFTER INSERT ON \"role_context_defaults\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'role_context_defaults','insert',json_object('role_id',NEW.\"role_id\",'block_id',NEW.\"block_id\"),json_object('role_id',NEW.\"role_id\",'block_id',NEW.\"block_id\",'module_id',NEW.\"module_id\",'mode',NEW.\"mode\",'active',NEW.\"active\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_role_context_defaults_update",
+    "tbl_name": "role_context_defaults",
+    "sql": "CREATE TRIGGER \"ledger_role_context_defaults_update\" AFTER UPDATE ON \"role_context_defaults\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'role_context_defaults','update',json_object('role_id',NEW.\"role_id\",'block_id',NEW.\"block_id\"),json_object('role_id',NEW.\"role_id\",'block_id',NEW.\"block_id\",'module_id',NEW.\"module_id\",'mode',NEW.\"mode\",'active',NEW.\"active\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_role_sessions_delete",
+    "tbl_name": "role_sessions",
+    "sql": "CREATE TRIGGER \"ledger_role_sessions_delete\" AFTER DELETE ON \"role_sessions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'role_sessions','delete',json_object('role_session_id',OLD.\"role_session_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_role_sessions_insert",
+    "tbl_name": "role_sessions",
+    "sql": "CREATE TRIGGER \"ledger_role_sessions_insert\" AFTER INSERT ON \"role_sessions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'role_sessions','insert',json_object('role_session_id',NEW.\"role_session_id\"),json_object('role_session_id',NEW.\"role_session_id\",'project_id',NEW.\"project_id\",'role_id',NEW.\"role_id\",'label',NEW.\"label\",'route_revision',NEW.\"route_revision\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_role_sessions_update",
+    "tbl_name": "role_sessions",
+    "sql": "CREATE TRIGGER \"ledger_role_sessions_update\" AFTER UPDATE ON \"role_sessions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'role_sessions','update',json_object('role_session_id',NEW.\"role_session_id\"),json_object('role_session_id',NEW.\"role_session_id\",'project_id',NEW.\"project_id\",'role_id',NEW.\"role_id\",'label',NEW.\"label\",'route_revision',NEW.\"route_revision\",'created_at',NEW.\"created_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_roles_delete",
+    "tbl_name": "roles",
+    "sql": "CREATE TRIGGER \"ledger_roles_delete\" AFTER DELETE ON \"roles\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'roles','delete',json_object('role_id',OLD.\"role_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_roles_insert",
+    "tbl_name": "roles",
+    "sql": "CREATE TRIGGER \"ledger_roles_insert\" AFTER INSERT ON \"roles\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'roles','insert',json_object('role_id',NEW.\"role_id\"),json_object('role_id',NEW.\"role_id\",'project_id',NEW.\"project_id\",'name',NEW.\"name\",'instructions_block_id',NEW.\"instructions_block_id\",'incentives_json',NEW.\"incentives_json\",'authority_limits_json',NEW.\"authority_limits_json\",'created_at',NEW.\"created_at\",'workflow_role_key',NEW.\"workflow_role_key\",'route_policy_json',NEW.\"route_policy_json\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_roles_update",
+    "tbl_name": "roles",
+    "sql": "CREATE TRIGGER \"ledger_roles_update\" AFTER UPDATE ON \"roles\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'roles','update',json_object('role_id',NEW.\"role_id\"),json_object('role_id',NEW.\"role_id\",'project_id',NEW.\"project_id\",'name',NEW.\"name\",'instructions_block_id',NEW.\"instructions_block_id\",'incentives_json',NEW.\"incentives_json\",'authority_limits_json',NEW.\"authority_limits_json\",'created_at',NEW.\"created_at\",'workflow_role_key',NEW.\"workflow_role_key\",'route_policy_json',NEW.\"route_policy_json\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_artifacts_delete",
+    "tbl_name": "run_artifacts",
+    "sql": "CREATE TRIGGER \"ledger_run_artifacts_delete\" AFTER DELETE ON \"run_artifacts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_artifacts','delete',json_object('artifact_id',OLD.\"artifact_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_artifacts_insert",
+    "tbl_name": "run_artifacts",
+    "sql": "CREATE TRIGGER \"ledger_run_artifacts_insert\" AFTER INSERT ON \"run_artifacts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_artifacts','insert',json_object('artifact_id',NEW.\"artifact_id\"),json_object('artifact_id',NEW.\"artifact_id\",'run_id',NEW.\"run_id\",'attempt_id',NEW.\"attempt_id\",'unit_key',NEW.\"unit_key\",'artifact_key',NEW.\"artifact_key\",'record_sha256',NEW.\"record_sha256\",'record_json',NEW.\"record_json\",'name',NEW.\"name\",'artifact_class',NEW.\"artifact_class\",'sensitive',NEW.\"sensitive\",'media_type',NEW.\"media_type\",'byte_count',NEW.\"byte_count\",'content_sha256',NEW.\"content_sha256\",'storage_locator',NEW.\"storage_locator\",'regeneration_json',NEW.\"regeneration_json\",'state',NEW.\"state\",'created_at',NEW.\"created_at\",'removed_at',NEW.\"removed_at\",'removal_reason',NEW.\"removal_reason\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_artifacts_update",
+    "tbl_name": "run_artifacts",
+    "sql": "CREATE TRIGGER \"ledger_run_artifacts_update\" AFTER UPDATE ON \"run_artifacts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_artifacts','update',json_object('artifact_id',NEW.\"artifact_id\"),json_object('artifact_id',NEW.\"artifact_id\",'run_id',NEW.\"run_id\",'attempt_id',NEW.\"attempt_id\",'unit_key',NEW.\"unit_key\",'artifact_key',NEW.\"artifact_key\",'record_sha256',NEW.\"record_sha256\",'record_json',NEW.\"record_json\",'name',NEW.\"name\",'artifact_class',NEW.\"artifact_class\",'sensitive',NEW.\"sensitive\",'media_type',NEW.\"media_type\",'byte_count',NEW.\"byte_count\",'content_sha256',NEW.\"content_sha256\",'storage_locator',NEW.\"storage_locator\",'regeneration_json',NEW.\"regeneration_json\",'state',NEW.\"state\",'created_at',NEW.\"created_at\",'removed_at',NEW.\"removed_at\",'removal_reason',NEW.\"removal_reason\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_attempts_delete",
+    "tbl_name": "run_attempts",
+    "sql": "CREATE TRIGGER \"ledger_run_attempts_delete\" AFTER DELETE ON \"run_attempts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_attempts','delete',json_object('attempt_id',OLD.\"attempt_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_attempts_insert",
+    "tbl_name": "run_attempts",
+    "sql": "CREATE TRIGGER \"ledger_run_attempts_insert\" AFTER INSERT ON \"run_attempts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_attempts','insert',json_object('attempt_id',NEW.\"attempt_id\"),json_object('attempt_id',NEW.\"attempt_id\",'run_id',NEW.\"run_id\",'attempt_number',NEW.\"attempt_number\",'idempotency_key',NEW.\"idempotency_key\",'request_sha256',NEW.\"request_sha256\",'request_json',NEW.\"request_json\",'state',NEW.\"state\",'owner_boot_id',NEW.\"owner_boot_id\",'executor_binding_json',NEW.\"executor_binding_json\",'process_identity_json',NEW.\"process_identity_json\",'resumed_from_attempt_id',NEW.\"resumed_from_attempt_id\",'checkpoint_artifact_id',NEW.\"checkpoint_artifact_id\",'failure_kind',NEW.\"failure_kind\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'completed_at',NEW.\"completed_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_attempts_update",
+    "tbl_name": "run_attempts",
+    "sql": "CREATE TRIGGER \"ledger_run_attempts_update\" AFTER UPDATE ON \"run_attempts\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_attempts','update',json_object('attempt_id',NEW.\"attempt_id\"),json_object('attempt_id',NEW.\"attempt_id\",'run_id',NEW.\"run_id\",'attempt_number',NEW.\"attempt_number\",'idempotency_key',NEW.\"idempotency_key\",'request_sha256',NEW.\"request_sha256\",'request_json',NEW.\"request_json\",'state',NEW.\"state\",'owner_boot_id',NEW.\"owner_boot_id\",'executor_binding_json',NEW.\"executor_binding_json\",'process_identity_json',NEW.\"process_identity_json\",'resumed_from_attempt_id',NEW.\"resumed_from_attempt_id\",'checkpoint_artifact_id',NEW.\"checkpoint_artifact_id\",'failure_kind',NEW.\"failure_kind\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'completed_at',NEW.\"completed_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_units_delete",
+    "tbl_name": "run_units",
+    "sql": "CREATE TRIGGER \"ledger_run_units_delete\" AFTER DELETE ON \"run_units\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_units','delete',json_object('run_id',OLD.\"run_id\",'unit_key',OLD.\"unit_key\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_units_insert",
+    "tbl_name": "run_units",
+    "sql": "CREATE TRIGGER \"ledger_run_units_insert\" AFTER INSERT ON \"run_units\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_units','insert',json_object('run_id',NEW.\"run_id\",'unit_key',NEW.\"unit_key\"),json_object('run_id',NEW.\"run_id\",'unit_key',NEW.\"unit_key\",'ordinal',NEW.\"ordinal\",'input_sha256',NEW.\"input_sha256\",'depends_on_json',NEW.\"depends_on_json\",'declaration_json',NEW.\"declaration_json\",'state',NEW.\"state\",'active_attempt_id',NEW.\"active_attempt_id\",'last_attempt_id',NEW.\"last_attempt_id\",'output_sha256',NEW.\"output_sha256\",'failure_kind',NEW.\"failure_kind\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'completed_at',NEW.\"completed_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_run_units_update",
+    "tbl_name": "run_units",
+    "sql": "CREATE TRIGGER \"ledger_run_units_update\" AFTER UPDATE ON \"run_units\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'run_units','update',json_object('run_id',NEW.\"run_id\",'unit_key',NEW.\"unit_key\"),json_object('run_id',NEW.\"run_id\",'unit_key',NEW.\"unit_key\",'ordinal',NEW.\"ordinal\",'input_sha256',NEW.\"input_sha256\",'depends_on_json',NEW.\"depends_on_json\",'declaration_json',NEW.\"declaration_json\",'state',NEW.\"state\",'active_attempt_id',NEW.\"active_attempt_id\",'last_attempt_id',NEW.\"last_attempt_id\",'output_sha256',NEW.\"output_sha256\",'failure_kind',NEW.\"failure_kind\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'completed_at',NEW.\"completed_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_runs_delete",
+    "tbl_name": "runs",
+    "sql": "CREATE TRIGGER \"ledger_runs_delete\" AFTER DELETE ON \"runs\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'runs','delete',json_object('run_id',OLD.\"run_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_runs_insert",
+    "tbl_name": "runs",
+    "sql": "CREATE TRIGGER \"ledger_runs_insert\" AFTER INSERT ON \"runs\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'runs','insert',json_object('run_id',NEW.\"run_id\"),json_object('run_id',NEW.\"run_id\",'project_id',NEW.\"project_id\",'external_project_key',NEW.\"external_project_key\",'operation_key',NEW.\"operation_key\",'name',NEW.\"name\",'initiating_invocation_id',NEW.\"initiating_invocation_id\",'declaration_sha256',NEW.\"declaration_sha256\",'declaration_json',NEW.\"declaration_json\",'unit_manifest_sha256',NEW.\"unit_manifest_sha256\",'authority_json',NEW.\"authority_json\",'resume_strategy',NEW.\"resume_strategy\",'executor_identity',NEW.\"executor_identity\",'state',NEW.\"state\",'latest_checkpoint_artifact_id',NEW.\"latest_checkpoint_artifact_id\",'created_at',NEW.\"created_at\",'admitted_at',NEW.\"admitted_at\",'updated_at',NEW.\"updated_at\",'terminal_at',NEW.\"terminal_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_runs_update",
+    "tbl_name": "runs",
+    "sql": "CREATE TRIGGER \"ledger_runs_update\" AFTER UPDATE ON \"runs\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'runs','update',json_object('run_id',NEW.\"run_id\"),json_object('run_id',NEW.\"run_id\",'project_id',NEW.\"project_id\",'external_project_key',NEW.\"external_project_key\",'operation_key',NEW.\"operation_key\",'name',NEW.\"name\",'initiating_invocation_id',NEW.\"initiating_invocation_id\",'declaration_sha256',NEW.\"declaration_sha256\",'declaration_json',NEW.\"declaration_json\",'unit_manifest_sha256',NEW.\"unit_manifest_sha256\",'authority_json',NEW.\"authority_json\",'resume_strategy',NEW.\"resume_strategy\",'executor_identity',NEW.\"executor_identity\",'state',NEW.\"state\",'latest_checkpoint_artifact_id',NEW.\"latest_checkpoint_artifact_id\",'created_at',NEW.\"created_at\",'admitted_at',NEW.\"admitted_at\",'updated_at',NEW.\"updated_at\",'terminal_at',NEW.\"terminal_at\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_slices_delete",
+    "tbl_name": "slices",
+    "sql": "CREATE TRIGGER \"ledger_slices_delete\" AFTER DELETE ON \"slices\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'slices','delete',json_object('slice_id',OLD.\"slice_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_slices_insert",
+    "tbl_name": "slices",
+    "sql": "CREATE TRIGGER \"ledger_slices_insert\" AFTER INSERT ON \"slices\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'slices','insert',json_object('slice_id',NEW.\"slice_id\"),json_object('slice_id',NEW.\"slice_id\",'project_id',NEW.\"project_id\",'name',NEW.\"name\",'query_json',NEW.\"query_json\",'external_ref',NEW.\"external_ref\",'revision',NEW.\"revision\",'created_at',NEW.\"created_at\",'updated_at',NEW.\"updated_at\",'scope',NEW.\"scope\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_slices_update",
+    "tbl_name": "slices",
+    "sql": "CREATE TRIGGER \"ledger_slices_update\" AFTER UPDATE ON \"slices\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'slices','update',json_object('slice_id',NEW.\"slice_id\"),json_object('slice_id',NEW.\"slice_id\",'project_id',NEW.\"project_id\",'name',NEW.\"name\",'query_json',NEW.\"query_json\",'external_ref',NEW.\"external_ref\",'revision',NEW.\"revision\",'created_at',NEW.\"created_at\",'updated_at',NEW.\"updated_at\",'scope',NEW.\"scope\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_commands_delete",
+    "tbl_name": "workflow_commands",
+    "sql": "CREATE TRIGGER \"ledger_workflow_commands_delete\" AFTER DELETE ON \"workflow_commands\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_commands','delete',json_object('command_id',OLD.\"command_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_commands_insert",
+    "tbl_name": "workflow_commands",
+    "sql": "CREATE TRIGGER \"ledger_workflow_commands_insert\" AFTER INSERT ON \"workflow_commands\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_commands','insert',json_object('command_id',NEW.\"command_id\"),json_object('command_id',NEW.\"command_id\",'project_id',NEW.\"project_id\",'pack_id',NEW.\"pack_id\",'operation',NEW.\"operation\",'arguments_json',NEW.\"arguments_json\",'idempotency_key',NEW.\"idempotency_key\",'state',NEW.\"state\",'owner_boot_id',NEW.\"owner_boot_id\",'result_sha256',NEW.\"result_sha256\",'receipt_json',NEW.\"receipt_json\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'completed_at',NEW.\"completed_at\",'expected_workflow_revision',NEW.\"expected_workflow_revision\",'pack_canonical_sha256',NEW.\"pack_canonical_sha256\",'review_sha256',NEW.\"review_sha256\",'review_json',NEW.\"review_json\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_commands_update",
+    "tbl_name": "workflow_commands",
+    "sql": "CREATE TRIGGER \"ledger_workflow_commands_update\" AFTER UPDATE ON \"workflow_commands\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_commands','update',json_object('command_id',NEW.\"command_id\"),json_object('command_id',NEW.\"command_id\",'project_id',NEW.\"project_id\",'pack_id',NEW.\"pack_id\",'operation',NEW.\"operation\",'arguments_json',NEW.\"arguments_json\",'idempotency_key',NEW.\"idempotency_key\",'state',NEW.\"state\",'owner_boot_id',NEW.\"owner_boot_id\",'result_sha256',NEW.\"result_sha256\",'receipt_json',NEW.\"receipt_json\",'error_text',NEW.\"error_text\",'started_at',NEW.\"started_at\",'completed_at',NEW.\"completed_at\",'expected_workflow_revision',NEW.\"expected_workflow_revision\",'pack_canonical_sha256',NEW.\"pack_canonical_sha256\",'review_sha256',NEW.\"review_sha256\",'review_json',NEW.\"review_json\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_instances_delete",
+    "tbl_name": "workflow_instances",
+    "sql": "CREATE TRIGGER \"ledger_workflow_instances_delete\" AFTER DELETE ON \"workflow_instances\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_instances','delete',json_object('project_id',OLD.\"project_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_instances_insert",
+    "tbl_name": "workflow_instances",
+    "sql": "CREATE TRIGGER \"ledger_workflow_instances_insert\" AFTER INSERT ON \"workflow_instances\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_instances','insert',json_object('project_id',NEW.\"project_id\"),json_object('project_id',NEW.\"project_id\",'pack_id',NEW.\"pack_id\",'state',NEW.\"state\",'revision',NEW.\"revision\",'automatic_grants_json',NEW.\"automatic_grants_json\",'updated_at',NEW.\"updated_at\",'selector_json',NEW.\"selector_json\",'pack_canonical_sha256',NEW.\"pack_canonical_sha256\",'pack_definition_sha256',NEW.\"pack_definition_sha256\",'current_blackboard_block_id',NEW.\"current_blackboard_block_id\",'state_entry_seq',NEW.\"state_entry_seq\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_instances_update",
+    "tbl_name": "workflow_instances",
+    "sql": "CREATE TRIGGER \"ledger_workflow_instances_update\" AFTER UPDATE ON \"workflow_instances\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_instances','update',json_object('project_id',NEW.\"project_id\"),json_object('project_id',NEW.\"project_id\",'pack_id',NEW.\"pack_id\",'state',NEW.\"state\",'revision',NEW.\"revision\",'automatic_grants_json',NEW.\"automatic_grants_json\",'updated_at',NEW.\"updated_at\",'selector_json',NEW.\"selector_json\",'pack_canonical_sha256',NEW.\"pack_canonical_sha256\",'pack_definition_sha256',NEW.\"pack_definition_sha256\",'current_blackboard_block_id',NEW.\"current_blackboard_block_id\",'state_entry_seq',NEW.\"state_entry_seq\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_transitions_delete",
+    "tbl_name": "workflow_transitions",
+    "sql": "CREATE TRIGGER \"ledger_workflow_transitions_delete\" AFTER DELETE ON \"workflow_transitions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_transitions','delete',json_object('transition_id',OLD.\"transition_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_transitions_insert",
+    "tbl_name": "workflow_transitions",
+    "sql": "CREATE TRIGGER \"ledger_workflow_transitions_insert\" AFTER INSERT ON \"workflow_transitions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_transitions','insert',json_object('transition_id',NEW.\"transition_id\"),json_object('transition_id',NEW.\"transition_id\",'project_id',NEW.\"project_id\",'pack_id',NEW.\"pack_id\",'from_state',NEW.\"from_state\",'to_state',NEW.\"to_state\",'revision',NEW.\"revision\",'evidence_block_ids_json',NEW.\"evidence_block_ids_json\",'payload_sha256',NEW.\"payload_sha256\",'created_at',NEW.\"created_at\",'pack_canonical_sha256',NEW.\"pack_canonical_sha256\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_transitions_update",
+    "tbl_name": "workflow_transitions",
+    "sql": "CREATE TRIGGER \"ledger_workflow_transitions_update\" AFTER UPDATE ON \"workflow_transitions\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_transitions','update',json_object('transition_id',NEW.\"transition_id\"),json_object('transition_id',NEW.\"transition_id\",'project_id',NEW.\"project_id\",'pack_id',NEW.\"pack_id\",'from_state',NEW.\"from_state\",'to_state',NEW.\"to_state\",'revision',NEW.\"revision\",'evidence_block_ids_json',NEW.\"evidence_block_ids_json\",'payload_sha256',NEW.\"payload_sha256\",'created_at',NEW.\"created_at\",'pack_canonical_sha256',NEW.\"pack_canonical_sha256\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_triggers_delete",
+    "tbl_name": "workflow_triggers",
+    "sql": "CREATE TRIGGER \"ledger_workflow_triggers_delete\" AFTER DELETE ON \"workflow_triggers\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_triggers','delete',json_object('trigger_id',OLD.\"trigger_id\"),NULL,lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_triggers_insert",
+    "tbl_name": "workflow_triggers",
+    "sql": "CREATE TRIGGER \"ledger_workflow_triggers_insert\" AFTER INSERT ON \"workflow_triggers\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_triggers','insert',json_object('trigger_id',NEW.\"trigger_id\"),json_object('trigger_id',NEW.\"trigger_id\",'project_id',NEW.\"project_id\",'trigger_name',NEW.\"trigger_name\",'required_action',NEW.\"required_action\",'state',NEW.\"state\",'source_transition_id',NEW.\"source_transition_id\",'result_ref',NEW.\"result_ref\",'created_at',NEW.\"created_at\",'completed_at',NEW.\"completed_at\",'error_text',NEW.\"error_text\",'pack_canonical_sha256',NEW.\"pack_canonical_sha256\",'action_sha256',NEW.\"action_sha256\",'action_json',NEW.\"action_json\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "ledger_workflow_triggers_update",
+    "tbl_name": "workflow_triggers",
+    "sql": "CREATE TRIGGER \"ledger_workflow_triggers_update\" AFTER UPDATE ON \"workflow_triggers\" WHEN lattice_replaying()=0 BEGIN\n                    INSERT INTO ledger_changes(change_id,table_name,operation,primary_key_json,row_json,occurred_at)\n                    VALUES(lower(hex(randomblob(16))),'workflow_triggers','update',json_object('trigger_id',NEW.\"trigger_id\"),json_object('trigger_id',NEW.\"trigger_id\",'project_id',NEW.\"project_id\",'trigger_name',NEW.\"trigger_name\",'required_action',NEW.\"required_action\",'state',NEW.\"state\",'source_transition_id',NEW.\"source_transition_id\",'result_ref',NEW.\"result_ref\",'created_at',NEW.\"created_at\",'completed_at',NEW.\"completed_at\",'error_text',NEW.\"error_text\",'pack_canonical_sha256',NEW.\"pack_canonical_sha256\",'action_sha256',NEW.\"action_sha256\",'action_json',NEW.\"action_json\"),lattice_stamp());\n                END"
+  },
+  {
+    "type": "trigger",
+    "name": "provider_profiles_no_delete",
+    "tbl_name": "provider_profiles",
+    "sql": "CREATE TRIGGER provider_profiles_no_delete BEFORE DELETE ON provider_profiles\nBEGIN SELECT RAISE(ABORT, 'referenced provider profiles are immutable'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "provider_profiles_no_update",
+    "tbl_name": "provider_profiles",
+    "sql": "CREATE TRIGGER provider_profiles_no_update BEFORE UPDATE ON provider_profiles\nBEGIN SELECT RAISE(ABORT, 'referenced provider profiles are immutable'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "provider_qualifications_no_delete",
+    "tbl_name": "provider_qualifications",
+    "sql": "CREATE TRIGGER provider_qualifications_no_delete BEFORE DELETE ON provider_qualifications\nBEGIN SELECT RAISE(ABORT, 'provider qualifications are immutable receipts'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "provider_qualifications_no_update",
+    "tbl_name": "provider_qualifications",
+    "sql": "CREATE TRIGGER provider_qualifications_no_update BEFORE UPDATE ON provider_qualifications\nBEGIN SELECT RAISE(ABORT, 'provider qualifications are immutable receipts'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "schema_migrations_no_delete",
+    "tbl_name": "schema_migrations",
+    "sql": "CREATE TRIGGER schema_migrations_no_delete BEFORE DELETE ON schema_migrations\nBEGIN SELECT RAISE(ABORT, 'Lattice schema migration history is append-only'); END"
+  },
+  {
+    "type": "trigger",
+    "name": "schema_migrations_no_update",
+    "tbl_name": "schema_migrations",
+    "sql": "CREATE TRIGGER schema_migrations_no_update BEFORE UPDATE ON schema_migrations\nBEGIN SELECT RAISE(ABORT, 'Lattice schema migration history is append-only'); END"
+  }
+]
