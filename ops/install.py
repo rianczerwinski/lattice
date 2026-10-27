@@ -178,7 +178,74 @@ def sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def sync_tree(root: Path) -> None:
+def _sync_runtime_tree(root: Path) -> None:
+    """Sync owned runtime bytes; persist links through their containing directory.
+
+    Virtualenv interpreter and library links may name external targets. Never
+    open those targets. Keep directory growth on the existing disk-backed queue
+    and reopen each component relative to the pinned root without following links.
+    """
+    from lattice.snapshot_index import SnapshotIndex, check_resources, checked_path
+
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    check_resources()
+    root_descriptor = os.open(root, directory_flags)
+
+    @contextmanager
+    def directory(relative: str):
+        descriptor = os.dup(root_descriptor)
+        try:
+            for component in relative.split('/') if relative else ():
+                check_resources()
+                child_descriptor = os.open(component, directory_flags, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = child_descriptor
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    try:
+        with SnapshotIndex() as index:
+            index.connection.execute("INSERT INTO queue(path) VALUES ('')")
+            cursor = 0
+            while row := index.connection.execute("SELECT id,path FROM queue WHERE id>? ORDER BY id LIMIT 1", (cursor,)).fetchone():
+                cursor, parent = row
+                check_resources()
+                with directory(parent) as parent_descriptor, os.scandir(parent_descriptor) as children:
+                    for child in children:
+                        check_resources()
+                        relative = checked_path(f"{parent}/{child.name}" if parent else child.name, index.limits)
+                        info = child.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(info.st_mode):
+                            index.connection.execute("INSERT INTO queue(path) VALUES (?)", (relative,))
+                        elif stat.S_ISREG(info.st_mode):
+                            # NONBLOCK avoids hanging on a file replaced by a FIFO;
+                            # fstat also rejects a replacement regular file/device.
+                            descriptor = os.open(child.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_descriptor)
+                            try:
+                                opened = os.fstat(descriptor)
+                                if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                                    raise OSError(f"runtime file changed while syncing: {relative}")
+                                sync_file(descriptor)
+                            finally:
+                                os.close(descriptor)
+                        elif not stat.S_ISLNK(info.st_mode):
+                            raise OSError(f"runtime contains an unsupported filesystem object: {relative}")
+            # Breadth-first insertion puts every parent before its children.
+            # Reverse it to persist every owned directory, including link entries.
+            for relative, in index.connection.execute("SELECT path FROM queue ORDER BY id DESC"):
+                check_resources()
+                with directory(relative) as descriptor:
+                    os.fsync(descriptor)
+            check_resources()
+    finally:
+        os.close(root_descriptor)
+
+
+def sync_tree(root: Path, *, runtime: bool = False) -> None:
+    if runtime:
+        _sync_runtime_tree(root)
+        return
     from lattice.snapshot_index import SnapshotIndex, check_resources
     with SnapshotIndex() as index:
         for relative, kind in index.walk(root):
@@ -1362,7 +1429,7 @@ def install_runtime(lattice_revision: str) -> Path:
         frozen = run(["uv", "pip", "freeze", "--python", str(target / ".venv" / "bin" / "python")], capture=True).stdout.decode().splitlines()
         manifest = build_runtime_manifest(target=target, runtime_id=runtime_id, lattice_revision=lattice_revision, packages=frozen, module_locations=locations, source_trees=source_trees, provider_attestations=attestations)
         write_atomic(target / "runtime.json", canonical_runtime_manifest(manifest, target / ".venv" / "bin" / "python"), mode=0o600)
-        sync_tree(target)
+        sync_tree(target, runtime=True)
         marker.unlink()
         sync_directory(target)
         sync_directory(VERSIONS_ROOT)
