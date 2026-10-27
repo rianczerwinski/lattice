@@ -477,6 +477,7 @@ def _restore_online(snapshot_root, destination, manifest, *, work, durable=True,
                     files, directories = [], set()
             if files:
                 sync_checkpoint(stage, files, directories)
+            status('verifying-inventory', complete_files=completed, total_files=manifest['inventory']['item_count'], complete_bytes=copied_bytes, new_files_this_process=new_files, revalidated_files_this_process=retained_files)
             for relative, kind in index.walk(stage):
                 if kind == 'file':
                     path = stage / relative
