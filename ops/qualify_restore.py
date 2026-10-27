@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove launchd restart, snapshot recovery, and continuation from restored ancestry."""
+"""Qualify configured online backup and isolated detached-restore continuation."""
 
 from __future__ import annotations
 
@@ -15,16 +15,18 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Mapping
+from contextlib import closing
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from lattice.canonical import canonical_bytes, generated_object, sha256_bytes, strict_json_loads
 from lattice.client import LatticeClient
 from lattice.diagnostics import assess_data_root
-from lattice.snapshot import verify_snapshot
-
-
-SERVICE_LABEL = "com.axisvi.lattice"
+from lattice.snapshot import verify_snapshot, _sha256_file
+from lattice.snapshot_index import DEFAULT_LIMITS
+from lattice.backup_recovery import limits as recovery_limits
+from lattice.snapshot_verification import document, verify_snapshot_v5, verify_historical_restore
 
 
 class RestoreQualificationFailure(RuntimeError):
@@ -32,7 +34,7 @@ class RestoreQualificationFailure(RuntimeError):
 
 
 def _standalone_environment(environment: Mapping[str, str]) -> dict[str, str]:
-    return {key: value for key, value in environment.items() if key != "AXISVI_ROOT"}
+    return {key: value for key, value in environment.items() if key not in {"AXISVI_ROOT", "LATTICE_PUBLIC_URL", "LATTICE_FRAME_ORIGINS", "LATTICE_WORKFLOW_PACK_ROOTS"}}
 
 
 def _runtime_lattice(runtime_manifest: Path) -> Path:
@@ -44,11 +46,11 @@ def _runtime_lattice(runtime_manifest: Path) -> Path:
     return executable.resolve(strict=True)
 
 
-def _validate_recovery_paths(data_root: Path, backup_root: Path, restored_root: Path) -> None:
+def _validate_recovery_paths(data_root: Path, backup_root: Path | None, restored_root: Path) -> None:
     """Keep recovery evidence outside the tree that snapshots recursively capture."""
 
     for label, path in (("backup root", backup_root), ("restored root", restored_root)):
-        if path == data_root or path.is_relative_to(data_root):
+        if path is not None and (path == data_root or path.is_relative_to(data_root)):
             raise RestoreQualificationFailure(f"{label} must be outside the canonical Lattice data root")
 
 
@@ -67,7 +69,7 @@ def _wait_health(base_url: str, *, previous_boot_id: str | None = None, timeout:
         try:
             with urllib.request.urlopen(request, timeout=2) as response:
                 value = json.loads(response.read())
-            if isinstance(value, dict) and value.get("status") == "ok" and (previous_boot_id is None or value.get("boot_id") != previous_boot_id):
+            if isinstance(value, dict) and value.get("status") == "ok" and value.get("conversation_ready") is True and (previous_boot_id is None or value.get("boot_id") != previous_boot_id):
                 return value
             last = repr(value)
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
@@ -146,9 +148,9 @@ def _project_continuation(client: LatticeClient, *, project_id: str, operation_k
 
 
 def _server(installed_lattice: Path, environment: dict[str, str], port: int, log_root: Path) -> subprocess.Popen[bytes]:
-    stdout = (log_root / "restored-service.stdout").open("xb")
-    stderr = (log_root / "restored-service.stderr").open("xb")
-    return subprocess.Popen([str(installed_lattice), "serve", "--port", str(port), "--log-level", "warning"], env=environment, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
+    environment = {**environment, "LATTICE_HOST": "127.0.0.1"}
+    with (log_root / "restored-service.stdout").open("xb") as stdout, (log_root / "restored-service.stderr").open("xb") as stderr:
+        return subprocess.Popen([str(installed_lattice), "serve", "--port", str(port), "--log-level", "warning"], env=environment, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
 
 
 def _stop(process: subprocess.Popen[bytes]) -> None:
@@ -182,6 +184,9 @@ def build_receipt(
     canonical_continuation: dict[str, Any],
     restored_child: dict[str, Any],
     restored_pre_state_digest: str,
+    recovery_verification: Path | None = None,
+    inventory_limits=DEFAULT_LIMITS,
+    restored_boot_id: str | None = None,
 ) -> dict[str, Any]:
     runtime_raw = runtime_manifest.read_bytes()
     runtime = strict_json_loads(runtime_raw)
@@ -189,19 +194,34 @@ def build_receipt(
     browser = strict_json_loads(browser_raw)
     snapshot_manifest_path = snapshot_root / "snapshot.json"
     snapshot_raw = snapshot_manifest_path.read_bytes()
-    snapshot = verify_snapshot(snapshot_root)
+    snapshot = verify_snapshot(snapshot_root, limits=inventory_limits, materialize_inventory=False)
+    online = snapshot.get("contract_version") == "LatticeBackup/5.0"
     if not isinstance(runtime, dict) or canonical_bytes(runtime) != runtime_raw or runtime.get("contract_version") != "LatticeInstalledRuntime/4.0":
         raise RestoreQualificationFailure("installed runtime manifest is not exact")
     if not isinstance(browser, dict) or canonical_bytes(browser) != browser_raw or browser.get("contract_version") != "LatticeBrowserAcceptanceReceipt/1.0":
         raise RestoreQualificationFailure("browser acceptance receipt is not exact")
     if _browser_dormant_parent(browser) != browser_parent_invocation_id:
         raise RestoreQualificationFailure("restart continuation does not descend from the browser-qualified dormant branch")
-    if pre_restart_boot_id == post_restart_boot_id:
+    if not online and pre_restart_boot_id == post_restart_boot_id:
         raise RestoreQualificationFailure("canonical service boot identity did not change")
     source_state_digest = snapshot.get("state_digest")
-    if not isinstance(source_state_digest, str) or restored_pre_state_digest != source_state_digest:
+    verification = None
+    if online:
+        if recovery_verification is None:
+            raise RestoreQualificationFailure("online restore requires retained independent pre-continuation verification")
+        verification = strict_json_loads(recovery_verification.read_bytes())
+        pointer = restored_root / "acceptance/historical-restore.json"
+        if (verification.get("snapshot_manifest_sha256") != sha256_bytes(snapshot_raw)
+                or verification.get("restored_root") != str(restored_root.resolve(strict=True))
+                or verification.get("pointer_sha256") != sha256_bytes(pointer.read_bytes())
+                or verification.get("restored_state_digest") != restored_pre_state_digest
+                or verification.get("capture", {}).get("capture_verified") is not True
+                or verification.get("restore", {}).get("restore_verified") is not True
+                or not restored_boot_id):
+            raise RestoreQualificationFailure("online restore independent verification binding differs")
+    elif not isinstance(source_state_digest, str) or restored_pre_state_digest != source_state_digest:
         raise RestoreQualificationFailure("restored pre-continuation state does not equal the snapshot")
-    restored_report = assess_data_root(restored_root)
+    restored_report = assess_data_root(restored_root, limits=inventory_limits)
     if canonical_continuation.get("state") != "succeeded" or canonical_continuation.get("parent_invocation_id") != browser_parent_invocation_id:
         raise RestoreQualificationFailure("canonical post-restart continuation is not exact")
     if restored_child.get("state") != "succeeded" or restored_child.get("parent_invocation_id") != canonical_continuation.get("invocation_id"):
@@ -211,9 +231,11 @@ def build_receipt(
         {"ref": f"file:{browser_receipt}", "revision": browser["generated_object"]["artifact_id"], "sha256": sha256_bytes(browser_raw)},
         {"ref": f"file:{snapshot_manifest_path}", "revision": snapshot["generated_object"]["artifact_id"], "sha256": sha256_bytes(snapshot_raw)},
     ]
-    return {
-        "generated_object": generated_object(kind="lattice-restore-continuation-receipt", schema_name="lattice-restore-continuation-receipt", subject="lattice:installed-restore-continuation:0.3.1", role="snapshot", sources=sources, producer_name="lattice-restore-qualification", producer_version="1.0.0"),
-        "contract_version": "LatticeRestoreContinuationReceipt/1.0",
+    if online:
+        sources.append({"ref": f"file:{recovery_verification}", "revision": None, "sha256": sha256_bytes(recovery_verification.read_bytes())})
+    receipt = {
+        "generated_object": generated_object(kind="lattice-restore-continuation-receipt", schema_name="lattice-restore-continuation-receipt", subject="lattice:installed-restore-continuation:0.3.1", role="snapshot", sources=sources, schema_version=2 if online else 1, producer_name="lattice-restore-qualification", producer_version="2.0.0" if online else "1.0.0"),
+        "contract_version": "LatticeRestoreContinuationReceipt/2.0" if online else "LatticeRestoreContinuationReceipt/1.0",
         "runtime_artifact_id": runtime["generated_object"]["artifact_id"],
         "snapshot_root": str(snapshot_root.resolve(strict=True)),
         "snapshot_artifact_id": snapshot["generated_object"]["artifact_id"],
@@ -231,10 +253,75 @@ def build_receipt(
         "child_invocation_id": restored_child["invocation_id"],
         "child_manifest_sha256": restored_child["manifest_sha256"],
     }
+    if online:
+        # Version 1 describes a canonical restart and byte-identical legacy restore.
+        # Version 2 records detached publication and makes no restart assertion.
+        receipt.pop("pre_restart_boot_id")
+        receipt.pop("post_restart_boot_id")
+        receipt.update(canonical_pre_boot_id=pre_restart_boot_id, canonical_post_boot_id=post_restart_boot_id,
+                       canonical_service_restart_requested=False, restored_service_boot_id=restored_boot_id,
+                       independent_recovery_verification=verification)
+    return receipt
 
 
-def run(*, installed_lattice: Path, runtime_manifest: Path, browser_receipt: Path, axisvi_root: Path, base_url: str, data_root: Path, backup_root: Path, restored_root: Path, output: Path, timeout: float) -> dict[str, Any]:
-    _validate_recovery_paths(data_root, backup_root, restored_root)
+def _write_private(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(canonical_bytes(value))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _verify_online_recovery(snapshot_root: Path, restored_root: Path, *, inventory_limits, validation_limits, operator_config: Path, publication_database: Path | None = None) -> dict[str, Any]:
+    """Verify the detached generation before service startup can append new work."""
+    capture = verify_snapshot_v5(snapshot_root, limits=validation_limits)
+    pointer_path = restored_root / "acceptance/historical-restore.json"
+    pointer = document(pointer_path, validation_limits)
+    with closing(sqlite3.connect((restored_root / "lattice.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        connection.execute("BEGIN")
+        restored = verify_historical_restore(connection, restored_root / "blobs", pointer=pointer, limits=validation_limits)
+        if publication_database is not None:
+            # Preserve this exact read generation before a service can append.
+            with publication_database.open("xb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+            with closing(sqlite3.connect(publication_database)) as retained:
+                connection.backup(retained)
+                retained.execute("PRAGMA journal_mode=DELETE")
+            with publication_database.open("rb") as handle:
+                os.fsync(handle.fileno())
+    if (restored['latest_source_snapshot_artifact_id'] != capture['snapshot_artifact_id']
+            or restored['latest_source_manifest_sha256'] != capture['manifest_sha256']):
+        raise RestoreQualificationFailure("detached restore belongs to a different capture")
+    report = assess_data_root(restored_root, limits=inventory_limits)
+    manifest_path = snapshot_root / "snapshot.json"
+    sources = [{"ref": f"file:{path}", "revision": None, "sha256": sha256_bytes(path.read_bytes())} for path in (manifest_path, pointer_path, operator_config)]
+    if publication_database is not None:
+        sources.append({"ref": f"file:{publication_database}", "revision": None, "sha256": _sha256_file(publication_database)[0]})
+    return {"publication_database": {"path": str(publication_database.resolve(strict=True)), "sha256": _sha256_file(publication_database)[0]} if publication_database is not None else None,
+            "generated_object": generated_object(kind="lattice-restore-preflight", schema_name="lattice-restore-preflight", subject=f"file:{restored_root}", role="snapshot", sources=sources),
+            "snapshot_manifest_sha256": sha256_bytes(manifest_path.read_bytes()), "restored_root": str(restored_root.resolve(strict=True)),
+            "pointer_sha256": sha256_bytes(pointer), "restored_state_digest": report["state_digest"],
+            "capture": capture, "restore": restored, "inventory_limits": asdict(inventory_limits), "validation_limits": asdict(validation_limits)}
+
+
+def _require_ready(health: dict[str, Any], *, data_root: Path, runtime_id: str) -> None:
+    if (health.get("conversation_ready") is not True or health.get("data_root") != str(data_root.resolve(strict=True))
+            or health.get("runtime_id") != runtime_id or not health.get("boot_id")):
+        raise RestoreQualificationFailure("service is recovering, held, or has a different data/runtime identity")
+
+
+def _require_idle(restored_root: Path) -> None:
+    """Only the private restored service is eligible for lifecycle control."""
+    with closing(sqlite3.connect((restored_root / "lattice.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        connection.execute("BEGIN")
+        for table, predicate in (("attempts", "state IN ('leased','running')"), ("runs", "state IN ('running','waiting','stopping')"), ("workflow_commands", "state='running'"), ("conversation_imports", "state='running'"), ("leases", "state='active'")):
+            if connection.execute(f"SELECT 1 FROM {table} WHERE {predicate} LIMIT 1").fetchone():
+                raise RestoreQualificationFailure(f"isolated restored service still has active {table}")
+
+
+def run(*, installed_lattice: Path, runtime_manifest: Path, browser_receipt: Path, axisvi_root: Path, base_url: str, data_root: Path, restored_root: Path, output: Path, timeout: float) -> dict[str, Any]:
+    _validate_recovery_paths(data_root, None, restored_root)
     runtime = strict_json_loads(runtime_manifest.read_bytes())
     browser = strict_json_loads(browser_receipt.read_bytes())
     if not isinstance(runtime, dict) or not isinstance(browser, dict):
@@ -247,35 +334,51 @@ def run(*, installed_lattice: Path, runtime_manifest: Path, browser_receipt: Pat
     canonical_token = (data_root / "operator-token").read_text(encoding="utf-8").strip()
     host = base_url.removeprefix("http://").removeprefix("https://").rstrip("/")
     before_health = _wait_health(base_url, timeout=timeout)
-    restarted = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{SERVICE_LABEL}"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    if restarted.returncode != 0:
-        raise RestoreQualificationFailure(f"launchd restart failed: {restarted.stderr.decode('utf-8', errors='replace')[-4000:]}")
-    after_health = _wait_health(base_url, previous_boot_id=before_health["boot_id"], timeout=timeout)
+    _require_ready(before_health, data_root=data_root, runtime_id=runtime["runtime_id"])
+    from lattice.scheduled_settings import resolve
+    selected = resolve(runtime_manifest.parent, data_root=data_root)
+    inventory_limits, validation_limits = recovery_limits(selected.operator)
     canonical_client = LatticeClient(base_url.rstrip("/"), canonical_token, host)
     canonical_marker = f"RESTORE-CANONICAL-{uuid.uuid4().hex}"
     canonical_key = f"canonical:{uuid.uuid4().hex}"
     canonical_result = _project_continuation(canonical_client, project_id=project_id, operation_key=canonical_key, marker=canonical_marker, parent_id=parent_id, timeout=timeout)
-    environment = {**os.environ, "AXISVI_ROOT": str(axisvi_root.resolve(strict=True)), "LATTICE_RUNTIME_ID": runtime["runtime_id"]}
-    backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    backup = _run_json([str(installed_lattice), "backup", "--to", str(backup_root), "--reason", "execution-closure-restore", "--json"], environment=environment)
+    environment = {**os.environ, "AXISVI_ROOT": str(axisvi_root.resolve(strict=True)), "LATTICE_RUNTIME_ID": runtime["runtime_id"], "LATTICE_DATA_DIR": str(data_root)}
+    backup = _run_json([str(installed_lattice), "backup", "--runtime", str(runtime_manifest.parent), "--reason", "execution-closure-restore", "--json"], environment=environment)
     snapshot_root = Path(str(backup["snapshot"])).resolve(strict=True)
-    restored = _run_json([str(installed_lattice), "restore", str(snapshot_root), "--to", str(restored_root), "--json"], environment=environment)
-    restored_pre = str(restored.get("state_digest", ""))
-    port = _free_port()
-    restored_base = f"http://127.0.0.1:{port}"
+    restored = _run_json([str(installed_lattice), "restore", str(snapshot_root), "--to", str(restored_root), "--runtime", str(runtime_manifest.parent), "--json"], environment=environment)
+    if (restored.get("destination") != str(restored_root.resolve(strict=True))
+            or restored.get("source_snapshot") != str(snapshot_root)
+            or restored.get("validation", {}).get("restore_verified") is not True):
+        raise RestoreQualificationFailure("native CLI did not verify the requested detached restore")
     logs = output.parent / f"restore-service-{uuid.uuid4().hex}"
     logs.mkdir(parents=True, mode=0o700)
+    verification = _verify_online_recovery(snapshot_root, restored_root, inventory_limits=inventory_limits,
+                                            validation_limits=validation_limits, operator_config=selected.configuration,
+                                            publication_database=logs / "detached-publication.sqlite3")
+    restored_pre = verification["restored_state_digest"]
+    port = _free_port()
+    restored_base = f"http://127.0.0.1:{port}"
+    verification_path = logs / "recovery-verification.json"
+    _write_private(verification_path, verification)
     restored_environment = _standalone_environment(environment)
     restored_environment.update({"LATTICE_DATA_DIR": str(restored_root), "LATTICE_PORT": str(port)})
     process = _server(runtime_lattice, restored_environment, port, logs)
+    _write_private(logs / "service.json", {"pid": process.pid, "base_url": restored_base, "data_root": str(restored_root), "runtime": str(runtime_lattice)})
     try:
-        _wait_health(restored_base, timeout=timeout)
+        restored_health = _wait_health(restored_base, timeout=timeout)
+        _require_ready(restored_health, data_root=restored_root, runtime_id=runtime["runtime_id"])
         restored_client = LatticeClient(restored_base, (restored_root / "operator-token").read_text(encoding="utf-8").strip(), f"127.0.0.1:{port}")
         child_marker = f"RESTORE-CHILD-{uuid.uuid4().hex}"
         child_key = f"restored:{uuid.uuid4().hex}"
         child_result = _project_continuation(restored_client, project_id=project_id, operation_key=child_key, marker=child_marker, parent_id=canonical_result["invocation_id"], timeout=timeout)
-    finally:
+        final_restored_health = _wait_health(restored_base, timeout=timeout)
+        _require_ready(final_restored_health, data_root=restored_root, runtime_id=runtime["runtime_id"])
+        _require_idle(restored_root)
         _stop(process)
+    except BaseException as error:
+        raise RestoreQualificationFailure(f"isolated restored service requires inspection; identity and logs: {logs}") from error
+    after_health = _wait_health(base_url, timeout=timeout)
+    _require_ready(after_health, data_root=data_root, runtime_id=runtime["runtime_id"])
     value = build_receipt(
         runtime_manifest=runtime_manifest,
         browser_receipt=browser_receipt,
@@ -287,14 +390,11 @@ def run(*, installed_lattice: Path, runtime_manifest: Path, browser_receipt: Pat
         canonical_continuation=canonical_result,
         restored_child=child_result,
         restored_pre_state_digest=restored_pre,
+        recovery_verification=verification_path,
+        inventory_limits=inventory_limits,
+        restored_boot_id=restored_health["boot_id"],
     )
-    raw = canonical_bytes(value)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("xb") as handle:
-        os.fchmod(handle.fileno(), 0o600)
-        handle.write(raw)
-        handle.flush()
-        os.fsync(handle.fileno())
+    _write_private(output, value)
     return value
 
 
@@ -306,7 +406,6 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--axisvi-root", type=Path, required=True)
     parser.add_argument("--base-url", default="http://127.0.0.1:9010")
     parser.add_argument("--data-root", type=Path, required=True)
-    parser.add_argument("--backup-root", type=Path, required=True)
     parser.add_argument("--restored-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=1800.0)
@@ -315,7 +414,7 @@ def arguments() -> argparse.Namespace:
 
 def main() -> int:
     args = arguments()
-    value = run(installed_lattice=args.installed_lattice.resolve(strict=True), runtime_manifest=args.runtime_manifest.resolve(strict=True), browser_receipt=args.browser_receipt.resolve(strict=True), axisvi_root=args.axisvi_root.resolve(strict=True), base_url=args.base_url, data_root=args.data_root.expanduser().resolve(strict=True), backup_root=args.backup_root.expanduser().resolve(), restored_root=args.restored_root.expanduser().resolve(), output=args.output.expanduser().resolve(), timeout=args.timeout)
+    value = run(installed_lattice=args.installed_lattice.resolve(strict=True), runtime_manifest=args.runtime_manifest.resolve(strict=True), browser_receipt=args.browser_receipt.resolve(strict=True), axisvi_root=args.axisvi_root.resolve(strict=True), base_url=args.base_url, data_root=args.data_root.expanduser().resolve(strict=True), restored_root=args.restored_root.expanduser().resolve(), output=args.output.expanduser().resolve(), timeout=args.timeout)
     print(json.dumps({"output": str(args.output.resolve()), "artifact_id": value["generated_object"]["artifact_id"], "restored_root": value["restored_root"], "child_invocation_id": value["child_invocation_id"]}, sort_keys=True))
     return 0
 

@@ -40,7 +40,7 @@ REQUIRED_EVIDENCE = {
     "doctor": "LatticeDoctorReceipt/1.0",
     "qualification": "LatticeQualificationReceipt/1.0",
     "browser_acceptance": "LatticeBrowserAcceptanceReceipt/1.0",
-    "restore_continuation": "LatticeRestoreContinuationReceipt/1.0",
+    "restore_continuation": "LatticeRestoreContinuationReceipt/2.0",
     "findings": "LatticeExecutionConsolidationFindings/2.0",
 }
 REQUIRED_SUITES = {"lattice-backend", "lattice-frontend", "lattice-browser", "canon", "field-survey", "octopus", "slate-mirror"}
@@ -1218,18 +1218,128 @@ def _verify_snapshot_prefix(snapshot_database: Path, restored_database: Path) ->
         after.close()
 
 
+def _verify_online_restore_receipt(value: dict[str, Any], snapshot_root: Path, restored_root: Path, canonical_data_root: Path) -> dict[str, Any]:
+    """Recheck publication, then use native history rules on later continuation.
+
+    The strict publication verifier deliberately rejects later admitted work.
+    Its input is a retained standalone database; the continuation generation
+    instead uses the native ledger and HistoricalReceipts interpreter, which
+    reconstructs publication and protects completed and pending history.
+    """
+    from contextlib import closing
+    from dataclasses import asdict
+    from lattice.backup_recovery import limits as recovery_limits
+    from lattice.backup_operator import configuration as operator_configuration
+    from lattice import snapshot_verification as independent
+
+    report = value.get("independent_recovery_verification")
+    if not isinstance(report, dict):
+        raise ConsolidationVerificationError("online restore has no independent publication evidence")
+    envelope = verify_generated_object(report, role="snapshot", label="restore preflight")
+    # Retained preflight bytes, not a newly invented embedded success flag.
+    report_sha = sha256_bytes(canonical_bytes(report))
+    refs = [source for source in value["generated_object"]["sources"] if source.get("sha256") == report_sha]
+    if len(refs) != 1:
+        raise ConsolidationVerificationError("online restore preflight source is not bound exactly")
+    _, retained, _ = resolve_evidence(snapshot_root / "snapshot.json", {"ref": refs[0]["ref"], "sha256": report_sha, "artifact_id": envelope["artifact_id"]}, label="restore preflight")
+    if retained != report:
+        raise ConsolidationVerificationError("online restore preflight bytes differ")
+    try:
+        # Reproduce configured limits from their retained exact source bytes.
+        # A report cannot grant itself different verification budgets.
+        sources = envelope["sources"]
+        configuration = []
+        known = {snapshot_root / "snapshot.json", restored_root / "acceptance/historical-restore.json", Path(report["publication_database"]["path"])}
+        if len(sources) != 4 or len({item["ref"] for item in sources}) != 4:
+            raise ConsolidationVerificationError("online restore preflight source set differs")
+        for source in sources:
+            if not source["ref"].startswith("file:"):
+                raise ConsolidationVerificationError("online restore preflight source is not a file")
+            path = Path(source["ref"].removeprefix("file:"))
+            if not path.is_absolute() or path.is_symlink() or sha256_file(path) != source["sha256"]:
+                raise ConsolidationVerificationError("online restore preflight source bytes differ")
+            if path not in known:
+                configuration.append(path)
+        if len(configuration) != 1:
+            raise ConsolidationVerificationError("online restore preflight configuration source differs")
+        _, operator = operator_configuration(configuration[0])
+        if Path(operator["source"]).resolve() != canonical_data_root.resolve() or operator["volume_reservation_required"] is not True:
+            raise ConsolidationVerificationError("online restore operator source/reservation binding differs")
+        rows, configured = recovery_limits(operator)
+        if asdict(rows) != report.get("inventory_limits") or asdict(configured) != report.get("validation_limits"):
+            raise ConsolidationVerificationError("online restore configured verification limits differ")
+        limits = independent.ValidationLimits(**report["validation_limits"])
+        snapshot, _ = exact_json(snapshot_root / "snapshot.json", label="online restore snapshot")
+        if snapshot.get("contract_version") != "LatticeBackup/5.0" or snapshot.get("generation_binding", {}).get("source") != str(canonical_data_root.resolve(strict=True)):
+            raise ConsolidationVerificationError("online restore capture source differs")
+        capture = independent.verify_snapshot_v5(snapshot_root, limits=limits)
+        if (value.get("snapshot_artifact_id") != capture["snapshot_artifact_id"]
+                or value.get("snapshot_manifest_sha256") != capture["manifest_sha256"]
+                or report.get("snapshot_manifest_sha256") != capture["manifest_sha256"]
+                or report.get("capture") != capture
+                or value.get("source_state_digest") != snapshot.get("state_digest")
+                or report.get("restored_root") != str(restored_root)):
+            raise ConsolidationVerificationError("online restore does not bind the exact capture/source identities")
+        descriptor = report["publication_database"]
+        database = Path(descriptor["path"])
+        if (not database.is_absolute() or database.is_symlink() or not database.is_file()
+                or database.resolve() == (restored_root / "lattice.sqlite3").resolve()
+                or sha256_file(database) != descriptor["sha256"]
+                or not any(source == {"ref": f"file:{database}", "revision": None, "sha256": descriptor["sha256"]} for source in envelope["sources"])):
+            raise ConsolidationVerificationError("online restore publication database binding differs")
+        for suffix in ("-wal", "-journal"):
+            if database.with_name(database.name + suffix).exists():
+                raise ConsolidationVerificationError("online restore publication database is not standalone")
+        pointer = (restored_root / "acceptance/historical-restore.json").read_bytes()
+        with closing(sqlite3.connect(database.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)) as before:
+            before.execute("BEGIN")
+            publication = independent.verify_historical_restore(before, restored_root / "blobs", pointer=pointer, limits=limits)
+            captured_parent = before.execute("SELECT state,manifest_sha256 FROM invocations WHERE invocation_id=?", (value.get("canonical_continuation_invocation_id"),)).fetchone()
+            if captured_parent != ("succeeded", value.get("canonical_continuation_manifest_sha256")) or before.execute("SELECT 1 FROM invocations WHERE invocation_id=?", (value.get("child_invocation_id"),)).fetchone():
+                raise ConsolidationVerificationError("online restore parent was not captured or child predates continuation")
+        if (publication != report.get("restore")
+                or publication["latest_source_snapshot_artifact_id"] != capture["snapshot_artifact_id"]
+                or publication["latest_source_manifest_sha256"] != capture["manifest_sha256"]
+                or publication["pointer_sha256"] != report.get("pointer_sha256")
+                or _database_state_digest(database) != report.get("restored_state_digest")
+                or value.get("restored_pre_continuation_state_digest") != report.get("restored_state_digest")):
+            raise ConsolidationVerificationError("online restore detached publication identity differs")
+        with closing(sqlite3.connect((restored_root / "lattice.sqlite3").resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as current, tempfile.TemporaryDirectory(prefix="lattice-closure-history-") as temporary:
+            current.execute("BEGIN")
+            with closing(independent.validation_spool(Path(temporary) / "spool.sqlite3", limits)) as spool:
+                version = independent.supported_schema(current)
+                independent.schema_and_ledger(current, spool, {"schema_version": version}, limits)
+                independent.required_objects(current, spool, restored_root, limits, membership=False)
+                history = independent.HistoricalReceipts(current, restored_root, spool, temporary, limits).validate()
+            if history["latest_receipt"] != publication["latest_receipt"] or history["receipt_history_sha256"] != publication["receipt_history_sha256"]:
+                raise ConsolidationVerificationError("online restore continuation rebound historical ancestry")
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+        raise ConsolidationVerificationError(f"online restore independent verification failed: {error}") from error
+    if (value.get("canonical_service_restart_requested") is not False
+            or not all(isinstance(value.get(key), str) and value[key] for key in ("canonical_pre_boot_id", "canonical_post_boot_id", "restored_service_boot_id"))
+            or any(key in value for key in ("pre_restart_boot_id", "post_restart_boot_id"))):
+        raise ConsolidationVerificationError("online restore service observations are not explicit version 2 evidence")
+    return snapshot
+
+
 def verify_restore_receipt(value: dict[str, Any], *, historical_roots: dict[str, Path], runtime: dict[str, Any], canonical_data_root: Path, browser: dict[str, Any]) -> dict[str, Any]:
-    verify_generated_object(value, role="snapshot", label="restore continuation receipt")
-    if value.get("contract_version") != "LatticeRestoreContinuationReceipt/1.0" or value.get("runtime_artifact_id") != runtime["runtime_artifact_id"]:
+    envelope = verify_generated_object(value, role="snapshot", label="restore continuation receipt")
+    if value.get("contract_version") not in {"LatticeRestoreContinuationReceipt/1.0", "LatticeRestoreContinuationReceipt/2.0"} or value.get("runtime_artifact_id") != runtime["runtime_artifact_id"]:
         raise ConsolidationVerificationError("restore continuation receipt contract or installed runtime is wrong")
     restored_root = Path(str(value.get("restored_root", ""))).resolve(strict=True)
     snapshot_root = Path(str(value.get("snapshot_root", ""))).resolve(strict=True)
     if not restored_root.is_dir() or restored_root == canonical_data_root.resolve() or restored_root.is_relative_to(canonical_data_root.resolve()):
         raise ConsolidationVerificationError("restore continuation did not use a separate durable root")
-    snapshot = _verify_snapshot(snapshot_root)
-    if value.get("snapshot_artifact_id") != snapshot["generated_object"]["artifact_id"] or value.get("snapshot_manifest_sha256") != sha256_file(snapshot_root / "snapshot.json") or value.get("source_state_digest") != snapshot["state_digest"] or value.get("restored_pre_continuation_state_digest") != snapshot["state_digest"]:
+    online = value["contract_version"] == "LatticeRestoreContinuationReceipt/2.0"
+    if envelope.get("schema") != {"name": "lattice-restore-continuation-receipt", "version": 2 if online else 1}:
+        raise ConsolidationVerificationError("restore continuation receipt schema disagrees with its version")
+    if online:
+        snapshot = _verify_online_restore_receipt(value, snapshot_root, restored_root, canonical_data_root)
+    else:
+        snapshot = _verify_snapshot(snapshot_root)
+    if not online and (value.get("snapshot_artifact_id") != snapshot["generated_object"]["artifact_id"] or value.get("snapshot_manifest_sha256") != sha256_file(snapshot_root / "snapshot.json") or value.get("source_state_digest") != snapshot["state_digest"] or value.get("restored_pre_continuation_state_digest") != snapshot["state_digest"]):
         raise ConsolidationVerificationError("restore continuation does not bind the exact snapshot generation")
-    if value.get("pre_restart_boot_id") == value.get("post_restart_boot_id") or not all(isinstance(value.get(name), str) and value.get(name) for name in ("pre_restart_boot_id", "post_restart_boot_id")):
+    if not online and (value.get("pre_restart_boot_id") == value.get("post_restart_boot_id") or not all(isinstance(value.get(name), str) and value.get(name) for name in ("pre_restart_boot_id", "post_restart_boot_id"))):
         raise ConsolidationVerificationError("restore qualification did not restart the canonical service")
     dormant = [item for item in browser.get("actions", []) if isinstance(item, dict) and item.get("action") == "dormant-branch-return"]
     if len(dormant) != 1 or dormant[0].get("invocation_ids") != [value.get("browser_parent_invocation_id")]:
@@ -1237,15 +1347,16 @@ def verify_restore_receipt(value: dict[str, Any], *, historical_roots: dict[str,
     verified = verify_database(restored_root, require_terminal_external=False, historical_roots=historical_roots)
     if _database_state_digest(restored_root / "lattice.sqlite3") != value.get("restored_post_continuation_state_digest"):
         raise ConsolidationVerificationError("restored post-continuation state digest is not independently reproducible")
-    with _snapshot_database(snapshot_root, snapshot) as snapshot_database:
-        _verify_snapshot_prefix(snapshot_database, restored_root / "lattice.sqlite3")
-    database_payload = "lattice.sqlite3.gz" if snapshot["contract_version"] in {"LatticeBackup/3.0", "LatticeBackup/4.0"} else "lattice.sqlite3"
-    for item in snapshot["inventory"]:
-        if item["path"] == database_payload:
-            continue
-        restored_path = restored_root / item["path"]
-        if not restored_path.is_file() or restored_path.is_symlink() or sha256_file(restored_path) != item["sha256"]:
-            raise ConsolidationVerificationError(f"restored continuation lost snapshotted bytes: {item['path']}")
+    if not online:
+        with _snapshot_database(snapshot_root, snapshot) as snapshot_database:
+            _verify_snapshot_prefix(snapshot_database, restored_root / "lattice.sqlite3")
+        database_payload = "lattice.sqlite3.gz" if snapshot["contract_version"] in {"LatticeBackup/3.0", "LatticeBackup/4.0"} else "lattice.sqlite3"
+        for item in snapshot["inventory"]:
+            if item["path"] == database_payload:
+                continue
+            restored_path = restored_root / item["path"]
+            if not restored_path.is_file() or restored_path.is_symlink() or sha256_file(restored_path) != item["sha256"]:
+                raise ConsolidationVerificationError(f"restored continuation lost snapshotted bytes: {item['path']}")
     connection = sqlite3.connect(f"file:{(restored_root / 'lattice.sqlite3').resolve(strict=True)}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     try:
@@ -1254,7 +1365,7 @@ def verify_restore_receipt(value: dict[str, Any], *, historical_roots: dict[str,
             raise ConsolidationVerificationError("restored continuation child does not resolve exactly")
         manifest = parse_json(child["manifest_json"], label="restored child manifest")
         parent_id = value.get("parent_invocation_id")
-        parents = {segment.get("producing_invocation_id") for segment in manifest.get("segments", []) if isinstance(segment, dict)}
+        parents = {segment.get("producing_invocation_id") for segment in manifest.get("segments", []) if isinstance(segment, dict) and segment.get("plane") == "ancestry"}
         if parent_id not in parents:
             raise ConsolidationVerificationError("restored continuation did not consume restored ancestry")
         if connection.execute("SELECT 1 FROM invocations WHERE invocation_id=?", (parent_id,)).fetchone() is None:
@@ -1263,7 +1374,7 @@ def verify_restore_receipt(value: dict[str, Any], *, historical_roots: dict[str,
         if canonical is None or canonical["state"] != "succeeded" or canonical["manifest_sha256"] != value.get("canonical_continuation_manifest_sha256") or value.get("canonical_continuation_invocation_id") != parent_id:
             raise ConsolidationVerificationError("canonical post-restart continuation does not resolve from the snapshot")
         canonical_manifest = parse_json(canonical["manifest_json"], label="canonical restart continuation manifest")
-        canonical_parents = {segment.get("producing_invocation_id") for segment in canonical_manifest.get("segments", []) if isinstance(segment, dict)}
+        canonical_parents = {segment.get("producing_invocation_id") for segment in canonical_manifest.get("segments", []) if isinstance(segment, dict) and segment.get("plane") == "ancestry"}
         if value.get("browser_parent_invocation_id") not in canonical_parents:
             raise ConsolidationVerificationError("canonical restart continuation omitted browser-qualified ancestry")
     finally:
@@ -1697,7 +1808,7 @@ def verify(
     resolved: dict[str, tuple[Path, dict[str, Any], bytes]] = {}
     for name, contract in REQUIRED_EVIDENCE.items():
         resolved[name] = resolve_evidence(bundle_path, evidence[name], label=name)
-        if resolved[name][1].get("contract_version") != contract:
+        if resolved[name][1].get("contract_version") not in (("LatticeRestoreContinuationReceipt/1.0", contract) if name == "restore_continuation" else (contract,)):
             raise ConsolidationVerificationError(f"closure evidence has the wrong contract: {name}")
     expected_sources = sorted((item["ref"], item["sha256"]) for item in evidence.values())
     bound_sources = sorted((item["ref"], item["sha256"]) for item in bundle_envelope.get("sources", []))

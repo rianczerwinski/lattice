@@ -19,7 +19,7 @@ EVIDENCE_CONTRACTS = {
     "doctor": "LatticeDoctorReceipt/1.0",
     "qualification": "LatticeQualificationReceipt/1.0",
     "browser_acceptance": "LatticeBrowserAcceptanceReceipt/1.0",
-    "restore_continuation": "LatticeRestoreContinuationReceipt/1.0",
+    "restore_continuation": "LatticeRestoreContinuationReceipt/2.0",
     "findings": "LatticeExecutionConsolidationFindings/2.0",
 }
 
@@ -32,7 +32,7 @@ def _evidence(path: Path, output_parent: Path, *, name: str, contract: str) -> t
     path = path.expanduser().resolve(strict=True)
     raw = path.read_bytes()
     value = strict_json_loads(raw)
-    if not isinstance(value, dict) or canonical_bytes(value) != raw or value.get("contract_version") != contract:
+    if not isinstance(value, dict) or canonical_bytes(value) != raw or value.get("contract_version") not in (("LatticeRestoreContinuationReceipt/1.0", contract) if name == "restore_continuation" else (contract,)):
         raise ClosureBundleFailure(f"closure evidence is not exact canonical {contract}: {name}")
     envelope = value.get("generated_object")
     try:

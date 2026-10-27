@@ -109,7 +109,17 @@ Failed candidate databases and SQLite sidecars remain under private `acceptance/
 
 [`authenticated_acceptance.py`](authenticated_acceptance.py) authors the complete synthetic freestyle graph through the running service, optionally qualifies workspace and native provider sessions, induces a typed provider failure, restarts launchd, and writes a content-bound acceptance report under the canonical data root. It never imports a personal corpus or records provider response text in the report.
 
-[`qualify_release.py`](qualify_release.py) runs the fixed source and consumer suites plus the complete authenticated provider-profile matrix. [`qualify_interruption.py`](qualify_interruption.py) proves an installed daemon can reconcile an active provider lease after a process crash. [`qualify_browser.py`](qualify_browser.py) drives the installed cockpit and reconstructs its freestyle journey from base ledger records. [`qualify_restore.py`](qualify_restore.py) restarts the launchd service, continues a dormant browser-qualified branch, snapshots it, restores it into a separate root, and continues again from restored ancestry.
+[`qualify_release.py`](qualify_release.py) runs the fixed source and consumer suites plus the complete authenticated provider-profile matrix. [`qualify_interruption.py`](qualify_interruption.py) proves an installed daemon can reconcile an active provider lease after a process crash. [`qualify_browser.py`](qualify_browser.py) drives the installed cockpit and reconstructs its freestyle journey from base ledger records. [`qualify_restore.py`](qualify_restore.py) continues a dormant browser-qualified branch, takes a configured online backup, restores it into a separate private root and continues from restored ancestry. It observes the canonical service without restarting or stopping it. This is an explicit live-provider qualification operation; source fixtures do not establish that it has run on the installed runtime.
+
+Use the selected immutable runtime's CLI and Python, an existing browser receipt, and fresh restored-root and output paths. Backup publication uses installed settings; the helper has no backup-destination override:
+
+```bash
+"$RUNTIME_PYTHON" ops/qualify_restore.py --installed-lattice "$RUNTIME/.venv/bin/lattice" --runtime-manifest "$RUNTIME/runtime.json" --browser-receipt "$BROWSER_RECEIPT" --axisvi-root "$AXISVI_ROOT" --base-url "$LATTICE_BASE_URL" --data-root "$LATTICE_DATA_DIR" --restored-root "$NEW_DESTINATION" --output "$RESTORE_RECEIPT"
+```
+
+Before starting the private restored service, the helper independently verifies capture bytes and detached publication with installed recovery limits and retains the exact standalone pre-continuation SQLite image. Keep that image, the preflight report, snapshot, restored root and receipt together. Retention needs space for another database copy; configured verifier spill limits do not cap this retained evidence. The private service pins `LATTICE_HOST=127.0.0.1` in its launch environment, uses its own port and excludes the canonical Outport and workflow-pack bindings. It stops only after readiness and idle-work checks succeed. An unresolved continuation or active work leaves the private service running with its identity and logs retained for inspection; do not blindly repeat the helper after that outcome. The private destination must remain exclusive to this qualification operator.
+
+`LatticeRestoreContinuationReceipt/2.0` records the detached state's own digest, exact capture identity and observed service boots. Deliberate detachment changes the source state. The closure verifier rechecks the retained publication independently, then checks the later ledger and historical receipts for preserved completed rounds, pending request bytes and ancestry. Version 1 receipts retain their explicit legacy byte-equality and canonical-restart requirements. Neither version is interchangeable with an unverified success report.
 
 [`build_execution_closure_bundle.py`](build_execution_closure_bundle.py) binds the exact generated-object evidence set into one canonical closure bundle. [`verify_execution_consolidation.py`](verify_execution_consolidation.py) is the independent closure boundary for Lattice 0.3 execution. It reads base SQLite tables, content-addressed blobs, raw runtime receipts, immutable provider profiles, installed package and binary attestations, consumer source trees, historical journal bytes, and exact credential canaries. It refuses `lattice_execution_ready` when the installed runtime manifest is absent or any execution evidence is unresolved.
 
@@ -128,7 +138,7 @@ ops/
 ├── qualify_conversation_native.py Independently admitted ordinary/interrupted native recall
 ├── qualify_interruption.py      Active-work crash and lease-reconciliation proof
 ├── qualify_release.py           Fixed suites, consumers, and provider-profile canaries
-├── qualify_restore.py           Launchd restart, backup, separate-root restore, and continuation
+├── qualify_restore.py           Online backup, isolated detached restore, and continuation
 └── verify_execution_consolidation.py Independent execution-boundary verifier
 ```
 
