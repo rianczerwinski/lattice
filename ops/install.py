@@ -1056,6 +1056,53 @@ def backup_before_upgrade() -> Path | None:
         if not isinstance(response, dict) or not isinstance(response.get("snapshot"), str):
             raise RuntimeError("installed backup command did not return a snapshot path")
         snapshot = Path(response["snapshot"]).resolve(strict=True)
+        if (CURRENT_LINK / 'scheduled-backup.json').exists() or {'state', 'publication', 'job_id'} & response.keys():
+            import_source_modules()
+            from lattice.canonical import strict_json_loads
+            from lattice.scheduled_settings import resolve
+            from lattice.snapshot_index import read_bounded_document
+
+            # The native CLI binds this invocation to its completed publication.
+            # Resolve its installed settings, never a latest-directory/status
+            # pointer, and keep legacy predecessor results on their old path.
+            selected = resolve(CURRENT_LINK, data_root=DEFAULT_DATA_ROOT)
+            publication = response.get('publication')
+            if response.get('state') != 'complete' or not isinstance(publication, dict):
+                raise RuntimeError('installed backup command did not return a completed publication')
+            independent = publication.get('independent_validation')
+            proof = independent.get('result') if isinstance(independent, dict) else None
+            job_id = response.get('job_id')
+            if (not isinstance(proof, dict) or proof.get('capture_verified') is not True
+                    or not isinstance(job_id, str) or re.fullmatch(r'[0-9a-f]{32}', job_id) is None
+                    or publication.get('job_id') != job_id):
+                raise RuntimeError('installed backup completion or independent validation binding differs')
+            generations = Path(selected.operator['control_root']).resolve(strict=True) / 'generations'
+            if (snapshot.parent != generations or generations.is_symlink()
+                    or snapshot.name.startswith('.') or Path(response['snapshot']) != snapshot
+                    or publication.get('path') != str(snapshot)):
+                raise RuntimeError('installed backup command returned a snapshot outside its bound publication path')
+            manifest_path = snapshot / 'snapshot.json'
+            if manifest_path.is_symlink() or not manifest_path.is_file():
+                raise RuntimeError('installed backup publication has no regular snapshot manifest')
+            raw = read_bounded_document(manifest_path, preparation_inventory_limits())
+            digest = hashlib.sha256(raw).hexdigest()
+            manifest = strict_json_loads(raw)
+            artifact_id = response.get('artifact_id')
+            source = str(DEFAULT_DATA_ROOT.resolve())
+            if (not isinstance(manifest, dict) or manifest.get('contract_version') != 'LatticeBackup/5.0'
+                    or not isinstance(artifact_id, str) or not artifact_id
+                    or publication.get('artifact_id') != artifact_id
+                    or manifest.get('generated_object', {}).get('artifact_id') != artifact_id
+                    or publication.get('source') != source
+                    or manifest.get('generation_binding', {}).get('source') != source
+                    or publication.get('manifest_sha256') != digest
+                    or proof.get('manifest_sha256') != digest
+                    or proof.get('snapshot_artifact_id') != artifact_id
+                    or proof.get('database_sha256') != manifest.get('database', {}).get('sha256')):
+                raise RuntimeError('installed backup snapshot and publication receipt binding differs')
+            # These are receipt/path checks only. Candidate independent
+            # verification, baseline binding and cutover currentness still run.
+            return snapshot
         if snapshot.parent != (DEFAULT_DATA_ROOT / "backups").resolve():
             raise RuntimeError("installed backup command returned a snapshot outside the canonical backup root")
         return snapshot
