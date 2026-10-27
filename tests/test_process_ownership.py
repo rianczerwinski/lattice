@@ -1,5 +1,6 @@
 """Owned real process groups must stop even without inherited output pipes."""
 
+import errno
 import os
 import signal
 import subprocess
@@ -7,10 +8,163 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import lattice.execution.process as process
+
+
+@pytest.fixture
+def cleanup_clock(monkeypatch):
+    # Substitute only this module's clock; subprocess and real FIFO checks keep
+    # their own clocks. Advancing on sleep makes the deadline independently
+    # observable without making persistent refusal cases wait in real time.
+    clock = SimpleNamespace(now=0.0, sleeps=[])
+
+    def sleep(seconds):
+        assert 0 < seconds <= process.OUTPUT_BATCH_SECONDS
+        clock.sleeps.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(process, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    return clock
+
+
+@pytest.mark.regression
+def test_kill_refusal_after_owned_group_disappears_is_completed(monkeypatch):
+    # Reap an actual owned session; signal-zero must consult the real kernel,
+    # independently of the injected escalation refusal.
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    assert proc.wait(timeout=5) == 0
+    real_killpg = os.killpg
+    calls = []
+
+    def refuse_escalation(group, sig):
+        assert group == proc.pid
+        calls.append(sig)
+        if sig == signal.SIGKILL:
+            raise PermissionError(errno.EPERM, "planted escalation refusal")
+        return real_killpg(group, sig)
+
+    monkeypatch.setattr(process.os, "killpg", refuse_escalation)
+    process.terminate_process_group(proc)
+    assert calls == [signal.SIGTERM, signal.SIGKILL, 0]
+    assert proc.returncode == 0
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("observation", ["present", "denied", "unavailable"])
+def test_kill_refusal_preserved_for_present_or_unknown_group(monkeypatch, cleanup_clock, observation):
+    refusal = PermissionError(errno.EPERM, "planted escalation refusal")
+    calls = []
+    probe_times = []
+    observation_error = (PermissionError(errno.EPERM, "probe denied") if observation == "denied"
+                         else OSError(errno.EIO, "probe unavailable"))
+
+    def signal_group(group, sig):
+        assert group == 12345  # Entirely substituted: never signal this PID.
+        calls.append(sig)
+        if sig == signal.SIGKILL:
+            raise refusal
+        if sig == 0:
+            probe_times.append(cleanup_clock.now)
+            if observation != "present":
+                raise observation_error
+
+    proc = SimpleNamespace(pid=12345, wait=lambda **kwargs: 0, poll=lambda: 0)
+    monkeypatch.setattr(process.os, "killpg", signal_group)
+    with pytest.raises(PermissionError) as caught:
+        process.terminate_process_group(proc)
+    assert caught.value is refusal, "a present or unknown group must retain the original refusal"
+    assert calls[:2] == [signal.SIGTERM, signal.SIGKILL]
+    assert calls[2:] == [0] * len(probe_times), "observation must never repeat destructive signals"
+    assert len(probe_times) > 1
+    assert all(0 <= instant < 2.0 for instant in probe_times)
+    assert cleanup_clock.now == pytest.approx(2.0), "persistent uncertainty must exhaust, never reset, the existing grace"
+    if observation != "present":
+        assert caught.value.__cause__ is observation_error
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("observation", ["present", "denied", "unavailable"])
+def test_kill_refusal_waits_for_kernel_disappearance_within_existing_grace(monkeypatch, cleanup_clock, observation):
+    refusal = PermissionError(errno.EPERM, "planted escalation refusal")
+    calls, probes, wait_budgets = [], [], []
+
+    def signal_group(group, sig):
+        assert group == 12345  # No real process is signaled by this fixture.
+        calls.append(sig)
+        if sig == signal.SIGKILL:
+            cleanup_clock.now += 0.5  # Time inside escalation consumes grace.
+            raise refusal
+        if sig == 0:
+            probes.append(cleanup_clock.now)
+            if cleanup_clock.now >= 0.6:
+                raise ProcessLookupError(errno.ESRCH, "group finished termination")
+            if observation == "denied":
+                raise PermissionError(errno.EPERM, "transient probe denial")
+            if observation == "unavailable":
+                raise OSError(errno.EIO, "transient probe failure")
+
+    proc = SimpleNamespace(pid=12345, wait=lambda **kwargs: wait_budgets.append(kwargs["timeout"]), poll=lambda: 0)
+    monkeypatch.setattr(process.os, "killpg", signal_group)
+    process.terminate_process_group(proc)
+    assert calls[:2] == [signal.SIGTERM, signal.SIGKILL]
+    assert calls[2:] == [0] * len(probes), "completion may repeat observation only"
+    assert len(probes) > 1 and probes[0] == 0.5
+    assert 0.6 <= probes[-1] < 2.0, "completion requires the later ESRCH observation"
+    assert wait_budgets == pytest.approx([2.0, 2.0 - cleanup_clock.now]), "reaping must share the post-escalation deadline"
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("slow_stage", ["escalation", "observation"])
+def test_refused_escalation_cannot_restart_an_expired_cleanup_grace(monkeypatch, cleanup_clock, slow_stage):
+    refusal = PermissionError(errno.EPERM, "planted slow escalation refusal")
+    calls = []
+
+    def signal_group(group, sig):
+        assert group == 12345
+        calls.append(sig)
+        if sig == signal.SIGKILL:
+            if slow_stage == "escalation":
+                cleanup_clock.now += 2.25
+            raise refusal
+        if sig == 0:
+            cleanup_clock.now += 2.25
+            raise ProcessLookupError(errno.ESRCH, "absence observed too late")
+
+    proc = SimpleNamespace(pid=12345, wait=lambda **kwargs: 0, poll=lambda: 0)
+    monkeypatch.setattr(process.os, "killpg", signal_group)
+    with pytest.raises(PermissionError) as caught:
+        process.terminate_process_group(proc)
+    assert caught.value is refusal
+    assert calls == [signal.SIGTERM, signal.SIGKILL] + ([0] if slow_stage == "observation" else []), "expired grace cannot admit a late probe or new signals"
+    assert cleanup_clock.sleeps == []
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("leader_live, error_number", [(True, errno.EPERM), (False, errno.EACCES)])
+def test_completion_probe_cannot_clear_live_leader_or_other_authorization_error(monkeypatch, leader_live, error_number):
+    refusal = PermissionError(error_number, "planted escalation refusal")
+    calls = []
+
+    def signal_group(group, sig):
+        assert group == 12345
+        calls.append(sig)
+        if sig == signal.SIGKILL:
+            raise refusal
+        if sig == 0:
+            raise ProcessLookupError(errno.ESRCH, "planted absent group")
+
+    proc = SimpleNamespace(pid=12345, wait=lambda **kwargs: 0,
+                           poll=lambda: None if leader_live else 0,
+                           kill=lambda: calls.append("leader kill"))
+    monkeypatch.setattr(process.os, "killpg", signal_group)
+    with pytest.raises(PermissionError) as caught:
+        process.terminate_process_group(proc)
+    assert caught.value is refusal
+    assert calls == [signal.SIGTERM, signal.SIGKILL] + (["leader kill"] if leader_live else [])
 
 
 @pytest.fixture

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import hashlib
 import queue
@@ -27,6 +28,9 @@ MAX_PROCESS_INPUT_BYTES = 64 * 1024 * 1024
 # a batch after its raw sync and durable admission, never its pending bytes.
 OUTPUT_BATCH_BYTES = 65536
 OUTPUT_BATCH_SECONDS = 0.02
+# Preserve the existing two-second grace before and after escalation. The
+# latter covers both leader reaping and observing asynchronous group exit.
+PROCESS_CLEANUP_GRACE_SECONDS = 2.0
 # Existing two-second retained-pipe grace permits buffered output to drain after
 # the leader exits. It bounds pipe waiting only, never an in-flight admission.
 PIPE_DRAIN_GRACE_SECONDS = 2.0
@@ -87,20 +91,47 @@ def terminate_process_group(proc: subprocess.Popen[object]) -> None:
         if proc.poll() is None:
             proc.terminate()
     try:
-        proc.wait(timeout=2)
+        proc.wait(timeout=PROCESS_CLEANUP_GRACE_SECONDS)
     except (ProcessLookupError, subprocess.TimeoutExpired):
         pass
     finally:
+        cleanup_deadline = time.monotonic() + PROCESS_CLEANUP_GRACE_SECONDS
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except PermissionError:
+        except PermissionError as refusal:
             if proc.poll() is None:
                 proc.kill()
-            raise
+                raise
+            if refusal.errno != errno.EPERM:
+                raise
+            # TERM can still be finishing when escalation is refused. Reuse
+            # the post-escalation grace, without resending destructive signals.
+            # Darwin kill(2)/killpg(2): signal zero sends nothing; only ESRCH
+            # proves absence. Present and unknown observations cannot succeed.
+            observation_error: OSError | None = None
+            while time.monotonic() < cleanup_deadline:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError as error:
+                    if time.monotonic() < cleanup_deadline:
+                        break
+                    observation_error = error
+                except OSError as error:
+                    observation_error = error
+                else:
+                    observation_error = None
+                remaining = cleanup_deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(OUTPUT_BATCH_SECONDS, remaining))
+            else:
+                refusal.add_note("owned-group disappearance was not established within the cleanup grace")
+                if observation_error is not None:
+                    refusal.add_note(f"owned-group completion check failed: {observation_error}")
+                raise refusal from observation_error
         except ProcessLookupError:
             pass
         try:
-            proc.wait(timeout=2)
+            proc.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
         except (ProcessLookupError, subprocess.TimeoutExpired):
             pass
 
