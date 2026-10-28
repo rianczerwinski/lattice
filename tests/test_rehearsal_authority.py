@@ -36,6 +36,7 @@ def file_hashes(root):
 def test_default_frozen17_rehearsal_then_actual_publication(lattice_env, candidate, monkeypatch, tmp_path, online):
     env, target = lattice_env, candidate
     root = env['config'].data_root
+    monkeypatch.setenv('PYTHONPATH', str(install.SOURCE_ROOT))
     add_candidate_profile(target)
     monkeypatch.setattr(install, 'DEFAULT_DATA_ROOT', root)
     monkeypatch.setattr(install, 'AXISVI_ROOT', tmp_path/'axis')

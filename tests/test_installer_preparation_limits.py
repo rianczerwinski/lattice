@@ -419,13 +419,18 @@ def test_legacy_callers_honor_selected_document_limit(setup, monkeypatch, site, 
     native = diagnostics.assess_data_root
     calls = []
     reached = []
+    class AssessmentReached(Exception):
+        """End a planted post-baseline assessment before preservation resumes."""
+
     def assess(data_root, **kwargs):
         # Preceding snapshot verification remains real and clean. Plant the
         # document only when the named caller reaches its own assessment, so a
         # different selected-limit boundary cannot mask the omitted argument.
         if Path(data_root).resolve() != saved.resolve():
             calls.append(kwargs.get('database_path'))
-            index = 2 if site in {'rehearsal-after', 'rollback-final'} else 1
+            # Retained rehearsal also checks the restored baseline immediately
+            # before migration; the post-migration assessment is its third read.
+            index = 3 if site == 'rehearsal-after' else 2 if site == 'rollback-final' else 1
             if len(calls) == index:
                 journal = Path(data_root)/'model-runs'/'selected-document-fixture'
                 journal.mkdir(parents=True)
@@ -445,6 +450,13 @@ def test_legacy_callers_honor_selected_document_limit(setup, monkeypatch, site, 
                 else:
                     assert native(data_root, **original_kwargs)['model_runs']['terminal_count'] == 1
                 reached.append((site, actual_size))
+                if site == 'rehearsal-after' and direction == 'above-default':
+                    result = native(data_root, **kwargs)
+                    assert result['model_runs']['terminal_count'] == 1
+                    # These files were deliberately added after the baseline.
+                    # Limit propagation is proven here; they cannot qualify as
+                    # preserved migration output, so stop at this exact seam.
+                    raise AssessmentReached
         return native(data_root, **kwargs)
     monkeypatch.setattr(diagnostics, 'assess_data_root', assess)
     def work():
@@ -457,6 +469,9 @@ def test_legacy_callers_honor_selected_document_limit(setup, monkeypatch, site, 
     with preparation_scope(selected):
         if direction == 'below-default':
             with pytest.raises(SnapshotResourceRefusal, match='document exceeds byte limit'):
+                work()
+        elif site == 'rehearsal-after':
+            with pytest.raises(AssessmentReached):
                 work()
         else:
             work()

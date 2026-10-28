@@ -11,12 +11,12 @@ import json
 import os
 from pathlib import Path
 import shutil
-import shlex
 import socket
 import sqlite3
 import subprocess
 import sys
 import threading
+import venv
 
 import pytest
 
@@ -35,15 +35,14 @@ def candidate(tmp_path):
     target = tmp_path/'candidate'
     package = target/'package/lattice'
     shutil.copytree(source,package,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
-    (target/'.venv/bin').mkdir(parents=True)
-    interpreter = target/'.venv/bin/python'
-    interpreter.write_text('#!/bin/sh\nexec '+shlex.quote(sys.executable)+' "$@"\n')
-    interpreter.chmod(0o755)
+    # A real venv exercises -I without relying on cwd/PYTHONPATH. Reuse only
+    # installed dependencies; the candidate package remains its own copy.
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(target/'.venv')
+    site = next((target/'.venv/lib').glob('python*/site-packages'))
+    dependencies = [p for p in sys.path if p.endswith('site-packages')]
+    (site/'fixture.pth').write_text(str(target/'package')+'\n'+'\n'.join(dependencies)+'\n')
     manifest = dict(module_locations={'lattice':str(package/'__init__.py')}, source_trees={'lattice':tree_inventory(package)})
     (target/'runtime.json').write_bytes(canonical_bytes(manifest))
-    # A real isolated import path, with dependencies supplied by the interpreter.
-    # The handover independently verifies the module path imported by the child.
-    (target/'lattice').symlink_to(package, target_is_directory=True)
     return target
 
 

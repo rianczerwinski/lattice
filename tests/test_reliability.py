@@ -1724,25 +1724,23 @@ def test_restore_failure_keeps_incompatible_old_runtime_stopped(monkeypatch, tmp
 
 
 @pytest.mark.oracle
-def test_candidate_migration_runs_on_copy_and_rejects_changed_source_rows(lattice_env, tmp_path, monkeypatch):
+def test_candidate_migration_runs_on_copy_and_rejects_changed_source_rows(lattice_env, tmp_path, monkeypatch, candidate):
     source = assess_data_root(lattice_env['config'].data_root)
     snapshot = create_snapshot(lattice_env['config'].data_root, backup_root=tmp_path / 'backups', reason='candidate-migration-oracle', source_revision=source['state_digest'], schema_version=source['schema_version'], state_digest=source['state_digest'])
     reached = []
-    def corrupt_rehearsal(_target, _snapshot, root, _evidence):
+    original = deployment.rehearse_candidate_initialization
+    def corrupt_rehearsal(_target, _snapshot, root, _evidence, **kwargs):
         assert root != lattice_env['config'].data_root
         assert assess_data_root(root)['state_digest'] == source['state_digest']
         reached.append(root)
+        command = original(_target, _snapshot, root, _evidence, **kwargs)
         from lattice import LatticeStore
         LatticeStore(LatticeConfig(data_root=root, axisvi_root=None)).create_project(ProjectCreate(title='invented by migration', purpose='must reject'))
-        return ['planted-corrupt-rehearsal']
+        return command
     monkeypatch.setattr(deployment, 'DEFAULT_DATA_ROOT', lattice_env['config'].data_root)
     monkeypatch.setattr(deployment, 'rehearse_candidate_initialization', corrupt_rehearsal)
-    target = tmp_path / 'candidate'
-    target.mkdir()
-    (target / 'runtime.json').write_bytes(b'candidate-runtime-fixture')
-    monkeypatch.setattr(deployment, 'candidate_provider_profile_catalog', lambda _target: {})
     with pytest.raises(OSError, match='changed source-schema rows in projects'):
-        deployment.qualify_candidate_migration(tmp_path / 'candidate', snapshot)
+        deployment.qualify_candidate_migration(candidate, snapshot)
     assert len(reached) == 1
     assert assess_data_root(lattice_env['config'].data_root)['state_digest'] == source['state_digest']
 
@@ -1790,7 +1788,7 @@ def test_snapshot_validation_releases_live_writers_without_changing_capture(latt
 
 
 @pytest.mark.oracle
-def test_candidate_migration_receipt_binds_inputs_and_base_record_counts(lattice_env, tmp_path, monkeypatch):
+def test_candidate_migration_receipt_binds_inputs_and_base_record_counts(lattice_env, tmp_path, monkeypatch, candidate):
     root = lattice_env['config'].data_root
     source = assess_data_root(root)
     # Count the planted source independently of Preservation and its receipt producer.
@@ -1801,19 +1799,20 @@ def test_candidate_migration_receipt_binds_inputs_and_base_record_counts(lattice
     expected_file_count += sum(1 for name in ('blobs', 'model-runs') if (root / name).is_dir() for path in (root / name).rglob('*') if path.is_file())
     assert expected_rows['projects'] > 0 and expected_file_count > 0
     snapshot = create_snapshot(root, backup_root=tmp_path / 'backups', reason='candidate-receipt-oracle', source_revision=source['state_digest'], schema_version=source['schema_version'], state_digest=source['state_digest'])
-    target = tmp_path / 'candidate'
-    target.mkdir()
-    (target / 'runtime.json').write_bytes(b'candidate-runtime-fixture')
     monkeypatch.setattr(deployment, 'DEFAULT_DATA_ROOT', root)
-    monkeypatch.setattr(deployment, 'rehearse_candidate_initialization', lambda _target, _snapshot, _root, _evidence: ['planted-initialization-command'])
-    monkeypatch.setattr(deployment, 'candidate_provider_profile_catalog', lambda _target: {})
-    deployment.qualify_candidate_migration(target, snapshot)
-    receipts = list((root / 'acceptance').glob('candidate-migration-*.json'))
-    assert len(receipts) == 1
-    value = json.loads(receipts[0].read_bytes())
+    receipt = deployment.qualify_candidate_migration(candidate, snapshot)
+    value = json.loads(receipt.read_bytes())
     validate_generated_object_envelope(value['generated_object'])
-    assert value['before'] == value['after'] == {'schema_version': source['schema_version'], 'state_digest': source['state_digest']}
-    assert value['generated_object']['sources'][0]['sha256'] == __import__('hashlib').sha256(b'candidate-runtime-fixture').hexdigest()
+    actual = assess_data_root(Path(value['restored_root']))
+    for key in ('schema_version', 'state_digest'):
+        assert value['before'][key] == source[key]
+        assert value['after'][key] == actual[key]
+    assert assess_data_root(root)['state_digest'] == source['state_digest']
+    assert receipt.is_relative_to(root/'runtime/migration-rehearsals')
+    assert not receipt.is_relative_to(root/'acceptance')
+    binding = receipt.parent/'binding.json'
+    assert value['generated_object']['sources'][0]['sha256'] == __import__('hashlib').sha256(binding.read_bytes()).hexdigest()
+    assert json.loads(binding.read_bytes())['candidate_manifest_sha256'] == __import__('hashlib').sha256((candidate/'runtime.json').read_bytes()).hexdigest()
     # The receipt counts retained rows, so empty tables have no entry.
     assert value['preserved_rows'] == {name: count for name, count in expected_rows.items() if count}
     assert value['preserved_file_count'] == expected_file_count

@@ -93,6 +93,35 @@ def run(arguments: list[str], *, cwd: Path = SOURCE_ROOT, env: dict[str, str] | 
     return result
 
 
+def candidate_python(target: Path, *arguments: str) -> list[str]:
+    """Keep the installed venv's site packages; ignore cwd, user site and PYTHON*.
+
+    Python's -I implies -E, -P and -s, but deliberately does not imply -S:
+    installed dependencies and the venv's own package must remain importable.
+    """
+    return [str(target / '.venv/bin/python'), '-I', '-B', *arguments]
+
+
+def preflight_candidate_imports(target: Path) -> dict:
+    """Prove native module origins without opening a Store or copying state."""
+    from lattice.migration_permit import preparation_deadline, remaining_seconds
+    from ops.installer_rehearsal import IMPORT_PROBE
+    manifest = json.loads((target/'runtime.json').read_bytes())
+    package = Path(manifest['module_locations']['lattice']).resolve(strict=True).parent
+    if not package.is_relative_to(target.resolve(strict=True)):
+        raise RollbackSnapshotStale('candidate package is outside its pinned runtime')
+    result = run(candidate_python(target, '-c', IMPORT_PROBE), cwd=target, capture=True,
+                 timeout=remaining_seconds(preparation_deadline()))
+    observed = json.loads(result.stdout)
+    expected = {name: str(package / filename) for name, filename in
+                (('lattice', '__init__.py'), ('store', 'store.py'), ('config', 'config.py'),
+                 ('migration_permit', 'migration_permit.py'), ('snapshot', 'snapshot.py'))}
+    from lattice.store import SCHEMA_VERSION
+    if observed != dict(modules=expected, schema_version=SCHEMA_VERSION):
+        raise RollbackSnapshotStale(f'candidate import binding differs: expected={expected}, observed={observed}')
+    return observed
+
+
 def exact_sha256(path: Path) -> str:
     from lattice.snapshot_index import check_resources
     check_resources()
@@ -126,7 +155,7 @@ def installed_runtime_version(target: Path) -> str:
     if match is None:
         raise RuntimeError(f"installed runtime identity has no stable package version: {target}")
     expected = match.group(1)
-    observed = run([str(target / ".venv" / "bin" / "python"), "-c", "import lattice; print(lattice.__version__)"], cwd=target, capture=True).stdout.decode("utf-8", errors="strict").strip()
+    observed = run([*candidate_python(target, "-c"), "import lattice; print(lattice.__version__)"], cwd=target, capture=True).stdout.decode("utf-8", errors="strict").strip()
     if observed != expected:
         raise RuntimeError(f"installed runtime package version disagrees with its identity: expected {expected}, observed {observed}")
     return expected
@@ -290,7 +319,7 @@ def canonical_runtime_manifest(value: dict, runtime_python: Path) -> bytes:
 
     encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
     result = subprocess.run(
-        [str(runtime_python), "-c", "import json,rfc8785,sys; sys.stdout.buffer.write(rfc8785.dumps(json.load(sys.stdin)))"],
+        [str(runtime_python), "-I", "-B", "-c", "import json,rfc8785,sys; sys.stdout.buffer.write(rfc8785.dumps(json.load(sys.stdin)))"],
         input=encoded,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1159,8 +1188,7 @@ def verify_candidate_backup(target: Path, snapshot: Path | None) -> None:
     from lattice.migration_permit import current_preparation_limits, preparation_deadline, remaining_seconds
     timeout = remaining_seconds(preparation_deadline())
     run([
-        str(target / ".venv" / "bin" / "python"),
-        "-c",
+        *candidate_python(target, "-c"),
         "import sys,json; from pathlib import Path; from lattice.diagnostics import assess_backup; "
         "from lattice.snapshot_verification import verify_snapshot_v5,ValidationLimits; root=Path(sys.argv[1]); "
         "from lattice.migration_permit import preparation_scope,PreparationLimits; "
@@ -1175,7 +1203,7 @@ def verify_candidate_backup(target: Path, snapshot: Path | None) -> None:
 def verify_candidate_workflow_packs(target: Path) -> None:
     """Validate shipped definitions before cutover, independently of external packs."""
     run([
-        str(target / ".venv" / "bin" / "python"), "-c",
+        *candidate_python(target, "-c"),
         "from lattice.config import WORKFLOW_PACK_ROOT; from lattice.workflows import WorkflowRegistry; "
         "failures=WorkflowRegistry(WORKFLOW_PACK_ROOT).catalogue()['failures']; "
         "\nif failures: raise RuntimeError(f'invalid bundled workflow packs: {failures}')",
@@ -1186,7 +1214,7 @@ def candidate_provider_profile_catalog(target: Path) -> dict:
     """Read admitted definitions from the frozen candidate without opening state."""
 
     result = run([
-        str(target / ".venv" / "bin" / "python"), "-c",
+        *candidate_python(target, "-c"),
         "import json; from lattice.execution import DEFAULT_ADAPTERS; from lattice.canonical import canonical_bytes,sha256_bytes; "
         "profiles=[base.select_model(model) for base in DEFAULT_ADAPTERS for model in base.supported_models or (base.model_code,)]; "
         "print(json.dumps({p.profile_id:dict(profile_id=p.profile_id,provider_code=p.provider_code,harness=p.harness,model_code=p.model_code,definition_json=canonical_bytes(p.definition()).decode(),definition_sha256=sha256_bytes(canonical_bytes(p.definition()))) for p in profiles}))",
@@ -1197,7 +1225,7 @@ def candidate_provider_profile_catalog(target: Path) -> dict:
     return catalog
 
 
-def rehearse_candidate_initialization(target: Path, snapshot: Path, root: Path, evidence: Path):
+def rehearse_candidate_initialization(target: Path, snapshot: Path, root: Path, evidence: Path, *, recovery_descriptor: int | None = None):
     """Authorize initialization only in this independently restored destination.
 
     The source's copied hold remains history, never rewritten or adopted. The
@@ -1213,12 +1241,18 @@ def rehearse_candidate_initialization(target: Path, snapshot: Path, root: Path, 
     identity = CutoverIdentity(root/'lattice.sqlite3')
     parent, child = socket.socketpair()
     deadline = preparation_deadline()
-    command = [str(target/'.venv/bin/python'), '-B', '-c',
+    command = [*candidate_python(target, '-c'),
         'import sys;from pathlib import Path;from lattice import LatticeStore,LatticeConfig;'
         'from lattice.migration_permit import MigrationPermit;'
         'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=None),'
-        'migration_permit=MigrationPermit(int(sys.argv[2]),deadline=float(sys.argv[3]),rehearsal=True))',
-        str(root), str(child.fileno()), str(deadline)]
+        'migration_permit=MigrationPermit(int(sys.argv[2]),deadline=float(sys.argv[3]),rehearsal=True));'
+        'import json,os,hashlib; p=Path(sys.argv[4]); q=p.with_suffix(".pending"); '
+        'f=q.open("x"); json.dump(dict(root=str(Path(sys.argv[1]).resolve()),module=str(Path(sys.modules["lattice.store"].__file__).resolve()),'
+        'grant_sha256=hashlib.sha256((p.parent/"initialization-grant.json").read_bytes()).hexdigest(),'
+        'command_sha256=hashlib.sha256((p.parent/"initialization-command.json").read_bytes()).hexdigest()),f); '
+        'f.flush(); os.fsync(f.fileno()); f.close(); q.rename(p); '
+        'd=os.open(p.parent,os.O_RDONLY); os.fsync(d); os.close(d)',
+        str(root), str(child.fileno()), str(deadline), str(evidence/'initialization-complete.json')]
     process = None
     try:
         evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1232,7 +1266,7 @@ def rehearse_candidate_initialization(target: Path, snapshot: Path, root: Path, 
             destination_identity=binding, snapshot=str(snapshot),
             snapshot_manifest_sha256=exact_sha256(snapshot/'snapshot.json'))), mode=0o600)
         with (evidence/'initialization.log').open('xb') as log:
-            process = subprocess.Popen(command, cwd=target, stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(child.fileno(),))
+            process = subprocess.Popen(command, cwd=target, stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(child.fileno(),) + (() if recovery_descriptor is None else (recovery_descriptor,)))
             child.close()
             request = json.loads(receive_permit_message(parent, deadline))
             module = Path(json.loads((target/'runtime.json').read_bytes())['module_locations']['lattice']).resolve().parent/'store.py'
@@ -1241,11 +1275,18 @@ def rehearse_candidate_initialization(target: Path, snapshot: Path, root: Path, 
                 current_schema=source_schema, target_schema=SCHEMA_VERSION, module=str(module),
                 pid=process.pid, destination_identity=binding)
             if request != expected or destination_identity(root) != binding:
-                raise RollbackSnapshotStale('rehearsal destination/candidate/schema binding differs')
+                # Paths, schema and inode identities only; no rows/environment.
+                allowed = set(expected)
+                diagnostic = dict(expected=expected, observed={k: request[k] for k in allowed if k in request},
+                                  differing_keys=sorted(k for k in allowed if request.get(k) != expected[k]),
+                                  destination_identity=destination_identity(root))
+                write_atomic(evidence/'binding-refusal.json', canonical_bytes(diagnostic), mode=0o600)
+                raise RollbackSnapshotStale(f'rehearsal destination/candidate/schema binding differs; see {evidence / "binding-refusal.json"}')
             identity.verify()
             remaining_seconds(deadline)
             identity.close()
             parent.settimeout(remaining_seconds(deadline))
+            write_atomic(evidence/'initialization-grant.json', canonical_bytes(expected), mode=0o600)
             parent.sendall(canonical_bytes(dict(approved=True, request=request, snapshot=str(snapshot),
                 manifest_sha256=exact_sha256(snapshot/'snapshot.json')))+b'\n')
             parent.close()
@@ -1263,53 +1304,17 @@ def rehearse_candidate_initialization(target: Path, snapshot: Path, root: Path, 
             process.wait(timeout=remaining_seconds(deadline))
 
 
-def qualify_candidate_migration(target: Path, snapshot: Path | None) -> None:
-    """Exercise the candidate's migration on an independent saved-state copy."""
+def qualify_candidate_migration(target: Path, snapshot: Path | None, *, evidence: Path | None = None) -> Path | None:
+    """Qualify or resume an exactly bound, retained independent rehearsal.
 
+    Explicit evidence selects one retained home; omission resolves the home
+    deterministically from the exact snapshot/candidate/source/configuration.
+    No receipt substitutes for later live currentness or publication authority.
+    """
     if snapshot is None:
-        return
-    from lattice.diagnostics import assess_data_root
-    from lattice.snapshot import temporary_restored_snapshot
-    from lattice.canonical import canonical_bytes, generated_object
-
-    print("Restoring temporary migration rehearsal copy", flush=True)
-    with temporary_restored_snapshot(snapshot, limits=preparation_inventory_limits()) as root:
-        print("Checking restored state integrity", flush=True)
-        online = json.loads((snapshot/'snapshot.json').read_bytes()).get('contract_version') == 'LatticeBackup/5.0'
-        captured = independent_database_report(root) if online else assess_data_root(root, limits=preparation_inventory_limits())
-        print("Capturing original rows and immutable-file identities", flush=True)
-        from lattice.migration_permit import Preservation
-        evidence = DEFAULT_DATA_ROOT / "acceptance" / "migration-rehearsals" / uuid.uuid4().hex
-        from lattice.migration_permit import current_preparation_limits, preparation_deadline
-        before = Preservation(evidence / "originals.sqlite3", limits=current_preparation_limits()).capture(root)
-        catalog = candidate_provider_profile_catalog(target)
-        command = rehearse_candidate_initialization(target, snapshot, root, evidence)
-        print("Checking preserved rows, history and immutable files", flush=True)
-        before.verify(root, catalog=catalog)
-        print("Checking migrated state integrity", flush=True)
-        report = independent_database_report(root) if online else assess_data_root(root, limits=preparation_inventory_limits())
-        if report["schema_version"] != report["expected_schema_version"]:
-            raise RuntimeError("candidate migration did not reach the supported schema")
-        receipt = {
-            "generated_object": generated_object(kind="lattice-candidate-migration", schema_name="lattice-candidate-migration", subject=f"lattice:upgrade:{target.name}", role="snapshot", sources=[
-                {"ref": f"file:{target / 'runtime.json'}", "revision": None, "sha256": exact_sha256(target / "runtime.json")},
-                {"ref": f"file:{snapshot / 'snapshot.json'}", "revision": None, "sha256": exact_sha256(snapshot / "snapshot.json")},
-                {"ref": f"file:{Path(__file__).resolve()}", "revision": None, "sha256": exact_sha256(Path(__file__).resolve())},
-            ], producer_name="lattice-installer", producer_version="4.1.0"),
-            "contract_version": "LatticeCandidateMigration/1.0",
-            "command": command, "runtime_id": target.name,
-            "before": {"state_digest": captured["state_digest"], "schema_version": captured["schema_version"]},
-            "after": {"state_digest": report["state_digest"], "schema_version": report["schema_version"]},
-            "preserved_rows": before.counts(),
-            "candidate_provider_profile_catalog": catalog,
-            "preparation": current_preparation_limits().identity(),
-            "preservation_spool": str(before.path),
-            "preserved_file_count": before.file_count,
-            "copy_retention": "disposable: reproduce by restoring the referenced snapshot",
-        }
-        path = DEFAULT_DATA_ROOT / "acceptance" / f"candidate-migration-{receipt['generated_object']['generated_at']}-{uuid.uuid4().hex}.json"
-        write_atomic(path, canonical_bytes(receipt), mode=0o600)
-        print(f"Candidate copied-store migration qualified at schema {report['schema_version']}: {path}", flush=True)
+        return None
+    from ops.installer_rehearsal import qualify
+    return qualify(sys.modules[__name__], target, snapshot, evidence=evidence)
 
 
 def restore_upgrade_database(snapshot: Path) -> None:
@@ -1390,8 +1395,7 @@ def restore_upgrade_database(snapshot: Path) -> None:
 
 def probe_runtime(target: Path) -> dict[str, str]:
     result = run([
-        str(target / ".venv" / "bin" / "python"),
-        "-c",
+        *candidate_python(target, "-c"),
         "import json,lattice; print(json.dumps({'lattice':lattice.__file__}))",
     ], cwd=target, capture=True)
     value = json.loads(result.stdout)
@@ -2128,7 +2132,7 @@ def migrate_database_for_publication(target: Path, snapshot: Path | None, *, mig
         fcntl.flock(descriptor, fcntl.LOCK_SH)
         if migration_permit is None:
             run([
-                str(target / '.venv' / 'bin' / 'python'), '-c',
+                *candidate_python(target, '-c'),
                 'import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])))',
                 str(DEFAULT_DATA_ROOT), str(AXISVI_ROOT),
             ], cwd=target, pass_fds=(descriptor,))
@@ -2240,7 +2244,7 @@ def prepare_scheduled_components(target: Path, sources: ScheduledSources | None)
         write_atomic(home / name, raw, mode=0o400)
     # Use the installed candidate's real parser and verifier assembly, not the
     # installer's imported source. This code never starts a backup or a service.
-    run([str(target / '.venv/bin/python'), '-B', '-c',
+    run([*candidate_python(target, '-c'),
          "import sys; from pathlib import Path; from lattice import backup_operator as o; "
          "_,c=o.configuration(Path(sys.argv[1])); root=Path(sys.argv[2]).resolve(); "
          "assert Path(c['source']).resolve()==root, 'operator source differs'; "
@@ -2692,7 +2696,7 @@ class PublicationPermit:
         from lattice.migration_permit import remaining_seconds, receive_permit_message, preparation_deadline
         deadline = preparation_deadline(self.limits.seconds)
         parent,child = socket.socketpair()
-        command = [str(self.target/'.venv/bin/python'),'-B','-c',
+        command = [*candidate_python(self.target, '-c'),
             'import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; '
             'from lattice.migration_permit import MigrationPermit; '
             'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])),migration_permit=MigrationPermit(int(sys.argv[3]),deadline=float(sys.argv[4])))',
@@ -2815,6 +2819,7 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
     inputs.file(input_home/'preparation.json')
     identity = None
     try:
+        preflight_candidate_imports(target)
         scheduled = prepare_scheduled_components(target, scheduled_sources)
         inputs.file(target / 'scheduled-backup.json')
         for name in scheduled['files']:
