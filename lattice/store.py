@@ -681,7 +681,9 @@ class LatticeStore:
     NEIGHBORHOOD_MAX_NODES = 5000
     NEIGHBORHOOD_MAX_EDGES = 10000
 
-    def __init__(self, config: LatticeConfig, *, migration_permit=None) -> None:
+    def __init__(self, config: LatticeConfig, *, migration_permit=None, restricted_migration: bool = False) -> None:
+        if restricted_migration and migration_permit is None:
+            raise TypeError('restricted migration requires an inherited MigrationPermit')
         if migration_permit is not None:
             from .migration_permit import MigrationPermit
             if type(migration_permit) is not MigrationPermit:
@@ -714,7 +716,7 @@ class LatticeStore:
                     return
                 self._initialize_schema(conn)
             else:
-                self._initialize_schema(conn, migration_permit=migration_permit)
+                self._initialize_schema(conn, migration_permit=migration_permit, restricted=restricted_migration)
 
     @staticmethod
     def _require_initialization_authority(conn: sqlite3.Connection) -> None:
@@ -726,7 +728,7 @@ class LatticeStore:
             if current['phase'] != 'serving':
                 raise maintenance.MaintenanceDeferred(current, 'schema initialization')
 
-    def _initialize_schema(self, conn: sqlite3.Connection, *, migration_permit=None) -> None:
+    def _initialize_schema(self, conn: sqlite3.Connection, *, migration_permit=None, restricted=False) -> None:
         # One writer reservation covers DDL, backfills, helper migrations and
         # qualification. A hold either precedes it and refuses all work, or
         # follows its commit. Legacy table reconstruction needs FK checks
@@ -752,6 +754,12 @@ class LatticeStore:
                 if (current['phase'] != 'serving' and current.get('identity') != maintenance.identity(self, conn)
                         and not migration_permit.rehearsal_authorized):
                     raise maintenance.MaintenanceDeferred(current, 'migration identity mismatch')
+            if restricted:
+                from .restricted_upgrade import migrate
+                migrate(self, conn)
+                conn.commit()
+                self.open_validation = {'mode': 'restricted-16-to-17', 'current_rows_verified': True}
+                return
             # complete_statement understands trigger bodies containing semicolons;
             # executescript would implicitly COMMIT and lose the hold exclusion.
             statement = ''
