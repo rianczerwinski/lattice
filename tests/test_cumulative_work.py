@@ -587,3 +587,75 @@ def test_lost_reservation_response_requires_revision_inspection(lattice_env, mon
         registry.reserve(item["work_id"], request_value)
     assert registry.get(item["work_id"])["lease"]["lease_id"] == retained["lease"]["lease_id"]
 
+
+@pytest.mark.parametrize("action", ["propose", "reserve"])
+def test_truncated_http_response_after_commit_preserves_recovery(lattice_env, monkeypatch, action):
+    import http.client
+    import io
+
+    from lattice.client import LatticeClient, LatticeClientError
+
+    registry = CumulativeWorkRegistry(lattice_env["store"], successful_search())
+    value = proposal(f"truncated-http-{action}")
+    initial = registry.propose(value) if action == "reserve" else None
+    committed = []
+    partial = b'{"work_id":'
+    missing_bytes = 100
+
+    class TruncatedSocket:
+        def makefile(self, mode):
+            assert mode == "rb"
+            return io.BytesIO(
+                b"HTTP/1.1 200 OK\r\nContent-Length: "
+                + str(len(partial) + missing_bytes).encode("ascii")
+                + b"\r\nContent-Type: application/json\r\n\r\n" + partial
+            )
+
+    def urlopen(request, *, timeout):
+        assert request.get_method() == "POST"
+        payload = json.loads(request.data)
+        if action == "propose":
+            assert request.full_url.endswith("/api/v1/work/proposals")
+            committed.append(registry.propose(WorkProposalV1.model_validate(payload)))
+        else:
+            assert request.full_url.endswith(f"/api/v1/work/{initial['work_id']}/reserve")
+            committed.append(registry.reserve(initial["work_id"], WorkReserveV1.model_validate(payload)))
+        # Use the real HTTP reader so EOF raises IncompleteRead after the commit.
+        response = http.client.HTTPResponse(TruncatedSocket())
+        response.begin()
+        return response
+
+    monkeypatch.setattr("lattice.client.urllib.request.urlopen", urlopen)
+    client = LatticeClient("http://unused", "synthetic-token", "unused")
+    with pytest.raises(LatticeClientError) as error:
+        if action == "propose":
+            client.work_propose(value)
+        else:
+            client.work_action(initial["work_id"], "reserve", reserve_request(initial))
+
+    assert len(committed) == 1  # An unknown outcome must never trigger automatic replay.
+    transport_error = error.value.__cause__
+    assert isinstance(transport_error, LatticeClientError)
+    cause = transport_error.__cause__
+    assert isinstance(cause, http.client.IncompleteRead)
+    assert cause.partial == partial
+    assert cause.expected == missing_bytes
+    assert "IncompleteRead" in str(error.value)
+    item = committed[0]
+    assert f"lattice work show {item['work_id']} --json" in str(error.value)
+    assert "outcome may be unknown" in str(error.value)
+    if action == "propose":
+        assert "same proposal and idempotency key" in str(error.value)
+    else:
+        assert "revision/timeline before any retry" in str(error.value)
+
+    reopened = CumulativeWorkRegistry(LatticeStore(lattice_env["config"]), successful_search())
+    retained = reopened.get(item["work_id"])
+    assert retained["current_artifact_id"] == item["current_artifact_id"]
+    assert retained["revision"] == item["revision"]
+    assert retained["lease"] == item["lease"]
+    assert retained["state"] == ("proposed" if action == "propose" else "active")
+    assert len(reopened.list()["items"]) == 1
+    if action == "reserve":
+        assert retained["revision"] == initial["revision"] + 1
+

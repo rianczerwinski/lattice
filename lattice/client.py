@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -146,7 +147,7 @@ class LatticeClient:
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")[:4000]
             raise LatticeClientError(f"Lattice returned HTTP {error.code}: {detail}") from error
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.IncompleteRead, json.JSONDecodeError) as error:
             raise LatticeClientError(f"Lattice request failed: {error}") from error
 
     def _request_bytes(self, path: str, *, timeout: float = 35.0) -> bytes:
