@@ -658,6 +658,8 @@ def parser() -> argparse.ArgumentParser:
     subparsers = root.add_subparsers(dest="command", required=True)
     from .conversation_cli import add_parser
     add_parser(subparsers)
+    from .cumulative_work_cli import add_parser as add_work_parser
+    add_work_parser(subparsers)
 
     serve = subparsers.add_parser("serve", help="run the single-origin Lattice service")
     serve.add_argument("--port", type=int)

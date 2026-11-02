@@ -81,6 +81,52 @@ class LatticeClient:
     def conversation_observations(self, conversation_id: str, *, after: int = 0, limit: int = 100):
         return self._request("GET",f"/api/v1/conversations/{urllib.parse.quote(conversation_id,safe='')}/observations?"+urllib.parse.urlencode({"after":after,"limit":limit}))
 
+    def work_propose(self, request: Any) -> dict[str, Any]:
+        from .cumulative_work_contracts import WorkProposalV1, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, cumulative_work_id
+
+        value = request if isinstance(request, WorkProposalV1) else WorkProposalV1.model_validate(request)
+        payload = value.model_dump(mode="json")
+        timeout = len(value.search_queries) * WORK_CORPUS_QUERY_TIMEOUT_SECONDS + 35.0
+        try:
+            return self._request("POST", "/api/v1/work/proposals", payload, timeout=timeout)
+        except LatticeClientError as error:
+            work_id = cumulative_work_id(value.idempotency_key)
+            raise LatticeClientError(
+                f"{error}. Proposal outcome may be unknown; inspect with lattice work show {work_id} --json. "
+                "Retry only the same proposal and idempotency key; admission of expensive work still requires a live lease."
+            ) from error
+
+    def work_list(self, *, state: str | None = None, scope_ref: str | None = None, query: str | None = None, limit: int = 100) -> dict[str, Any]:
+        parameters: dict[str, Any] = {"limit": limit}
+        if state is not None:
+            parameters["state"] = state
+        if scope_ref is not None:
+            parameters["scope_ref"] = scope_ref
+        if query is not None:
+            parameters["query"] = query
+        return self._request("GET", "/api/v1/work?" + urllib.parse.urlencode(parameters))
+
+    def work_status(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/work/status")
+
+    def work_get(self, work_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/work/{urllib.parse.quote(work_id, safe='')}")
+
+    def work_action(self, work_id: str, action: str, request: Any) -> dict[str, Any]:
+        from .cumulative_work_contracts import MAX_WORK_QUERIES, WORK_CORPUS_QUERY_TIMEOUT_SECONDS
+
+        if action not in {"refresh", "reserve", "claim", "renew", "checkpoint", "wait", "finish"}:
+            raise ValueError("unknown cumulative-work operation")
+        payload = request.model_dump(mode="json") if hasattr(request, "model_dump") else request
+        timeout = MAX_WORK_QUERIES * WORK_CORPUS_QUERY_TIMEOUT_SECONDS + 35.0 if action == "refresh" else 35.0
+        try:
+            return self._request("POST", f"/api/v1/work/{urllib.parse.quote(work_id, safe='')}/{action}", payload, timeout=timeout)
+        except LatticeClientError as error:
+            raise LatticeClientError(
+                f"{error}. {action} outcome may be unknown; inspect with lattice work show {work_id} --json "
+                "and compare revision/timeline before any retry. Do not assume failure means no committed transition."
+            ) from error
+
     def _request(self, method: str, path: str, payload: dict[str, Any] | None = None, *, timeout: float = 35.0) -> Any:
         data = canonical_bytes(payload) if payload is not None else None
         request = urllib.request.Request(

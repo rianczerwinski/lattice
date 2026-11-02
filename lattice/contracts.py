@@ -29,6 +29,11 @@ class EdgeRelation(StrEnum):
     concerns = "concerns"
     scoped_by = "scoped_by"
     produced = "produced"
+    satisfied_by = "satisfied_by"
+    extends = "extends"
+    overlaps = "overlaps"
+    contradicts = "contradicts"
+    distinct_from = "distinct_from"
 
 
 class BlockDisposition(StrEnum):

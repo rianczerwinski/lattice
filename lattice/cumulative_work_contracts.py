@@ -1,0 +1,247 @@
+"""Strict public contracts for cumulative, utility-deduplicated work."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .canonical import sha256_bytes
+
+
+MAX_WORK_QUERIES = 20
+MAX_WORK_DISPOSITIONS = 1000
+WORK_CORPUS_QUERY_TIMEOUT_SECONDS = 120.0
+
+
+def cumulative_work_id(idempotency_key: str) -> str:
+    """The inspection identity is available even when a proposal response is lost."""
+    return "work_" + sha256_bytes(idempotency_key.encode("utf-8"))[:40]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def _validate_unique_printable(values: list[str], label: str) -> list[str]:
+    if len(values) != len(set(values)):
+        raise ValueError(f"{label} must be unique")
+    for value in values:
+        if not value or len(value) > 1000 or any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise ValueError(f"{label} must be non-empty printable strings")
+    return values
+
+
+class WorkUtilityV1(StrictModel):
+    """The observable utility of the work, independent of its implementation."""
+
+    domain: str = Field(min_length=1, max_length=300)
+    operation: str = Field(min_length=1, max_length=300)
+    subjects: list[str] = Field(min_length=1, max_length=100)
+    deliverables: list[str] = Field(min_length=1, max_length=100)
+    scope: list[str] = Field(default_factory=list, max_length=200)
+    constraints: list[str] = Field(default_factory=list, max_length=200)
+    acceptance_criteria: list[str] = Field(default_factory=list, max_length=200)
+    freshness: str | None = Field(default=None, min_length=1, max_length=1000)
+    stable_key: str | None = Field(default=None, min_length=1, max_length=500)
+
+    @field_validator("subjects", "deliverables", "scope", "constraints", "acceptance_criteria")
+    @classmethod
+    def entries_are_unique_and_printable(cls, value: list[str], info) -> list[str]:
+        return _validate_unique_printable(value, info.field_name.replace("_", " "))
+
+
+class WorkCorpusPolicyV1(StrictModel):
+    sources: list[Literal["octopus"]] = Field(default_factory=lambda: ["octopus"], min_length=1, max_length=4)
+    required: Literal[True] = True
+    max_results_per_query: int = Field(default=200, ge=1, le=1000)
+    max_coverage_age_seconds: int = Field(default=3600, ge=60, le=604_800)
+
+    @field_validator("sources")
+    @classmethod
+    def sources_are_unique(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("corpus sources must be unique")
+        return value
+
+
+class OctopusSearchIssueV2(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    code: str = Field(min_length=1)
+    affectsCompleteness: bool
+    reason: str = ""
+
+
+class OctopusSearchLegV2(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    path: str
+    op: str
+    matches: int = Field(ge=0)
+    complete: bool
+    backend: str
+
+
+class OctopusSearchCoverageV2(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    eligibleConversations: int = Field(ge=0)
+    matchedConversations: int = Field(ge=0)
+    returnedConversations: int = Field(ge=0)
+    legs: list[OctopusSearchLegV2]
+
+
+class OctopusSearchResponseV2(BaseModel):
+    """The Octopus facts needed to distinguish complete coverage from one result page."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schemaVersion: Literal[2]
+    outcome: Literal["success", "degraded", "failed"]
+    complete: bool
+    issues: list[OctopusSearchIssueV2]
+    results: list[dict[str, Any]]
+    matched: int = Field(ge=0)
+    offset: int = Field(ge=0)
+    limit: int = Field(ge=1)
+    coverage: OctopusSearchCoverageV2
+
+    @model_validator(mode="after")
+    def counters_and_completeness_agree(self) -> "OctopusSearchResponseV2":
+        if self.matched != self.coverage.matchedConversations:
+            raise ValueError("Octopus matched count disagrees with coverage")
+        if len(self.results) != self.coverage.returnedConversations:
+            raise ValueError("Octopus results length disagrees with coverage")
+        if self.coverage.returnedConversations > self.matched:
+            raise ValueError("Octopus returned count exceeds matched count")
+        if self.complete and any(not leg.complete for leg in self.coverage.legs):
+            raise ValueError("Octopus complete response contains an incomplete leg")
+        if self.outcome == "failed" and self.complete:
+            raise ValueError("Octopus failed response cannot be complete")
+        return self
+
+
+class WorkProposalV1(StrictModel):
+    contract_version: Literal["CumulativeWorkProposal/1.0"] = "CumulativeWorkProposal/1.0"
+    idempotency_key: str = Field(min_length=8, max_length=300, pattern=r"^[^\x00-\x1f\x7f]+$")
+    title: str = Field(min_length=1, max_length=300)
+    objective: str = Field(min_length=1, max_length=20_000)
+    utility: WorkUtilityV1
+    search_queries: list[str] = Field(min_length=1, max_length=MAX_WORK_QUERIES)
+    scope_refs: list[str] = Field(default_factory=list, max_length=200)
+    owning_task_ref: str = Field(min_length=1, max_length=500, pattern=r"^[^\x00-\x1f\x7f]+$")
+    proposed_by: str = Field(min_length=1, max_length=500, pattern=r"^[^\x00-\x1f\x7f]+$")
+    corpus: WorkCorpusPolicyV1 = Field(default_factory=WorkCorpusPolicyV1)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("search_queries", "scope_refs")
+    @classmethod
+    def lists_are_unique_and_printable(cls, value: list[str], info) -> list[str]:
+        return _validate_unique_printable(value, info.field_name.replace("_", " "))
+
+
+class WorkRelation(StrEnum):
+    satisfies = "satisfies"
+    extends = "extends"
+    overlaps = "overlaps"
+    contradicts = "contradicts"
+    distinct = "distinct"
+    irrelevant = "irrelevant"
+
+
+class WorkCandidateDispositionV1(StrictModel):
+    candidate_ref: str = Field(min_length=1, max_length=1000, pattern=r"^[^\x00-\x1f\x7f]+$")
+    relation: WorkRelation
+    basis: str = Field(min_length=1, max_length=20_000)
+    remaining_utility: str | None = Field(default=None, min_length=1, max_length=20_000)
+
+    @model_validator(mode="after")
+    def extensions_name_remaining_utility(self) -> "WorkCandidateDispositionV1":
+        if self.relation == WorkRelation.extends and self.remaining_utility is None:
+            raise ValueError("an extension must state the remaining utility")
+        if self.relation != WorkRelation.extends and self.remaining_utility is not None:
+            raise ValueError("remaining utility belongs only to an extension")
+        return self
+
+
+class WorkReserveV1(StrictModel):
+    contract_version: Literal["CumulativeWorkReservation/1.0"] = "CumulativeWorkReservation/1.0"
+    expected_revision: int = Field(ge=1)
+    expected_coverage_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    owner_ref: str = Field(min_length=1, max_length=500, pattern=r"^[^\x00-\x1f\x7f]+$")
+    lease_seconds: int = Field(default=900, ge=60, le=86_400)
+    dispositions: list[WorkCandidateDispositionV1] = Field(default_factory=list, max_length=MAX_WORK_DISPOSITIONS)
+
+    @field_validator("dispositions")
+    @classmethod
+    def candidates_are_unique(cls, value: list[WorkCandidateDispositionV1]) -> list[WorkCandidateDispositionV1]:
+        refs = [item.candidate_ref for item in value]
+        if len(refs) != len(set(refs)):
+            raise ValueError("candidate dispositions must be unique")
+        return value
+
+
+class WorkRefreshV1(StrictModel):
+    expected_revision: int = Field(ge=1)
+
+
+class WorkClaimV1(StrictModel):
+    expected_revision: int = Field(ge=1)
+    owner_ref: str = Field(min_length=1, max_length=500, pattern=r"^[^\x00-\x1f\x7f]+$")
+    reason: str = Field(min_length=1, max_length=4000)
+    lease_seconds: int = Field(default=900, ge=60, le=86_400)
+
+
+class WorkRenewV1(StrictModel):
+    expected_revision: int = Field(ge=1)
+    lease_id: str = Field(min_length=1, max_length=200)
+    lease_seconds: int = Field(default=900, ge=60, le=86_400)
+
+
+class WorkCheckpointV1(StrictModel):
+    expected_revision: int = Field(ge=1)
+    lease_id: str = Field(min_length=1, max_length=200)
+    summary: str = Field(min_length=1, max_length=20_000)
+    content: str = Field(min_length=1, max_length=2_000_000)
+    completed: list[str] = Field(default_factory=list, max_length=10_000)
+    remaining: list[str] = Field(default_factory=list, max_length=10_000)
+    failed: list[str] = Field(default_factory=list, max_length=10_000)
+    renew_lease_seconds: int | None = Field(default=None, ge=60, le=86_400)
+
+    @field_validator("completed", "remaining", "failed")
+    @classmethod
+    def progress_entries_are_unique(cls, value: list[str], info) -> list[str]:
+        return _validate_unique_printable(value, info.field_name)
+
+
+class WorkWaitV1(StrictModel):
+    expected_revision: int = Field(ge=1)
+    lease_id: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
+
+
+class WorkFinishV1(StrictModel):
+    expected_revision: int = Field(ge=1)
+    lease_id: str = Field(min_length=1, max_length=200)
+    outcome: Literal["completed", "failed", "abandoned"]
+    result_kind: Literal["result", "negative-result", "failure"]
+    summary: str = Field(min_length=1, max_length=20_000)
+    content: str = Field(min_length=1, max_length=2_000_000)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=10_000)
+    reusable_queries: list[str] = Field(default_factory=list, max_length=1000)
+
+    @field_validator("evidence_refs", "reusable_queries")
+    @classmethod
+    def result_entries_are_unique(cls, value: list[str], info) -> list[str]:
+        return _validate_unique_printable(value, info.field_name.replace("_", " "))
+
+    @model_validator(mode="after")
+    def outcome_and_result_kind_agree(self) -> "WorkFinishV1":
+        if self.outcome == "completed" and self.result_kind == "failure":
+            raise ValueError("completed work cannot publish a failure record")
+        if self.outcome == "failed" and self.result_kind != "failure":
+            raise ValueError("failed work requires a failure record")
+        return self
+

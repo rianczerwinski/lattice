@@ -1,0 +1,1021 @@
+"""Cumulative work registry over Lattice's existing durable primitives.
+
+The registry does not equate similar bytes with equivalent work. It creates a
+high-recall candidate set, retains the exact search coverage, and makes an
+explicit utility relation a precondition of reservation.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from copy import deepcopy
+from typing import Any, Callable
+
+from .canonical import canonical_bytes, generated_object, opaque_id, sha256_bytes, stamp, strict_json_loads
+from .contracts import BlockStatus, ContextBlockCreate, EdgeRelation
+from .cumulative_work_contracts import (
+    MAX_WORK_DISPOSITIONS,
+    WORK_CORPUS_QUERY_TIMEOUT_SECONDS,
+    cumulative_work_id,
+    OctopusSearchResponseV2,
+    WorkCandidateDispositionV1,
+    WorkCheckpointV1,
+    WorkClaimV1,
+    WorkFinishV1,
+    WorkProposalV1,
+    WorkRelation,
+    WorkRenewV1,
+    WorkReserveV1,
+    WorkWaitV1,
+)
+from .store import LatticeConflict, LatticeNotFound, LatticeStore
+
+
+LOGGER = logging.getLogger(__name__)
+PROJECT_ID = "project_cumulative_work"
+PROJECT_TITLE = "Cumulative work registry"
+PROJECT_PURPOSE = "Utility-level prior-work resolution, atomic reservations, and durable reusable results."
+ARTIFACT_KIND = "cumulative-work"
+SUBJECT_TYPE = "cumulative-work"
+GENERATION_EVENT = "work.generation-published"
+TERMINAL_STATES = {"completed", "failed", "abandoned", "superseded"}
+ACTIVE_STATES = {"active", "waiting"}
+
+
+def _tokens(*values: Any) -> set[str]:
+    result: set[str] = set()
+    stack = list(values)
+    while stack:
+        value = stack.pop()
+        if isinstance(value, str):
+            result.update(token for token in re.findall(r"[^\W_]{3,}", value.casefold()) if token not in {
+                "and", "the", "for", "from", "with", "that", "this", "into", "using", "work", "result",
+            })
+        elif isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return result
+
+
+def _jaccard(left: set[str], right: set[str]) -> float:
+    return len(left & right) / len(left | right) if left or right else 0.0
+
+
+def _logical_intent(proposal: WorkProposalV1) -> dict[str, Any]:
+    return {
+        "objective": proposal.objective,
+        "utility": proposal.utility.model_dump(mode="json"),
+    }
+
+
+def _octopus_ref(result: dict[str, Any]) -> str:
+    for key in ("conversation_id", "conversationId", "id", "uuid", "source_id", "sourceId"):
+        value = result.get(key)
+        if isinstance(value, str) and value:
+            return f"octopus:conversation:{value}"
+    return "octopus:result:" + sha256_bytes(canonical_bytes(result))
+
+
+class OctopusCorpusSearch:
+    """One human-paced localhost request per declared query, without retries."""
+
+    def __init__(self, base_url: str, *, timeout: float = WORK_CORPUS_QUERY_TIMEOUT_SECONDS) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def __call__(self, query: str, top: int) -> dict[str, Any]:
+        request_body = {
+            "object": "conversation",
+            "query": {
+                "op": "bool",
+                "should": [
+                    {"op": "text", "query": query},
+                    {"op": "semantic", "query": query, "level": "conversation", "top": max(top, 50)},
+                ],
+                "minimum_should_match": 1,
+            },
+            "sort": [{"field": "score", "direction": "desc"}],
+            "limit": top,
+            "offset": 0,
+            "include_deleted": False,
+            "include_reviews": False,
+            "assurance": "verified",
+        }
+        raw_request = canonical_bytes(request_body)
+        request = urllib.request.Request(
+            self.base_url + "/api/search/query",
+            data=raw_request,
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read()
+                payload = strict_json_loads(raw)
+                if not isinstance(payload, dict):
+                    raise ValueError("Octopus search response is not an object")
+                OctopusSearchResponseV2.model_validate(payload)
+                return {
+                    "query": query,
+                    "request": request_body,
+                    "request_sha256": sha256_bytes(raw_request),
+                    "http_status": response.status,
+                    "response": payload,
+                }
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")[:20_000]
+            LOGGER.warning("Octopus cumulative-work search returned HTTP %s: %s", error.code, detail)
+            return {
+                "query": query,
+                "request": request_body,
+                "request_sha256": sha256_bytes(raw_request),
+                "http_status": error.code,
+                "response": {
+                    "schemaVersion": 2,
+                    "outcome": "failed",
+                    "complete": False,
+                    "results": [],
+                    "issues": [{"code": "HTTP_ERROR", "affectsCompleteness": True, "reason": detail}],
+                    "matched": 0,
+                    "offset": 0,
+                    "limit": top,
+                    "coverage": {"eligibleConversations": 0, "matchedConversations": 0, "returnedConversations": 0, "legs": []},
+                },
+            }
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as error:
+            LOGGER.warning("Octopus cumulative-work search is unavailable: %s", error)
+            return {
+                "query": query,
+                "request": request_body,
+                "request_sha256": sha256_bytes(raw_request),
+                "http_status": None,
+                "response": {
+                    "schemaVersion": 2,
+                    "outcome": "failed",
+                    "complete": False,
+                    "results": [],
+                    "issues": [{"code": "LEG_UNAVAILABLE", "affectsCompleteness": True, "reason": str(error)}],
+                    "matched": 0,
+                    "offset": 0,
+                    "limit": top,
+                    "coverage": {"eligibleConversations": 0, "matchedConversations": 0, "returnedConversations": 0, "legs": []},
+                },
+            }
+
+
+class CumulativeWorkRegistry:
+    def __init__(self, store: LatticeStore, corpus_search: Callable[[str, int], dict[str, Any]] | None = None) -> None:
+        self.store = store
+        self.corpus_search = corpus_search or OctopusCorpusSearch(store.config.octopus_base_url)
+
+    def _ensure_project(self, conn) -> None:
+        row = conn.execute("SELECT title,purpose,workflow_pack FROM projects WHERE project_id=?", (PROJECT_ID,)).fetchone()
+        if row is not None:
+            if row["workflow_pack"] is not None:
+                raise LatticeConflict("the cumulative-work project identity is owned by a workflow project")
+            return
+        now = stamp()
+        conn.execute(
+            "INSERT INTO projects(project_id,title,purpose,workflow_pack,created_at) VALUES(?,?,?,NULL,?)",
+            (PROJECT_ID, PROJECT_TITLE, PROJECT_PURPOSE, now),
+        )
+        self.store._event(
+            conn,
+            project_id=PROJECT_ID,
+            event_type="project.created",
+            subject_type="project",
+            subject_id=PROJECT_ID,
+            payload={"title": PROJECT_TITLE, "purpose": PROJECT_PURPOSE, "workflow_pack": None},
+        )
+
+    @staticmethod
+    def _current_rows(conn) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """SELECT e.subject_id AS work_id,e.seq,e.payload_json,a.artifact_id,a.content_sha256,a.generated_json
+               FROM events e
+               JOIN (
+                   SELECT subject_id,MAX(seq) AS seq
+                   FROM events
+                   WHERE subject_type=? AND event_type=?
+                   GROUP BY subject_id
+               ) latest ON latest.seq=e.seq
+               JOIN artifacts a ON a.artifact_id=json_extract(e.payload_json,'$.artifact_id')
+               ORDER BY e.seq""",
+            (SUBJECT_TYPE, GENERATION_EVENT),
+        )
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            payload = strict_json_loads(row["payload_json"])
+            document = strict_json_loads(row["generated_json"])
+            if not isinstance(payload, dict) or not isinstance(document, dict):
+                raise LatticeConflict("cumulative-work history contains a malformed generation")
+            envelope = document.get("generated_object")
+            if not isinstance(envelope, dict) or envelope.get("artifact_id") != row["artifact_id"] or envelope.get("subject") != row["work_id"]:
+                raise LatticeConflict("cumulative-work generation identity disagrees with its ledger event")
+            if payload.get("content_sha256") != row["content_sha256"] or sha256_bytes(canonical_bytes(document)) != row["content_sha256"]:
+                raise LatticeConflict("cumulative-work generation bytes disagree with their ledger event")
+            result.append({
+                "work_id": row["work_id"],
+                "event_seq": row["seq"],
+                "artifact_id": row["artifact_id"],
+                "content_sha256": row["content_sha256"],
+                "document": document,
+            })
+        return result
+
+    @classmethod
+    def _current_in_transaction(cls, conn, work_id: str) -> dict[str, Any]:
+        for item in cls._current_rows(conn):
+            if item["work_id"] == work_id:
+                return item
+        raise LatticeNotFound(work_id)
+
+    def _block(
+        self,
+        conn,
+        *,
+        semantic_type: str,
+        content: bytes,
+        evidence_level: str,
+        source_ref: str | None = None,
+        source_sha256: str | None = None,
+        transformation: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        block_id = opaque_id("block")
+        digest = self.store.blobs.put(content)
+        value = ContextBlockCreate(
+            project_id=PROJECT_ID,
+            semantic_type=semantic_type,
+            content=content.decode("utf-8"),
+            status=BlockStatus.active,
+            source_ref=source_ref,
+            source_sha256=source_sha256,
+            authority="cumulative-work-registry",
+            evidence_level=evidence_level,
+            sensitivity="private",
+            transformation=transformation,
+        )
+        self.store._insert_context_block(
+            conn,
+            value,
+            block_id=block_id,
+            content=content,
+            digest=digest,
+            now=stamp(),
+            issuer_kind="cumulative-work-registry",
+            issuer_ref="CumulativeWork/1.0",
+        )
+        return {"block_id": block_id, "sha256": digest}
+
+    @staticmethod
+    def _block_source(block: dict[str, str]) -> dict[str, str | None]:
+        return {"ref": f"lattice:block/{block['block_id']}", "revision": None, "sha256": block["sha256"]}
+
+    def _publish(
+        self,
+        conn,
+        *,
+        body: dict[str, Any],
+        action: str,
+        sources: list[dict[str, str | None]],
+        predecessor: dict[str, Any] | None = None,
+        event_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        work_id = body["work_id"]
+        parent_artifact_id = predecessor["artifact_id"] if predecessor else None
+        if predecessor is not None:
+            sources = [
+                {"ref": f"lattice:artifact/{predecessor['artifact_id']}", "revision": None, "sha256": predecessor["content_sha256"]},
+                *sources,
+            ]
+        body = deepcopy(body)
+        body["generated_object"] = generated_object(
+            kind="lattice.cumulative-work",
+            schema_name="cumulative-work",
+            schema_version=1,
+            subject=work_id,
+            sources=sources,
+            parent_artifact_id=parent_artifact_id,
+            commitment={
+                "fields": ["intent", "intent_sha256"],
+                "sealed_at": body["created_at"],
+                "supersedes": None,
+                "change_reason": None,
+            },
+        )
+        raw = canonical_bytes(body)
+        digest = self.store.blobs.put(raw)
+        artifact_id = body["generated_object"]["artifact_id"]
+        conn.execute(
+            "INSERT INTO artifacts(artifact_id,project_id,artifact_kind,generated_json,content_sha256,created_at) VALUES(?,?,?,?,?,?)",
+            (artifact_id, PROJECT_ID, ARTIFACT_KIND, raw.decode("utf-8"), digest, stamp()),
+        )
+        self.store._event(
+            conn,
+            project_id=PROJECT_ID,
+            event_type="artifact.created",
+            subject_type="artifact",
+            subject_id=artifact_id,
+            payload={"artifact_kind": ARTIFACT_KIND, "content_sha256": digest, "work_id": work_id, "revision": body["revision"]},
+        )
+        self.store._event(
+            conn,
+            project_id=PROJECT_ID,
+            event_type=GENERATION_EVENT,
+            subject_type=SUBJECT_TYPE,
+            subject_id=work_id,
+            payload={
+                "artifact_id": artifact_id,
+                "content_sha256": digest,
+                "revision": body["revision"],
+                "state": body["state"],
+                "action": action,
+                **(event_payload or {}),
+            },
+        )
+        if predecessor is not None:
+            self.store._insert_edge(
+                conn,
+                project_id=PROJECT_ID,
+                relation=EdgeRelation.supersedes,
+                source_type="artifact",
+                source_id=artifact_id,
+                source_revision=digest,
+                target_type="artifact",
+                target_id=predecessor["artifact_id"],
+                target_revision=predecessor["content_sha256"],
+                metadata={"work_id": work_id, "revision": body["revision"]},
+            )
+        return {"work_id": work_id, "artifact_id": artifact_id, "content_sha256": digest, "document": body}
+
+    @staticmethod
+    def _score_candidate(proposal: dict[str, Any], candidate: dict[str, Any]) -> tuple[float, str | None]:
+        if proposal["intent_sha256"] == candidate.get("intent_sha256"):
+            return 1.0, "exact-intent"
+        left = proposal["intent"]["utility"]
+        right = candidate["intent"]["utility"]
+        left_key = left.get("stable_key")
+        if left_key is not None and left_key == right.get("stable_key"):
+            return 0.99, "stable-key"
+        score = 0.0
+        if left["domain"].casefold() == right["domain"].casefold():
+            score += 0.22
+        if left["operation"].casefold() == right["operation"].casefold():
+            score += 0.22
+        score += 0.22 * _jaccard(_tokens(left["subjects"]), _tokens(right["subjects"]))
+        score += 0.14 * _jaccard(_tokens(left["deliverables"]), _tokens(right["deliverables"]))
+        score += 0.08 * _jaccard(_tokens(left["scope"]), _tokens(right["scope"]))
+        score += 0.12 * _jaccard(
+            _tokens(proposal["title"], proposal["objective"], proposal["intent"]["search_queries"]),
+            _tokens(candidate["title"], candidate["objective"], candidate["intent"]["search_queries"]),
+        )
+        return round(score, 6), None
+
+    def _registry_candidates(self, conn, proposal: dict[str, Any], *, exclude_work_id: str) -> dict[str, Any]:
+        candidates: list[dict[str, Any]] = []
+        for stored in self._current_rows(conn):
+            if stored["work_id"] == exclude_work_id:
+                continue
+            candidate = stored["document"]
+            score, identity_match = self._score_candidate(proposal, candidate)
+            live_candidate = candidate["state"] not in TERMINAL_STATES
+            if score < 0.12 and not live_candidate:
+                continue
+            candidates.append({
+                "candidate_ref": f"work:{stored['work_id']}",
+                "source": "work-registry",
+                "work_id": stored["work_id"],
+                "title": candidate["title"],
+                "objective": candidate["objective"],
+                "state": candidate["state"],
+                "revision": candidate["revision"],
+                "artifact_id": stored["artifact_id"],
+                "candidate_sha256": stored["content_sha256"],
+                "score": score,
+                "identity_match": identity_match,
+                "selection_reason": identity_match or ("live-work" if live_candidate else "similarity"),
+                "utility": candidate["intent"]["utility"],
+                "latest_checkpoint_block_id": candidate.get("latest_checkpoint_block_id"),
+                "result_block_id": candidate.get("result_block_id"),
+            })
+        candidates.sort(key=lambda item: (-item["score"], item["candidate_ref"]))
+        return {
+            "source": "work-registry",
+            "complete": True,
+            "matched": len(candidates),
+            "returned": len(candidates),
+            "candidates": candidates,
+            "fingerprint": sha256_bytes(canonical_bytes(candidates)),
+            "issues": [],
+        }
+
+    @staticmethod
+    def _corpus_candidates(searches: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        by_ref: dict[str, dict[str, Any]] = {}
+        issues: list[dict[str, Any]] = []
+        complete = True
+        for search in searches:
+            response = search["response"]
+            try:
+                parsed = OctopusSearchResponseV2.model_validate(response)
+            except ValueError as error:
+                complete = False
+                issues.append({
+                    "query": search["query"],
+                    "code": "MALFORMED_RESPONSE",
+                    "affectsCompleteness": True,
+                    "reason": str(error),
+                })
+                continue
+            completeness_issues = [issue for issue in parsed.issues if issue.affectsCompleteness]
+            response_complete = parsed.complete and parsed.outcome in {"success", "degraded"} and not completeness_issues
+            if parsed.coverage.returnedConversations < parsed.coverage.matchedConversations:
+                response_complete = False
+                issues.append({
+                    "query": search["query"],
+                    "code": "RESULT_WINDOW_TRUNCATED",
+                    "affectsCompleteness": True,
+                    "reason": (
+                        f"Octopus returned {parsed.coverage.returnedConversations} of "
+                        f"{parsed.coverage.matchedConversations} matched conversations; refine the query "
+                        "or raise max_results_per_query"
+                    ),
+                })
+            complete = complete and response_complete
+            for issue in parsed.issues:
+                issues.append({"query": search["query"], **issue.model_dump(mode="json")})
+            results = parsed.results
+            for result in results:
+                ref = _octopus_ref(result)
+                candidate = by_ref.setdefault(ref, {
+                    "candidate_ref": ref,
+                    "source": "octopus",
+                    "candidate_sha256": sha256_bytes(canonical_bytes(result)),
+                    "queries": [],
+                    "result": result,
+                })
+                if search["query"] not in candidate["queries"]:
+                    candidate["queries"].append(search["query"])
+        candidates = sorted(by_ref.values(), key=lambda item: item["candidate_ref"])
+        return candidates, issues, complete
+
+    def propose(self, value: WorkProposalV1) -> dict[str, Any]:
+        proposal = value.model_dump(mode="json")
+        raw_request = canonical_bytes(proposal)
+        request_sha = sha256_bytes(raw_request)
+        work_id = cumulative_work_id(value.idempotency_key)
+        created = False
+        with self.store.transaction() as conn:
+            self._ensure_project(conn)
+            try:
+                existing = self._current_in_transaction(conn, work_id)
+            except LatticeNotFound:
+                existing = None
+            if existing is not None:
+                if existing["document"]["request_sha256"] != request_sha:
+                    raise LatticeConflict("cumulative-work idempotency key was reused for another proposal")
+            else:
+                now = stamp()
+                intent_document = {
+                    "generated_object": generated_object(
+                        kind="lattice.cumulative-work-intent",
+                        schema_name="cumulative-work-proposal",
+                        role="snapshot",
+                        subject=work_id,
+                        sources=[{"ref": f"operator-request:{value.proposed_by}", "revision": None, "sha256": request_sha}],
+                    ),
+                    "proposal": proposal,
+                    "request_sha256": request_sha,
+                }
+                intent_block = self._block(
+                    conn,
+                    semantic_type="cumulative-work-intent",
+                    content=canonical_bytes(intent_document),
+                    evidence_level="operator-declared-intent",
+                )
+                intent = {**proposal, "utility": proposal["utility"]}
+                intent_sha = sha256_bytes(canonical_bytes(_logical_intent(value)))
+                body = {
+                    "contract_version": "CumulativeWork/1.0",
+                    "work_id": work_id,
+                    "revision": 1,
+                    "state": "proposed",
+                    "title": value.title,
+                    "objective": value.objective,
+                    "intent": intent,
+                    "intent_sha256": intent_sha,
+                    "request_sha256": request_sha,
+                    "intent_block_id": intent_block["block_id"],
+                    "coverage": None,
+                    "review_block_id": None,
+                    "resolution": None,
+                    "lease": None,
+                    "latest_checkpoint_block_id": None,
+                    "result_block_id": None,
+                    "record_counts": {"checkpoints": 0, "results": 0},
+                    "created_at": now,
+                    "updated_at": now,
+                    "terminal_at": None,
+                }
+                self._publish(conn, body=body, action="proposed", sources=[self._block_source(intent_block)], event_payload={"intent_block_id": intent_block["block_id"]})
+                created = True
+        if created:
+            return self.refresh(work_id, expected_revision=1)
+        current = self.get(work_id)
+        if current["coverage"] is None:
+            return self.refresh(work_id, expected_revision=current["revision"])
+        return current
+
+    def refresh(self, work_id: str, *, expected_revision: int) -> dict[str, Any]:
+        before = self.get(work_id, include_timeline=False, include_coverage=False)
+        if before["revision"] != expected_revision:
+            raise LatticeConflict("cumulative-work revision changed before coverage refresh")
+        if before["state"] in TERMINAL_STATES:
+            raise LatticeConflict("terminal cumulative work cannot refresh its admission coverage")
+        proposal = WorkProposalV1.model_validate(before["intent"])
+        # This boundary precedes every contributing observation, including slow
+        # earlier queries. Publication cannot make the recovery evidence younger.
+        collection_started_epoch = int(time.time())
+        searches = [self.corpus_search(query, proposal.corpus.max_results_per_query) for query in proposal.search_queries]
+        corpus_candidates, corpus_issues, corpus_complete = self._corpus_candidates(searches)
+        with self.store.transaction() as conn:
+            current = self._current_in_transaction(conn, work_id)
+            document = current["document"]
+            if document["revision"] != expected_revision:
+                raise LatticeConflict("cumulative-work revision changed while corpus coverage was being gathered")
+            registry = self._registry_candidates(conn, document, exclude_work_id=work_id)
+            registry_snapshot = {
+                "contract_version": "CumulativeWorkRegistrySnapshot/1.0",
+                "work_id": work_id,
+                **registry,
+            }
+            registry_block = self._block(
+                conn,
+                semantic_type="cumulative-work-registry-snapshot",
+                content=canonical_bytes(registry_snapshot),
+                evidence_level="transactional-registry-snapshot",
+            )
+            response_blocks: list[dict[str, str]] = []
+            for search in searches:
+                response_bytes = canonical_bytes(search)
+                response_blocks.append(self._block(
+                    conn,
+                    semantic_type="cumulative-work-corpus-search",
+                    content=response_bytes,
+                    evidence_level="octopus-query-response",
+                    source_ref=f"{self.store.config.octopus_base_url.rstrip('/')}/api/search/query#{search['request_sha256']}",
+                    source_sha256=sha256_bytes(response_bytes),
+                    transformation={"query": search["query"], "request_sha256": search["request_sha256"], "http_status": search["http_status"]},
+                ))
+            required_complete = registry["complete"] and (corpus_complete or not proposal.corpus.required)
+            candidates = [*registry["candidates"], *corpus_candidates]
+            candidate_refs = [item["candidate_ref"] for item in candidates]
+            if len(candidate_refs) != len(set(candidate_refs)):
+                raise LatticeConflict("coverage candidate identities collide across registry and corpus")
+            admission_issues = []
+            if len(candidates) > MAX_WORK_DISPOSITIONS:
+                required_complete = False
+                admission_issues.append({
+                    "code": "ADJUDICATION_CAPACITY_EXCEEDED",
+                    "affectsCompleteness": True,
+                    "reason": f"{len(candidates)} aggregate candidates exceed the {MAX_WORK_DISPOSITIONS} disposition limit; refine the proposal queries before reservation. All candidates are retained.",
+                })
+            now = stamp()
+            coverage_body = {
+                "contract_version": "CumulativeWorkCoverage/2.0",
+                "work_id": work_id,
+                "intent_sha256": document["intent_sha256"],
+                "generated_epoch": int(time.time()),
+                "collection_started_epoch": collection_started_epoch,
+                "complete": required_complete,
+                "registry_complete": registry["complete"],
+                "corpus_required": proposal.corpus.required,
+                "corpus_complete": corpus_complete,
+                "registry_fingerprint": registry["fingerprint"],
+                "candidates": candidates,
+                "issues": [*registry["issues"], *corpus_issues, *admission_issues],
+            }
+            coverage_document = {
+                "generated_object": generated_object(
+                    kind="lattice.cumulative-work-coverage",
+                    schema_name="cumulative-work-coverage",
+                    schema_version=2,
+                    role="snapshot",
+                    subject=f"{work_id}:coverage:{document['revision'] + 1}",
+                    sources=[self._block_source(registry_block), *(self._block_source(block) for block in response_blocks)],
+                ),
+                **coverage_body,
+            }
+            coverage_block = self._block(
+                conn,
+                semantic_type="cumulative-work-coverage",
+                content=canonical_bytes(coverage_document),
+                evidence_level="candidate-coverage-receipt",
+            )
+            next_body = deepcopy(document)
+            next_body.pop("generated_object", None)
+            next_body["revision"] += 1
+            next_body["updated_at"] = now
+            next_body["coverage"] = {
+                "block_id": coverage_block["block_id"],
+                "sha256": coverage_block["sha256"],
+                "complete": required_complete,
+                "candidate_count": len(candidates),
+                "generated_at": now,
+                "generated_epoch": coverage_body["generated_epoch"],
+                "collection_started_epoch": collection_started_epoch,
+                "issues": coverage_body["issues"],
+            }
+            self._publish(
+                conn,
+                body=next_body,
+                action="coverage-refreshed",
+                sources=[self._block_source(coverage_block)],
+                predecessor=current,
+                event_payload={"coverage_block_id": coverage_block["block_id"], "coverage_sha256": coverage_block["sha256"], "complete": required_complete},
+            )
+        return self.get(work_id)
+
+    def _read_coverage(self, document: dict[str, Any]) -> dict[str, Any]:
+        coverage = document.get("coverage")
+        if not isinstance(coverage, dict):
+            raise LatticeConflict("cumulative work has no prior-work coverage receipt")
+        raw = self.store.blobs.get(coverage["sha256"])
+        value = strict_json_loads(raw)
+        if not isinstance(value, dict) or value.get("contract_version") not in {"CumulativeWorkCoverage/1.0", "CumulativeWorkCoverage/2.0"}:
+            raise LatticeConflict("cumulative-work coverage receipt is malformed")
+        if value.get("work_id") != document["work_id"] or sha256_bytes(raw) != coverage["sha256"]:
+            raise LatticeConflict("cumulative-work coverage receipt does not bind this work item")
+        return value
+
+    @staticmethod
+    def _assert_lease(document: dict[str, Any], lease_id: str, *, allow_expired: bool = False) -> dict[str, Any]:
+        lease = document.get("lease")
+        if not isinstance(lease, dict) or lease.get("lease_id") != lease_id:
+            raise LatticeConflict("cumulative-work lease does not match the active generation")
+        if not allow_expired and int(lease["expires_epoch"]) <= int(time.time()):
+            raise LatticeConflict("cumulative-work lease expired; claim the retained work instead of writing through it")
+        return lease
+
+    def reserve(self, work_id: str, value: WorkReserveV1) -> dict[str, Any]:
+        with self.store.transaction() as conn:
+            current = self._current_in_transaction(conn, work_id)
+            document = current["document"]
+            if document["state"] != "proposed":
+                raise LatticeConflict("only proposed cumulative work can be resolved and reserved")
+            if document["revision"] != value.expected_revision:
+                raise LatticeConflict("cumulative-work revision changed before reservation")
+            coverage = self._read_coverage(document)
+            if document["coverage"]["sha256"] != value.expected_coverage_sha256:
+                raise LatticeConflict("reservation names stale cumulative-work coverage")
+            if coverage["contract_version"] != "CumulativeWorkCoverage/2.0":
+                raise LatticeConflict("legacy coverage lacks collection age; refresh coverage before reservation")
+            if not coverage["complete"]:
+                raise LatticeConflict("prior-work coverage is incomplete; inspect issues, refine over-capacity queries or refresh after failed retrieval legs recover")
+            max_age = int(document["intent"]["corpus"]["max_coverage_age_seconds"])
+            if int(time.time()) - int(coverage["collection_started_epoch"]) > max_age:
+                raise LatticeConflict("prior-work coverage is stale; refresh it before reservation")
+            registry = self._registry_candidates(conn, document, exclude_work_id=work_id)
+            if registry["fingerprint"] != coverage["registry_fingerprint"] or not registry["complete"]:
+                raise LatticeConflict("the shared work registry changed after review; refresh coverage before reservation")
+            candidates = coverage["candidates"]
+            expected_refs = {item["candidate_ref"] for item in candidates}
+            dispositions = {item.candidate_ref: item for item in value.dispositions}
+            if set(dispositions) != expected_refs:
+                missing = sorted(expected_refs - set(dispositions))
+                extra = sorted(set(dispositions) - expected_refs)
+                raise LatticeConflict(f"candidate review must cover the exact receipt: missing={missing[:10]}, extra={extra[:10]}")
+            by_ref = {item["candidate_ref"]: item for item in candidates}
+            for candidate_ref, disposition in dispositions.items():
+                candidate = by_ref[candidate_ref]
+                identity_match = candidate.get("identity_match")
+                if identity_match in {"exact-intent", "stable-key"} and disposition.relation in {WorkRelation.extends, WorkRelation.distinct, WorkRelation.irrelevant}:
+                    raise LatticeConflict(f"{candidate_ref} has an explicit utility identity match and cannot be dismissed as an extension, distinct, or irrelevant")
+                if (
+                    disposition.relation == WorkRelation.satisfies
+                    and candidate["source"] == "work-registry"
+                    and candidate["state"] not in {"active", "waiting", "completed"}
+                ):
+                    raise LatticeConflict(f"{candidate_ref} is {candidate['state']} and cannot satisfy the proposed utility")
+            review_payload = {
+                "contract_version": "CumulativeWorkReview/1.0",
+                "work_id": work_id,
+                "expected_revision": value.expected_revision,
+                "coverage_sha256": value.expected_coverage_sha256,
+                "reviewer_ref": value.owner_ref,
+                "dispositions": [item.model_dump(mode="json") for item in value.dispositions],
+            }
+            review_document = {
+                "generated_object": generated_object(
+                    kind="lattice.cumulative-work-review",
+                    schema_name="cumulative-work-review",
+                    role="snapshot",
+                    subject=f"{work_id}:review:{document['revision'] + 1}",
+                    sources=[{"ref": f"lattice:block/{document['coverage']['block_id']}", "revision": None, "sha256": document["coverage"]["sha256"]}],
+                ),
+                **review_payload,
+            }
+            review_block = self._block(
+                conn,
+                semantic_type="cumulative-work-review",
+                content=canonical_bytes(review_document),
+                evidence_level="explicit-utility-adjudication",
+            )
+            next_body = deepcopy(document)
+            next_body.pop("generated_object", None)
+            next_body["revision"] += 1
+            next_body["updated_at"] = stamp()
+            next_body["review_block_id"] = review_block["block_id"]
+            satisfying = [item for item in value.dispositions if item.relation == WorkRelation.satisfies]
+            # Exact proposed intents are contenders, not reusable results. The
+            # serialized transaction and checked registry fingerprint let one
+            # acquire a lease; the next caller must refresh and join that winner.
+            contenders = [item.candidate_ref for item in value.dispositions
+                          if item.relation == WorkRelation.overlaps
+                          and by_ref[item.candidate_ref]["source"] == "work-registry"
+                          and by_ref[item.candidate_ref].get("identity_match") == "exact-intent"
+                          and by_ref[item.candidate_ref]["state"] == "proposed"]
+            overlapping = [item for item in value.dispositions if item.relation == WorkRelation.overlaps and item.candidate_ref not in contenders]
+            if satisfying:
+                local_targets = [by_ref[item.candidate_ref] for item in satisfying if by_ref[item.candidate_ref]["source"] == "work-registry"]
+                joins_unfinished = any(item["state"] not in TERMINAL_STATES for item in local_targets)
+                next_body["state"] = "superseded" if joins_unfinished else "completed"
+                next_body["resolution"] = {"mode": "reuse", "candidate_refs": [item.candidate_ref for item in satisfying]}
+                next_body["lease"] = None
+                next_body["terminal_at"] = stamp()
+                action = "reused"
+                outcome = "joined" if joins_unfinished else "reused"
+            elif overlapping:
+                next_body["state"] = "proposed"
+                next_body["resolution"] = {"mode": "blocked-overlap", "candidate_refs": [item.candidate_ref for item in overlapping]}
+                next_body["lease"] = None
+                action = "overlap-blocked"
+                outcome = "blocked"
+            else:
+                lease_id = opaque_id("worklease")
+                next_body["state"] = "active"
+                next_body["resolution"] = {"mode": "new-work", "reviewed_candidate_refs": sorted(expected_refs), "contender_refs": contenders}
+                next_body["lease"] = {
+                    "lease_id": lease_id,
+                    "owner_ref": value.owner_ref,
+                    "acquired_at": stamp(),
+                    "expires_epoch": int(time.time()) + value.lease_seconds,
+                }
+                action = "reserved"
+                outcome = "reserved"
+            published = self._publish(
+                conn,
+                body=next_body,
+                action=action,
+                sources=[self._block_source(review_block)],
+                predecessor=current,
+                event_payload={"review_block_id": review_block["block_id"], "outcome": outcome},
+            )
+            relation_map = {
+                WorkRelation.satisfies: EdgeRelation.satisfied_by,
+                WorkRelation.extends: EdgeRelation.extends,
+                WorkRelation.overlaps: EdgeRelation.overlaps,
+                WorkRelation.contradicts: EdgeRelation.contradicts,
+                WorkRelation.distinct: EdgeRelation.distinct_from,
+            }
+            for disposition in value.dispositions:
+                relation = relation_map.get(disposition.relation)
+                if relation is None:
+                    continue
+                candidate = by_ref[disposition.candidate_ref]
+                target_type = "cumulative-work" if candidate["source"] == "work-registry" else "octopus-conversation"
+                self.store._insert_edge(
+                    conn,
+                    project_id=PROJECT_ID,
+                    relation=relation,
+                    source_type="cumulative-work",
+                    source_id=work_id,
+                    source_revision=published["content_sha256"],
+                    target_type=target_type,
+                    target_id=disposition.candidate_ref,
+                    target_revision=candidate["candidate_sha256"],
+                    metadata={"basis": disposition.basis, "remaining_utility": disposition.remaining_utility, "coverage_sha256": value.expected_coverage_sha256},
+                )
+        result = self.get(work_id)
+        result["reservation_outcome"] = outcome
+        return result
+
+    def claim(self, work_id: str, value: WorkClaimV1) -> dict[str, Any]:
+        with self.store.transaction() as conn:
+            current = self._current_in_transaction(conn, work_id)
+            document = current["document"]
+            if document["revision"] != value.expected_revision:
+                raise LatticeConflict("cumulative-work revision changed before claim")
+            if document["state"] == "active":
+                lease = document.get("lease")
+                if isinstance(lease, dict) and int(lease["expires_epoch"]) > int(time.time()):
+                    raise LatticeConflict("cumulative work still has a live lease")
+            elif document["state"] != "waiting":
+                raise LatticeConflict("only waiting or lease-expired cumulative work can be claimed")
+            next_body = deepcopy(document)
+            next_body.pop("generated_object", None)
+            next_body["revision"] += 1
+            next_body["state"] = "active"
+            next_body["updated_at"] = stamp()
+            next_body["lease"] = {
+                "lease_id": opaque_id("worklease"),
+                "owner_ref": value.owner_ref,
+                "acquired_at": stamp(),
+                "expires_epoch": int(time.time()) + value.lease_seconds,
+                "claim_reason": value.reason,
+            }
+            self._publish(conn, body=next_body, action="claimed", sources=[], predecessor=current, event_payload={"owner_ref": value.owner_ref, "reason": value.reason})
+        return self.get(work_id)
+
+    def renew(self, work_id: str, value: WorkRenewV1) -> dict[str, Any]:
+        with self.store.transaction() as conn:
+            current = self._current_in_transaction(conn, work_id)
+            document = current["document"]
+            if document["revision"] != value.expected_revision or document["state"] != "active":
+                raise LatticeConflict("cumulative work changed or is not active")
+            lease = self._assert_lease(document, value.lease_id)
+            next_body = deepcopy(document)
+            next_body.pop("generated_object", None)
+            next_body["revision"] += 1
+            next_body["updated_at"] = stamp()
+            next_body["lease"] = {**lease, "expires_epoch": int(time.time()) + value.lease_seconds, "renewed_at": stamp()}
+            self._publish(conn, body=next_body, action="lease-renewed", sources=[], predecessor=current)
+        return self.get(work_id)
+
+    def checkpoint(self, work_id: str, value: WorkCheckpointV1) -> dict[str, Any]:
+        with self.store.transaction() as conn:
+            current = self._current_in_transaction(conn, work_id)
+            document = current["document"]
+            if document["revision"] != value.expected_revision or document["state"] != "active":
+                raise LatticeConflict("cumulative work changed or is not active")
+            lease = self._assert_lease(document, value.lease_id)
+            checkpoint_body = {
+                "contract_version": "CumulativeWorkCheckpoint/1.0",
+                "work_id": work_id,
+                "work_revision": document["revision"],
+                "summary": value.summary,
+                "content": value.content,
+                "completed": value.completed,
+                "remaining": value.remaining,
+                "failed": value.failed,
+            }
+            checkpoint_document = {
+                "generated_object": generated_object(
+                    kind="lattice.cumulative-work-checkpoint",
+                    schema_name="cumulative-work-checkpoint",
+                    role="snapshot",
+                    subject=f"{work_id}:checkpoint:{document['record_counts']['checkpoints'] + 1}",
+                    sources=[{"ref": f"lattice:artifact/{current['artifact_id']}", "revision": None, "sha256": current["content_sha256"]}],
+                ),
+                **checkpoint_body,
+            }
+            checkpoint_block = self._block(conn, semantic_type="cumulative-work-checkpoint", content=canonical_bytes(checkpoint_document), evidence_level="durable-work-checkpoint")
+            next_body = deepcopy(document)
+            next_body.pop("generated_object", None)
+            next_body["revision"] += 1
+            next_body["updated_at"] = stamp()
+            next_body["latest_checkpoint_block_id"] = checkpoint_block["block_id"]
+            next_body["record_counts"]["checkpoints"] += 1
+            if value.renew_lease_seconds is not None:
+                next_body["lease"] = {**lease, "expires_epoch": int(time.time()) + value.renew_lease_seconds, "renewed_at": stamp()}
+            published = self._publish(conn, body=next_body, action="checkpointed", sources=[self._block_source(checkpoint_block)], predecessor=current, event_payload={"record_block_id": checkpoint_block["block_id"], "summary": value.summary})
+            self.store._insert_edge(conn, project_id=PROJECT_ID, relation=EdgeRelation.produced, source_type="cumulative-work", source_id=work_id, source_revision=published["content_sha256"], target_type="context-block", target_id=checkpoint_block["block_id"], target_revision=checkpoint_block["sha256"], metadata={"kind": "checkpoint"})
+        return self.get(work_id)
+
+    def wait(self, work_id: str, value: WorkWaitV1) -> dict[str, Any]:
+        with self.store.transaction() as conn:
+            current = self._current_in_transaction(conn, work_id)
+            document = current["document"]
+            if document["revision"] != value.expected_revision or document["state"] != "active":
+                raise LatticeConflict("cumulative work changed or is not active")
+            self._assert_lease(document, value.lease_id)
+            next_body = deepcopy(document)
+            next_body.pop("generated_object", None)
+            next_body["revision"] += 1
+            next_body["state"] = "waiting"
+            next_body["updated_at"] = stamp()
+            next_body["lease"] = None
+            next_body["waiting_reason"] = value.reason
+            self._publish(conn, body=next_body, action="waiting", sources=[], predecessor=current, event_payload={"reason": value.reason})
+        return self.get(work_id)
+
+    def finish(self, work_id: str, value: WorkFinishV1) -> dict[str, Any]:
+        with self.store.transaction() as conn:
+            current = self._current_in_transaction(conn, work_id)
+            document = current["document"]
+            if document["revision"] != value.expected_revision or document["state"] != "active":
+                raise LatticeConflict("cumulative work changed or is not active")
+            self._assert_lease(document, value.lease_id)
+            result_body = {
+                "contract_version": "CumulativeWorkResult/1.0",
+                "work_id": work_id,
+                "work_revision": document["revision"],
+                "outcome": value.outcome,
+                "result_kind": value.result_kind,
+                "summary": value.summary,
+                "content": value.content,
+                "evidence_refs": value.evidence_refs,
+                "reusable_queries": value.reusable_queries,
+            }
+            result_document = {
+                "generated_object": generated_object(
+                    kind="lattice.cumulative-work-result",
+                    schema_name="cumulative-work-result",
+                    role="snapshot",
+                    subject=f"{work_id}:result:{document['record_counts']['results'] + 1}",
+                    sources=[{"ref": f"lattice:artifact/{current['artifact_id']}", "revision": None, "sha256": current["content_sha256"]}],
+                ),
+                **result_body,
+            }
+            result_block = self._block(conn, semantic_type=f"cumulative-work-{value.result_kind}", content=canonical_bytes(result_document), evidence_level="durable-work-result")
+            next_body = deepcopy(document)
+            next_body.pop("generated_object", None)
+            next_body["revision"] += 1
+            next_body["state"] = value.outcome
+            next_body["updated_at"] = stamp()
+            next_body["terminal_at"] = stamp()
+            next_body["lease"] = None
+            next_body["result_block_id"] = result_block["block_id"]
+            next_body["record_counts"]["results"] += 1
+            published = self._publish(conn, body=next_body, action=value.outcome, sources=[self._block_source(result_block)], predecessor=current, event_payload={"record_block_id": result_block["block_id"], "result_kind": value.result_kind, "summary": value.summary})
+            self.store._insert_edge(conn, project_id=PROJECT_ID, relation=EdgeRelation.produced, source_type="cumulative-work", source_id=work_id, source_revision=published["content_sha256"], target_type="context-block", target_id=result_block["block_id"], target_revision=result_block["sha256"], metadata={"kind": value.result_kind, "outcome": value.outcome})
+        return self.get(work_id)
+
+    def _timeline(self, work_id: str) -> list[dict[str, Any]]:
+        with self.store._connect() as conn:
+            rows = conn.execute(
+                "SELECT seq,payload_json,occurred_at FROM events WHERE subject_type=? AND subject_id=? AND event_type=? ORDER BY seq",
+                (SUBJECT_TYPE, work_id, GENERATION_EVENT),
+            )
+            return [{"seq": row["seq"], "occurred_at": row["occurred_at"], **strict_json_loads(row["payload_json"])} for row in rows]
+
+    def get(self, work_id: str, *, include_timeline: bool = True, include_coverage: bool = True) -> dict[str, Any]:
+        with self.store._connect() as conn:
+            current = self._current_in_transaction(conn, work_id)
+        result = deepcopy(current["document"])
+        result["current_artifact_id"] = current["artifact_id"]
+        result["current_content_sha256"] = current["content_sha256"]
+        result["event_seq"] = current["event_seq"]
+        lease = result.get("lease")
+        result["lease_status"] = "expired" if isinstance(lease, dict) and int(lease["expires_epoch"]) <= int(time.time()) else "active" if isinstance(lease, dict) else "none"
+        if include_coverage and result.get("coverage") is not None:
+            result["coverage_receipt"] = self._read_coverage(result)
+        if include_timeline:
+            result["timeline"] = self._timeline(work_id)
+        return result
+
+    def list(self, *, state: str | None = None, scope_ref: str | None = None, query: str | None = None, limit: int = 100) -> dict[str, Any]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("cumulative-work list limit must be between 1 and 1000")
+        with self.store._connect() as conn:
+            rows = self._current_rows(conn)
+        query_tokens = _tokens(query) if query else set()
+        items = []
+        for row in reversed(rows):
+            document = row["document"]
+            if state is not None and document["state"] != state:
+                continue
+            if scope_ref is not None and scope_ref not in document["intent"]["scope_refs"]:
+                continue
+            if query_tokens and not query_tokens <= _tokens(document["title"], document["objective"], document["intent"]):
+                continue
+            items.append({
+                "work_id": row["work_id"],
+                "title": document["title"],
+                "state": document["state"],
+                "revision": document["revision"],
+                "scope_refs": document["intent"]["scope_refs"],
+                "owner_ref": document["lease"]["owner_ref"] if document.get("lease") else None,
+                "lease_status": "expired" if document.get("lease") and int(document["lease"]["expires_epoch"]) <= int(time.time()) else "active" if document.get("lease") else "none",
+                "latest_checkpoint_block_id": document.get("latest_checkpoint_block_id"),
+                "result_block_id": document.get("result_block_id"),
+                "updated_at": document["updated_at"],
+            })
+        return {"items": items[:limit], "matched": len(items), "returned": min(len(items), limit), "truncated": len(items) > limit}
+
+    def status(self) -> dict[str, Any]:
+        with self.store._connect() as conn:
+            rows = self._current_rows(conn)
+        now = int(time.time())
+        counts = Counter(row["document"]["state"] for row in rows)
+        expired = [
+            row["work_id"]
+            for row in rows
+            if isinstance(row["document"].get("lease"), dict)
+            and int(row["document"]["lease"]["expires_epoch"]) <= now
+        ]
+        return {
+            "contract_version": "CumulativeWorkStatus/1.0",
+            "project_id": PROJECT_ID,
+            "counts": dict(sorted(counts.items())),
+            "total": len(rows),
+            "expired_lease_work_ids": expired,
+        }
+
