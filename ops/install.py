@@ -1324,6 +1324,10 @@ def restore_upgrade_database(snapshot: Path) -> None:
     immutable blobs and journals stay retained; none are removed by rollback.
     """
 
+    from ops import installer_local_rollback as local
+    if json.loads((snapshot/'snapshot.json').read_bytes()).get('contract_version') == local.CONTRACT:
+        local.restore(sys.modules[__name__], snapshot)
+        return
     from lattice.diagnostics import assess_data_root
     from lattice.snapshot import materialized_snapshot_database, verify_snapshot
 
@@ -1769,7 +1773,7 @@ def read_maintenance_record() -> dict | None:
     record = json.loads(path.read_bytes())
     if not isinstance(record, dict) or record.get("contract_version") != MAINTENANCE_RECORD_CONTRACT:
         raise RuntimeError(f"unrecognized maintenance record at {path}; inspect before continuing")
-    if record.get("phase") not in {"admission", "stopped", "migrating", "launching", "restoring", "restored"}:
+    if record.get("phase") not in {"admission", "local-preparing", "stopped", "migrating", "launching", "restoring", "restored"}:
         raise RuntimeError(f"unrecognized maintenance phase at {path}; inspect before continuing")
     return record
 
@@ -1793,7 +1797,7 @@ def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: P
     }
     retained = read_maintenance_record()
     if retained is not None and retained.get("target") == str(target) and retained.get("prior") == record["prior"]:
-        for key in ("admission", "migration_evidence", "preparation"):
+        for key in ("admission", "migration_evidence", "preparation", "local_rollback"):
             if key in retained:
                 record[key] = retained[key]
     from lattice.migration_permit import current_preparation_limits, preparation_deadline
@@ -1816,7 +1820,7 @@ class AdmissionHandover:
     """
 
     def __init__(self, client, record: dict, *, _publication=False):
-        if record["phase"] != "admission" and not (_publication and record["phase"] in ("stopped", "launching", "restored")):
+        if record["phase"] not in ("admission", "local-preparing") and not (_publication and record["phase"] in ("stopped", "launching", "restored")):
             raise MaintenanceRecoveryRefused("canonical publication recovery requires its verified cutover handover; admission-only recovery cannot release it")
         self.client = client
         self.record = record
@@ -2075,6 +2079,13 @@ def _recover_maintenance() -> bool:
     snapshot = None if record["snapshot"] is None else Path(record["snapshot"])
     target = Path(record["target"])
     print(f"Recovering interrupted maintenance: phase {phase}, pid {record['pid']}, started {record['started_at']}", flush=True)
+    if phase == 'local-preparing':
+        if capture_publication_state() != prior:
+            raise MaintenanceRecoveryRefused('local preparation publication controls changed; retained image not consumed')
+        # No migration has been dispatched. Ordinary entry rebinds exact inputs
+        # and compares current source to the retained image under quiescence.
+        print('Local preparation retained for ordinary installer resume; no copy or migration repeated',flush=True)
+        return True
     if phase == "admission":
         # No canonical migration or publication is authorized by this phase.
         # Never send it through the database-restoration branch below.
@@ -2109,6 +2120,10 @@ def _recover_maintenance() -> bool:
             clear_maintenance_record()
             print("Prior publication intact and healthy; nothing to restore", flush=True)
             return True
+    if record.get('local_rollback') and phase == 'migrating' and not (Path(record['local_rollback'])/'authorized.json').exists():
+        # No grant was sent. A late old-runtime commit must survive a refused
+        # handshake; the child lock is still excluded before restarting jobs.
+        snapshot = None
     protected_rollback(prior=prior, snapshot=snapshot if phase not in ("stopped", "restored") else None, target=target, started=phase == "launching", baseline_heads=record.get("post_migration_heads"), record=True, exclude_writers=phase not in ("stopped", "restored"))
     print("Interrupted maintenance recovered; prior publication restored", flush=True)
     return True
@@ -2692,14 +2707,19 @@ class PublicationPermit:
         return dict(approved=True,request=request,snapshot=str(self.snapshot),manifest_sha256=self.snapshot_digest)
 
     def run(self, writer_descriptor):
+        return self._run(writer_descriptor)
+
+    def _run(self, writer_descriptor, *, restricted=False):
         from lattice.canonical import canonical_bytes
         from lattice.migration_permit import remaining_seconds, receive_permit_message, preparation_deadline
         deadline = preparation_deadline(self.limits.seconds)
+        if (self.home/'canonical-command.json').exists():
+            raise MaintenanceRecoveryRefused('migration already dispatched; reconcile through maintenance recovery')
         parent,child = socket.socketpair()
         command = [*candidate_python(self.target, '-c'),
             'import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; '
             'from lattice.migration_permit import MigrationPermit; '
-            'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])),migration_permit=MigrationPermit(int(sys.argv[3]),deadline=float(sys.argv[4])))',
+            f'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])),migration_permit=MigrationPermit(int(sys.argv[3]),deadline=float(sys.argv[4])),restricted_migration={restricted!r})',
             str(DEFAULT_DATA_ROOT),str(AXISVI_ROOT),str(child.fileno()),str(deadline)]
         output = self.home/'canonical-migration.log'
         process = None
@@ -2812,6 +2832,15 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
     from lattice.migration_permit import current_preparation_limits, preparation_deadline
     limits = current_preparation_limits()
     preflight_upgrade_schema(rollback_snapshot)
+    from ops import installer_local_rollback as local
+    restricted = verify_candidate is default_candidate_verification and local.selected(sys.modules[__name__])
+    retained = read_maintenance_record()
+    if retained is not None and retained.get('local_rollback'):
+        if retained['phase'] != 'local-preparing' or not restricted:
+            raise MaintenanceRecoveryRefused('resolve retained local upgrade before selecting another route')
+    if restricted:
+        return _perform_restricted_upgrade(target, historical_snapshot=rollback_snapshot,
+            before_cutover=before_cutover, scheduled_sources=scheduled_sources)
     prior = capture_publication_state()
     input_home = DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
     inputs = QualifiedInputs(limits=limits,home=input_home)
@@ -2901,6 +2930,101 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
         inputs.close()
 
 
+def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, scheduled_sources):
+    """Final local recovery boundary, without a new disaster capture/tree rehearsal."""
+    from ops import installer_local_rollback as local
+    from lattice.migration_permit import current_preparation_limits
+    i = sys.modules[__name__]
+    limits = current_preparation_limits()
+    prior = capture_publication_state()
+    retained = read_maintenance_record()
+    if retained is not None and retained['phase'] == 'local-preparing':
+        if retained['target'] != str(target) or retained['prior'] != encode_publication_state(prior):
+            raise MaintenanceRecoveryRefused('local preparation target/prior differ; retained image preserved')
+        home = Path(retained['local_rollback'])
+    else:
+        home = DEFAULT_DATA_ROOT/'acceptance'/'local-upgrades'/uuid.uuid4().hex
+        home.mkdir(parents=True,mode=0o700)
+    inputs = QualifiedInputs(limits=limits,home=home/('inputs-'+uuid.uuid4().hex))
+    identity = None
+    try:
+        local.status(i,home,'online-preparation',completed=[],remaining=['copy','migration','startup'])
+        preflight_candidate_imports(target)
+        scheduled = prepare_scheduled_components(target,scheduled_sources)
+        inputs.file(target/'runtime.json')
+        inputs.file(target/'scheduled-backup.json')
+        for name in scheduled['files']:
+            inputs.file(scheduled['home']/name)
+        manifest=json.loads((target/'runtime.json').read_bytes())
+        inputs.tree(Path(manifest['module_locations']['lattice']).resolve(strict=True).parent)
+        if installed_tree_inventories(manifest['module_locations']) != manifest['source_trees']:
+            raise RollbackSnapshotStale('candidate package bytes differ before restricted upgrade')
+        verify_candidate_workflow_packs(target)
+        if historical_snapshot is not None:
+            # Implementation evidence only: no claim that historical input is current.
+            verify_candidate_backup(target,historical_snapshot)
+            qualify_candidate_migration(target,historical_snapshot)
+        binding = dict(candidate=exact_sha256(target/'runtime.json'), scheduled=exact_sha256(target/'scheduled-backup.json'),
+            limits=limits.identity(), source={str(path):exact_sha256(path) for path in
+                (Path(__file__),Path(local.__file__),SOURCE_ROOT/'lattice/restricted_upgrade.py',SOURCE_ROOT/'lattice/store.py')})
+        binding_path=home/'binding.json'
+        if binding_path.exists():
+            if json.loads(binding_path.read_bytes()) != binding:
+                raise MaintenanceRecoveryRefused('local preparation exact inputs changed; retained image preserved')
+        else:
+            write_atomic(binding_path,json.dumps(binding,sort_keys=True).encode(),mode=0o600)
+        inputs.file(binding_path)
+        before_cutover()
+        admission = (AdmissionHandover(installer_maintenance_client(),retained)
+            if retained is not None and retained.get('admission') else prepare_upgrade_admission(target,prior))
+        if admission is not None:
+            admission.drain_and_freeze()
+        else:
+            print('Old runtime has no enforced drain: callers must finish active work; final writer reservation fences database commits',flush=True)
+        with snapshot_maintenance_exclusion() as lease:
+            with upgrade_quiescence():
+                local.status(i,home,'quiet-local-copy',completed=[],remaining=['copy','migration','startup'])
+                identity=CutoverIdentity(DEFAULT_DATA_ROOT/'lattice.sqlite3')
+                write_maintenance_record(phase='local-preparing',prior=prior,snapshot=home,target=target,
+                    target_version=installed_runtime_version(target),extra=dict(local_rollback=str(home),migration_evidence=str(home)))
+                local.capture(i,home,target)
+                local.compare(i,home,migrated=False)
+                identity.assert_unchanged()
+                identity.qualified=True
+                inputs.file(home/'snapshot.json')
+                inputs.file(home/'lattice.sqlite3')
+                inputs.verify()
+                before_cutover()
+                if capture_publication_state()!=prior:
+                    raise RollbackSnapshotStale('publication controls changed before restricted stop')
+                permit=local.Permit(i,target,home,identity,inputs,limits)
+                permit.bind_lease(lease)
+                write_maintenance_record(phase='stopped',prior=prior,snapshot=home,target=target,
+                    target_version=installed_runtime_version(target),extra=dict(local_rollback=str(home),migration_evidence=str(home)))
+                local.status(i,home,'stopping-services',completed=['copy'],remaining=['migration','startup'])
+                unload_job(SERVICE_LABEL)
+                unload_job(BACKUP_LABEL)
+            # Reservation transfers to child; exact sentinel checks any gap commit
+            # while child holds BEGIN IMMEDIATE, before its first DDL.
+            publish_runtime(target,snapshot=home,prior=prior,record=True,migration_permit=permit)
+        local.status(i,home,'published',completed=['copy','migration','startup'],remaining=[])
+    except BaseException as error:
+        local.status(i,home,'failed',error=type(error).__name__+': '+str(error))
+        if identity is not None:
+            identity.close()
+        if read_maintenance_record() is not None:
+            try:
+                with rollback_section():
+                    recover_maintenance()
+            except BaseException as recovery_error:
+                raise BaseExceptionGroup('restricted upgrade and recovery failed',[error,recovery_error])
+        raise
+    finally:
+        if identity is not None:
+            identity.close()
+        inputs.close()
+
+
 def default_candidate_verification(target: Path, snapshot: Path | None) -> None:
     verify_candidate_workflow_packs(target)
     verify_candidate_backup(target, snapshot)
@@ -2933,7 +3057,11 @@ def main() -> None:
         # a "prior" publication; a retry never records an outage as the baseline.
         recovered = recover_maintenance(preparation_limits=preparation_limits)
         if args.recover:
-            print("Recovered interrupted maintenance" if recovered else "No interrupted maintenance recorded", flush=True)
+            retained = read_maintenance_record()
+            if retained is not None and retained['phase'] == 'local-preparing':
+                print('Local upgrade preparation retained; rerun the ordinary installer with identical inputs to resume', flush=True)
+            else:
+                print("Recovered interrupted maintenance" if recovered else "No interrupted maintenance recorded", flush=True)
             return
         preflight_upgrade_schema(args.rollback_snapshot, preparation_limits=preparation_limits)
         lattice_revision = git_revision(SOURCE_ROOT) if args.skip_tests else verify_source()
