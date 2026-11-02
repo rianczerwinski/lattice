@@ -57,16 +57,20 @@ def successful_search(results=None):
                 "schemaVersion": 2,
                 "outcome": "success",
                 "complete": True,
+                "evaluation": {"contractVersion": 1, "complete": True, "selectionBounded": True, "pageComplete": True},
                 "issues": [],
                 "results": rows,
                 "matched": len(rows),
                 "offset": 0,
-                "limit": 200,
+                "limit": 1000,
                 "coverage": {
                     "eligibleConversations": len(rows),
                     "matchedConversations": len(rows),
                     "returnedConversations": len(rows),
-                    "legs": [{"path": "query", "op": "semantic", "matches": len(rows), "complete": True, "backend": "synthetic"}],
+                    "legs": [
+                        {"path": "query.should[0]", "op": "text", "matches": len(rows), "complete": True, "backend": "synthetic"},
+                        {"path": "query.should[1]", "op": "semantic", "matches": len(rows), "complete": True, "backend": "synthetic"},
+                    ],
                 },
             },
         }
@@ -154,6 +158,7 @@ def test_truncated_octopus_window_is_not_complete_coverage(lattice_env):
         exchange["response"]["matched"] = 2
         exchange["response"]["coverage"]["matchedConversations"] = 2
         exchange["response"]["coverage"]["eligibleConversations"] = 2
+        exchange["response"]["evaluation"]["pageComplete"] = False
         return exchange
 
     registry = CumulativeWorkRegistry(lattice_env["store"], truncated)
@@ -535,7 +540,8 @@ def test_contender_exception_does_not_admit_other_overlaps(lattice_env, kind):
     assert blocked["lease"] is None
 
 
-def test_legacy_coverage_is_readable_but_requires_refresh(lattice_env):
+@pytest.mark.parametrize("legacy_version", [1, 2])
+def test_legacy_coverage_is_readable_but_requires_refresh(lattice_env, legacy_version):
     from copy import deepcopy
     from lattice.canonical import canonical_bytes
 
@@ -543,9 +549,11 @@ def test_legacy_coverage_is_readable_but_requires_refresh(lattice_env):
     item = registry.propose(proposal("legacy-coverage-compatibility"))
     # Plant the predecessor's actual receipt shape, with valid CAS/ledger binding.
     legacy = deepcopy(item["coverage_receipt"])
-    legacy["contract_version"] = "CumulativeWorkCoverage/1.0"
-    legacy["generated_object"]["schema"]["version"] = 1
-    del legacy["collection_started_epoch"]
+    legacy["contract_version"] = f"CumulativeWorkCoverage/{legacy_version}.0"
+    legacy["generated_object"]["schema"]["version"] = legacy_version
+    del legacy["corpus_policy"]
+    if legacy_version == 1:
+        del legacy["collection_started_epoch"]
     with lattice_env["store"].transaction() as conn:
         current = registry._current_in_transaction(conn, item["work_id"])
         block = registry._block(conn, semantic_type="cumulative-work-coverage", content=canonical_bytes(legacy), evidence_level="synthetic-predecessor-receipt")
@@ -553,10 +561,11 @@ def test_legacy_coverage_is_readable_but_requires_refresh(lattice_env):
         body.pop("generated_object")
         body["revision"] += 1
         body["coverage"].update(block_id=block["block_id"], sha256=block["sha256"])
-        del body["coverage"]["collection_started_epoch"]
+        if legacy_version == 1:
+            del body["coverage"]["collection_started_epoch"]
         registry._publish(conn, body=body, action="coverage-refreshed", sources=[registry._block_source(block)], predecessor=current)
     retained = registry.get(item["work_id"])
-    assert retained["coverage_receipt"]["contract_version"] == "CumulativeWorkCoverage/1.0"
+    assert retained["coverage_receipt"]["contract_version"] == f"CumulativeWorkCoverage/{legacy_version}.0"
     with pytest.raises(LatticeConflict, match="legacy coverage.*refresh"):
         registry.reserve(retained["work_id"], reserve_request(retained))
     refreshed = registry.refresh(retained["work_id"], expected_revision=retained["revision"])
@@ -658,4 +667,168 @@ def test_truncated_http_response_after_commit_preserves_recovery(lattice_env, mo
     assert len(reopened.list()["items"]) == 1
     if action == "reserve":
         assert retained["revision"] == initial["revision"] + 1
+
+
+def declared_octopus_payload(count=200):
+    """Wire fixture from ADAPTER-CONTRACT v1 and the owner's semantic leg shape."""
+    payload = successful_search([{"id": f"declared-{i}"} for i in range(count)])("query", 1000)["response"]
+    eligible = max(301, count)
+    payload["complete"] = False  # Legacy exhaustive-membership meaning remains.
+    payload["outcome"] = "degraded"
+    payload["coverage"]["eligibleConversations"] = eligible
+    semantic = payload["coverage"]["legs"][1]
+    semantic.update(
+        complete=False, matches=200, backend="lazyembed", reason="semantic_top_truncated",
+        evaluationComplete=True, selectionBounded=True, truncated=True,
+        coveredConversations=eligible, eligibleConversations=eligible, levels=["conversation"], top=200,
+    )
+    payload["issues"] = [{
+        "code": "QUERY_PARTIAL", "legPath": semantic["path"], "scope": {},
+        "affectsCompleteness": True, "reason": "semantic_top_truncated",
+        "evidence": {k: v for k, v in semantic.items() if k != "reason"}, "recovery": "retry or use verified assurance",
+    }, {
+        "code": "CAPTURE_COVERAGE_UNKNOWN", "legPath": "source", "scope": {"source": "chatgpt"},
+        "affectsCompleteness": False, "reason": "no completed provider sweep supports a current-absence claim",
+        "evidence": {"observedAt": "20261001T000000", "currentAbsenceSupported": False},
+    }]
+    payload["provenance"] = {"assurance": "verified", "sourceAssurance": {
+        "chatgpt": {"coverageObserved": False, "observedAt": "20261001T000000", "currentAbsenceSupported": False},
+    }}
+    return payload
+
+
+def fake_octopus_http(monkeypatch, payload):
+    import io
+
+    calls = []
+
+    def open_request(request, *, timeout):
+        calls.append({"request": json.loads(request.data), "url": request.full_url, "timeout": timeout})
+        response = io.BytesIO(json.dumps(payload).encode())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr("lattice.cumulative_work.urllib.request.urlopen", open_request)
+    return calls
+
+
+def retained_octopus_exchange(store, item):
+    source = item["coverage_receipt"]["generated_object"]["sources"][1]
+    return json.loads(store.blobs.get(source["sha256"]))
+
+
+@pytest.mark.parametrize("count", [200, 275, 1000])
+def test_declared_octopus_http_topk_and_full_union_admitted(lattice_env, monkeypatch, count):
+    from lattice.cumulative_work import OctopusCorpusSearch
+
+    payload = declared_octopus_payload(count)
+    calls = fake_octopus_http(monkeypatch, payload)
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, OctopusCorpusSearch("http://fixture.invalid"))
+    value = proposal(f"declared-union-{count}")
+    value.corpus.max_results_per_query = 1000
+    item = registry.propose(value)
+    assert item["coverage"]["complete"] is True
+    assert len(item["coverage_receipt"]["candidates"]) == count
+    assert item["coverage_receipt"]["corpus_policy"]["max_results_per_query"] == 1000
+    assert item["coverage_receipt"]["corpus_policy"]["semantic_top"] == 200
+    assert item["coverage_receipt"]["corpus_policy"]["selection_bounded"] is True
+    exchange = retained_octopus_exchange(store, item)
+    assert exchange["response"] == payload  # Includes old dates, unknown coverage and legacy false.
+    assert exchange["proposal_max_results_per_query"] == 1000
+    assert len(calls) == 1
+    sent = calls[0]["request"]
+    assert sent["query"] == {"op": "bool", "should": [
+        {"op": "text", "query": value.search_queries[0]},
+        {"op": "semantic", "query": value.search_queries[0], "level": "conversation", "top": 200},
+    ], "minimum_should_match": 1}
+    assert (sent["limit"], sent["offset"], sent["assurance"]) == (1000, 0, "verified")
+    assert calls[0]["timeout"] == 120.0
+    assert registry.reserve(item["work_id"], reserve_request(item))["state"] == "active"
+
+
+@pytest.mark.parametrize("fault", [
+    "missing-contract", "null-contract", "missing-version", "wrong-version", "bool-version",
+    "missing-complete", "string-complete", "missing-page", "missing-bounded", "string-page",
+    "incomplete-evaluation", "unbounded", "incomplete-page", "missing-vectors", "missing-service",
+    "lexical-cap", "dirty-projection", "generation-mismatch", "source-coverage", "unknown-issue",
+    "missing-lexical", "missing-semantic", "incomplete-leg-without-issue", "forged-top-issue",
+    "delivery-mismatch", "matched-mismatch", "offset", "wrong-limit", "oversized-union",
+])
+def test_declared_octopus_http_false_success_refused(lattice_env, monkeypatch, fault):
+    from lattice.cumulative_work import OctopusCorpusSearch
+
+    payload = declared_octopus_payload()
+    evaluation = payload["evaluation"]
+    if fault == "missing-contract":
+        del payload["evaluation"]
+    elif fault == "null-contract":
+        payload["evaluation"] = None
+    elif fault.startswith("missing-") and fault.split("missing-")[1] in {"version", "complete", "page", "bounded"}:
+        del evaluation[{"version": "contractVersion", "complete": "complete", "page": "pageComplete", "bounded": "selectionBounded"}[fault[8:]]]
+    elif fault in {"wrong-version", "bool-version", "string-complete", "string-page", "incomplete-evaluation", "unbounded", "incomplete-page"}:
+        field, value = {"wrong-version": ("contractVersion", 2), "bool-version": ("contractVersion", True),
+                        "string-complete": ("complete", "true"), "string-page": ("pageComplete", "true"),
+                        "incomplete-evaluation": ("complete", False), "unbounded": ("selectionBounded", False),
+                        "incomplete-page": ("pageComplete", False)}[fault]
+        evaluation[field] = value
+    elif fault in {"missing-vectors", "missing-service", "lexical-cap", "dirty-projection", "generation-mismatch", "source-coverage", "unknown-issue"}:
+        # Even a stale/contradictory evaluation=true cannot hide other affecting issues.
+        code = {"missing-vectors": "QUERY_PARTIAL", "missing-service": "LEG_UNAVAILABLE", "lexical-cap": "QUERY_PARTIAL",
+                "dirty-projection": "PROJECTION_LAG", "generation-mismatch": "GENERATION_MISMATCH",
+                "source-coverage": "SOURCE_UNAVAILABLE", "unknown-issue": "FUTURE_FAILURE"}[fault]
+        payload["issues"].append({"code": code, "affectsCompleteness": True, "reason": fault, "legPath": "source" if fault == "source-coverage" else "query.should[0]"})
+    elif fault == "missing-lexical":
+        payload["coverage"]["legs"].pop(0)
+    elif fault == "missing-semantic":
+        payload["coverage"]["legs"].pop(1)
+    elif fault == "incomplete-leg-without-issue":
+        payload["coverage"]["legs"][0]["complete"] = False
+    elif fault == "forged-top-issue":
+        payload["coverage"]["legs"][1]["coveredConversations"] -= 1
+    elif fault == "delivery-mismatch":
+        payload["results"].pop()
+    elif fault == "matched-mismatch":
+        payload["matched"] += 1
+    elif fault == "offset":
+        payload["offset"] = 1
+    elif fault == "wrong-limit":
+        payload["limit"] = 200
+    elif fault == "oversized-union":
+        payload["matched"] = payload["coverage"]["matchedConversations"] = 1001
+        payload["coverage"]["eligibleConversations"] = 1001
+        evaluation["pageComplete"] = False
+    calls = fake_octopus_http(monkeypatch, payload)
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, OctopusCorpusSearch("http://fixture.invalid"))
+    item = registry.propose(proposal(f"false-success-{fault}"))
+    assert item["coverage"]["complete"] is False, fault
+    assert item["coverage"]["issues"], fault
+    assert retained_octopus_exchange(store, item)["response"] == payload
+    with pytest.raises(LatticeConflict, match="coverage is incomplete"):
+        registry.reserve(item["work_id"], reserve_request(item))
+    assert len(calls) == 1  # No cross-request page union or retry.
+    assert registry.get(item["work_id"])["lease"] is None
+
+
+@pytest.mark.parametrize("cap", [50, 200, 274])
+def test_declared_octopus_http_proposal_cap_is_visible_and_enforced(lattice_env, monkeypatch, cap):
+    from lattice.cumulative_work import OctopusCorpusSearch
+
+    payload = declared_octopus_payload(275)
+    calls = fake_octopus_http(monkeypatch, payload)
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, OctopusCorpusSearch("http://fixture.invalid"))
+    value = proposal(f"proposal-cap-{cap}")
+    value.corpus.max_results_per_query = cap
+    item = registry.propose(value)
+    assert not item["coverage"]["complete"]
+    assert len(item["coverage_receipt"]["candidates"]) == 275
+    assert any(issue["code"] == "QUERY_CANDIDATE_CAPACITY_EXCEEDED" for issue in item["coverage"]["issues"])
+    assert item["coverage_receipt"]["corpus_policy"]["max_results_per_query"] == cap
+    assert retained_octopus_exchange(store, item)["proposal_max_results_per_query"] == cap
+    assert calls[0]["request"]["limit"] == 1000
+    assert calls[0]["request"]["query"]["should"][1]["top"] == 200
+    with pytest.raises(LatticeConflict, match="coverage is incomplete"):
+        registry.reserve(item["work_id"], reserve_request(item))
 

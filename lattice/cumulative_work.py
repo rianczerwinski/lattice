@@ -22,6 +22,8 @@ from .contracts import BlockStatus, ContextBlockCreate, EdgeRelation
 from .cumulative_work_contracts import (
     MAX_WORK_DISPOSITIONS,
     WORK_CORPUS_QUERY_TIMEOUT_SECONDS,
+    WORK_CORPUS_SEMANTIC_TOP,
+    WORK_CORPUS_DELIVERY_LIMIT,
     cumulative_work_id,
     OctopusSearchResponseV2,
     WorkCandidateDispositionV1,
@@ -97,12 +99,12 @@ class OctopusCorpusSearch:
                 "op": "bool",
                 "should": [
                     {"op": "text", "query": query},
-                    {"op": "semantic", "query": query, "level": "conversation", "top": max(top, 50)},
+                    {"op": "semantic", "query": query, "level": "conversation", "top": WORK_CORPUS_SEMANTIC_TOP},
                 ],
                 "minimum_should_match": 1,
             },
             "sort": [{"field": "score", "direction": "desc"}],
-            "limit": top,
+            "limit": WORK_CORPUS_DELIVERY_LIMIT,
             "offset": 0,
             "include_deleted": False,
             "include_reviews": False,
@@ -121,9 +123,9 @@ class OctopusCorpusSearch:
                 payload = strict_json_loads(raw)
                 if not isinstance(payload, dict):
                     raise ValueError("Octopus search response is not an object")
-                OctopusSearchResponseV2.model_validate(payload)
                 return {
                     "query": query,
+                    "proposal_max_results_per_query": top,
                     "request": request_body,
                     "request_sha256": sha256_bytes(raw_request),
                     "http_status": response.status,
@@ -134,6 +136,7 @@ class OctopusCorpusSearch:
             LOGGER.warning("Octopus cumulative-work search returned HTTP %s: %s", error.code, detail)
             return {
                 "query": query,
+                "proposal_max_results_per_query": top,
                 "request": request_body,
                 "request_sha256": sha256_bytes(raw_request),
                 "http_status": error.code,
@@ -145,7 +148,8 @@ class OctopusCorpusSearch:
                     "issues": [{"code": "HTTP_ERROR", "affectsCompleteness": True, "reason": detail}],
                     "matched": 0,
                     "offset": 0,
-                    "limit": top,
+                    "limit": WORK_CORPUS_DELIVERY_LIMIT,
+                    "evaluation": {"contractVersion": 1, "complete": False, "selectionBounded": True, "pageComplete": False},
                     "coverage": {"eligibleConversations": 0, "matchedConversations": 0, "returnedConversations": 0, "legs": []},
                 },
             }
@@ -153,6 +157,7 @@ class OctopusCorpusSearch:
             LOGGER.warning("Octopus cumulative-work search is unavailable: %s", error)
             return {
                 "query": query,
+                "proposal_max_results_per_query": top,
                 "request": request_body,
                 "request_sha256": sha256_bytes(raw_request),
                 "http_status": None,
@@ -164,7 +169,8 @@ class OctopusCorpusSearch:
                     "issues": [{"code": "LEG_UNAVAILABLE", "affectsCompleteness": True, "reason": str(error)}],
                     "matched": 0,
                     "offset": 0,
-                    "limit": top,
+                    "limit": WORK_CORPUS_DELIVERY_LIMIT,
+                    "evaluation": {"contractVersion": 1, "complete": False, "selectionBounded": True, "pageComplete": False},
                     "coverage": {"eligibleConversations": 0, "matchedConversations": 0, "returnedConversations": 0, "legs": []},
                 },
             }
@@ -417,7 +423,7 @@ class CumulativeWorkRegistry:
         }
 
     @staticmethod
-    def _corpus_candidates(searches: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    def _corpus_candidates(searches: list[dict[str, Any]], *, max_results: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
         by_ref: dict[str, dict[str, Any]] = {}
         issues: list[dict[str, Any]] = []
         complete = True
@@ -434,8 +440,49 @@ class CumulativeWorkRegistry:
                     "reason": str(error),
                 })
                 continue
-            completeness_issues = [issue for issue in parsed.issues if issue.affectsCompleteness]
-            response_complete = parsed.complete and parsed.outcome in {"success", "degraded"} and not completeness_issues
+            # Legacy complete means exhaustive membership, which explicit top-k
+            # intentionally cannot promise. Only this evidenced selection issue
+            # is exempt; unknown or source/operator failures remain blockers.
+            bounded_paths = {
+                leg.path for leg in parsed.coverage.legs
+                if leg.op == "semantic"
+                and leg.model_extra.get("reason") == "semantic_top_truncated"
+                and leg.model_extra.get("evaluationComplete") is True
+                and leg.model_extra.get("selectionBounded") is True
+                and leg.model_extra.get("truncated") is True
+                and leg.model_extra.get("top") == WORK_CORPUS_SEMANTIC_TOP
+                and leg.model_extra.get("coveredConversations") == parsed.coverage.eligibleConversations
+                and leg.model_extra.get("eligibleConversations") == parsed.coverage.eligibleConversations
+            }
+            def intentional_selection(issue) -> bool:
+                extra = issue.model_extra
+                evidence = extra.get("evidence", {})
+                return (
+                    issue.code == "QUERY_PARTIAL"
+                    and issue.reason == "semantic_top_truncated"
+                    and extra.get("legPath") in bounded_paths
+                    and isinstance(evidence, dict)
+                    and evidence.get("evaluationComplete") is True
+                    and evidence.get("truncated") is True
+                    and evidence.get("top") == WORK_CORPUS_SEMANTIC_TOP
+                )
+
+            completeness_issues = [issue for issue in parsed.issues if issue.affectsCompleteness and not intentional_selection(issue)]
+            response_complete = (
+                parsed.evaluation.complete and parsed.evaluation.pageComplete
+                and parsed.evaluation.selectionBounded
+                and parsed.outcome in {"success", "degraded"}
+                and search.get("http_status") == 200
+                and not completeness_issues
+            )
+            required_legs = {"text", "semantic"}
+            if not required_legs.issubset({leg.op for leg in parsed.coverage.legs}):
+                response_complete = False
+                issues.append({"query": search["query"], "code": "REQUIRED_LEG_MISSING", "affectsCompleteness": True, "reason": "both lexical and conversation-semantic retrieval legs are required"})
+            if any(not leg.complete and leg.path not in bounded_paths for leg in parsed.coverage.legs):
+                response_complete = False
+            if not response_complete:
+                issues.append({"query": search["query"], "code": "QUERY_EVALUATION_INCOMPLETE", "affectsCompleteness": True, "reason": "explicit complete bounded evaluation and full single-response delivery are required; inspect retained contract, legs and issues"})
             if parsed.coverage.returnedConversations < parsed.coverage.matchedConversations:
                 response_complete = False
                 issues.append({
@@ -445,9 +492,15 @@ class CumulativeWorkRegistry:
                     "reason": (
                         f"Octopus returned {parsed.coverage.returnedConversations} of "
                         f"{parsed.coverage.matchedConversations} matched conversations; refine the query "
-                        "or raise max_results_per_query"
+                        "to fit a single response; cross-request paging is not snapshot-consistent"
                     ),
                 })
+            if parsed.offset != 0 or parsed.limit != WORK_CORPUS_DELIVERY_LIMIT:
+                response_complete = False
+                issues.append({"query": search["query"], "code": "DELIVERY_CONTRACT_MISMATCH", "affectsCompleteness": True, "reason": "expected offset 0 and limit 1000; do not join pages from separate requests"})
+            if len(parsed.results) > max_results:
+                response_complete = False
+                issues.append({"query": search["query"], "code": "QUERY_CANDIDATE_CAPACITY_EXCEEDED", "affectsCompleteness": True, "reason": f"{len(parsed.results)} delivered candidates exceed proposal max_results_per_query {max_results}; refine the query or raise the proposal cap. All delivered candidates are retained."})
             complete = complete and response_complete
             for issue in parsed.issues:
                 issues.append({"query": search["query"], **issue.model_dump(mode="json")})
@@ -544,7 +597,7 @@ class CumulativeWorkRegistry:
         # earlier queries. Publication cannot make the recovery evidence younger.
         collection_started_epoch = int(time.time())
         searches = [self.corpus_search(query, proposal.corpus.max_results_per_query) for query in proposal.search_queries]
-        corpus_candidates, corpus_issues, corpus_complete = self._corpus_candidates(searches)
+        corpus_candidates, corpus_issues, corpus_complete = self._corpus_candidates(searches, max_results=proposal.corpus.max_results_per_query)
         with self.store.transaction() as conn:
             current = self._current_in_transaction(conn, work_id)
             document = current["document"]
@@ -589,7 +642,7 @@ class CumulativeWorkRegistry:
                 })
             now = stamp()
             coverage_body = {
-                "contract_version": "CumulativeWorkCoverage/2.0",
+                "contract_version": "CumulativeWorkCoverage/3.0",
                 "work_id": work_id,
                 "intent_sha256": document["intent_sha256"],
                 "generated_epoch": int(time.time()),
@@ -598,6 +651,13 @@ class CumulativeWorkRegistry:
                 "registry_complete": registry["complete"],
                 "corpus_required": proposal.corpus.required,
                 "corpus_complete": corpus_complete,
+                "corpus_policy": {
+                    **proposal.corpus.model_dump(mode="json"),
+                    "semantic_top": WORK_CORPUS_SEMANTIC_TOP,
+                    "delivery_limit": WORK_CORPUS_DELIVERY_LIMIT,
+                    "evaluation_contract_version": 1,
+                    "selection_bounded": True,
+                },
                 "registry_fingerprint": registry["fingerprint"],
                 "candidates": candidates,
                 "issues": [*registry["issues"], *corpus_issues, *admission_issues],
@@ -606,7 +666,7 @@ class CumulativeWorkRegistry:
                 "generated_object": generated_object(
                     kind="lattice.cumulative-work-coverage",
                     schema_name="cumulative-work-coverage",
-                    schema_version=2,
+                    schema_version=3,
                     role="snapshot",
                     subject=f"{work_id}:coverage:{document['revision'] + 1}",
                     sources=[self._block_source(registry_block), *(self._block_source(block) for block in response_blocks)],
@@ -649,7 +709,7 @@ class CumulativeWorkRegistry:
             raise LatticeConflict("cumulative work has no prior-work coverage receipt")
         raw = self.store.blobs.get(coverage["sha256"])
         value = strict_json_loads(raw)
-        if not isinstance(value, dict) or value.get("contract_version") not in {"CumulativeWorkCoverage/1.0", "CumulativeWorkCoverage/2.0"}:
+        if not isinstance(value, dict) or value.get("contract_version") not in {"CumulativeWorkCoverage/1.0", "CumulativeWorkCoverage/2.0", "CumulativeWorkCoverage/3.0"}:
             raise LatticeConflict("cumulative-work coverage receipt is malformed")
         if value.get("work_id") != document["work_id"] or sha256_bytes(raw) != coverage["sha256"]:
             raise LatticeConflict("cumulative-work coverage receipt does not bind this work item")
@@ -675,8 +735,8 @@ class CumulativeWorkRegistry:
             coverage = self._read_coverage(document)
             if document["coverage"]["sha256"] != value.expected_coverage_sha256:
                 raise LatticeConflict("reservation names stale cumulative-work coverage")
-            if coverage["contract_version"] != "CumulativeWorkCoverage/2.0":
-                raise LatticeConflict("legacy coverage lacks collection age; refresh coverage before reservation")
+            if coverage["contract_version"] != "CumulativeWorkCoverage/3.0":
+                raise LatticeConflict("legacy coverage lacks declared query evaluation assurance; refresh coverage before reservation")
             if not coverage["complete"]:
                 raise LatticeConflict("prior-work coverage is incomplete; inspect issues, refine over-capacity queries or refresh after failed retrieval legs recover")
             max_age = int(document["intent"]["corpus"]["max_coverage_age_seconds"])

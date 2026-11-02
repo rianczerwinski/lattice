@@ -13,6 +13,8 @@ from .canonical import sha256_bytes
 MAX_WORK_QUERIES = 20
 MAX_WORK_DISPOSITIONS = 1000
 WORK_CORPUS_QUERY_TIMEOUT_SECONDS = 120.0
+WORK_CORPUS_SEMANTIC_TOP = 200
+WORK_CORPUS_DELIVERY_LIMIT = 1000
 
 
 def cumulative_work_id(idempotency_key: str) -> str:
@@ -93,6 +95,24 @@ class OctopusSearchCoverageV2(BaseModel):
     legs: list[OctopusSearchLegV2]
 
 
+class OctopusQueryEvaluationV1(BaseModel):
+    """Evaluation, bounded selection and delivery are independent assurances."""
+
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    contractVersion: Literal[1]
+    complete: bool
+    selectionBounded: bool
+    pageComplete: bool
+
+    @field_validator("contractVersion", mode="before")
+    @classmethod
+    def version_is_integer(cls, value: Any) -> Any:
+        if type(value) is not int:
+            raise ValueError("evaluation contractVersion must be integer 1")
+        return value
+
+
 class OctopusSearchResponseV2(BaseModel):
     """The Octopus facts needed to distinguish complete coverage from one result page."""
 
@@ -107,6 +127,7 @@ class OctopusSearchResponseV2(BaseModel):
     offset: int = Field(ge=0)
     limit: int = Field(ge=1)
     coverage: OctopusSearchCoverageV2
+    evaluation: OctopusQueryEvaluationV1
 
     @model_validator(mode="after")
     def counters_and_completeness_agree(self) -> "OctopusSearchResponseV2":
@@ -116,6 +137,10 @@ class OctopusSearchResponseV2(BaseModel):
             raise ValueError("Octopus results length disagrees with coverage")
         if self.coverage.returnedConversations > self.matched:
             raise ValueError("Octopus returned count exceeds matched count")
+        if len(self.results) > self.limit:
+            raise ValueError("Octopus results length exceeds page limit")
+        if self.evaluation.pageComplete and (self.offset != 0 or len(self.results) != self.matched):
+            raise ValueError("Octopus pageComplete disagrees with delivery counters")
         if self.complete and any(not leg.complete for leg in self.coverage.legs):
             raise ValueError("Octopus complete response contains an incomplete leg")
         if self.outcome == "failed" and self.complete:
