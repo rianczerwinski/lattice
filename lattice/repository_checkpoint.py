@@ -6,12 +6,18 @@ The SQLite catalog is a rebuildable index of immutable native manifests.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
+import fcntl
+import ctypes
+import errno
 import os
 from pathlib import Path
 import shutil
+import stat
+import resource
 import sqlite3
+import sys
 import time
 import uuid
 
@@ -26,6 +32,37 @@ def connect(path, limit):
     db.executescript('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;')
     db.execute('PRAGMA max_page_count=' + str(max(1, limit // 4096)))
     return db
+
+
+@contextmanager
+def materialization_lock(home):
+    """Same destination fence across independently reconstructed catalogs.
+
+    Uses the historical restore's flock boundary; this is an operator fence,
+    not protection from a hostile process modifying the destination directly.
+    """
+    descriptor = os.open(home / 'restore.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def publish_materialization(stage, destination):
+    """Atomically publish without replacing even an empty destination.
+
+    Darwin's rename(2) specifies RENAME_EXCL; sys/stdio.h defines it as 4.
+    An unavailable primitive refuses rather than weakening publication safety.
+    """
+    if sys.platform != 'darwin':
+        raise OSError(errno.ENOTSUP, 'exclusive materialization publication requires Darwin renamex_np')
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(os.fsencode(stage), os.fsencode(destination), 4) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
 
 
 def path_key(name):
@@ -426,29 +463,239 @@ class Checkpoints:
         finally:
             state.close()
 
-    def restore(self, snapshot, destination):
-        """Exact raw namespace restore; Lattice detachment is a separate seam."""
+    def restore(self, snapshot, destination, *, resume=None, file_modes=None,
+                directories=(), configuration=None, qualify=None):
+        """Resume file-sized, independently verified raw materialization.
+
+        The sibling operation home survives loss of the rebuildable catalog.
+        A file is admitted only after byte verification and a durability barrier.
+        Retry hashes admitted output locally; it never reads that payload again
+        from native storage. At most one active file (large_file_bytes) plus its
+        native dump can be repeated. Native metadata reconstruction and final
+        verification can repeat; no wall-clock I/O bound is claimed.
+
+        Native namespaces specify 0600 files/0700 parents. Backup/5 supplies its
+        independently bound file modes and retained directories at this seam.
+        Caller retains the destination/source-volume hold; the repository lock
+        serializes operators sharing this control, not hostile filesystem writers.
+        """
         from .repository_verification import verify_namespace
-        body = self.load(snapshot)
-        integrity = verify_namespace(self, body, recovery=True)['repository_integrity']
-        destination = Path(destination).absolute()
-        if destination.exists() or destination.is_symlink():
-            raise FileExistsError(destination)
-        destination.mkdir(parents=True, mode=0o700)
-        with closing(connect(self.repo.control / ('restore-'+uuid.uuid4().hex+'.sqlite3'), self.catalog_bytes)) as work:
-            work.execute('CREATE TABLE files(path TEXT PRIMARY KEY,snapshot TEXT,member TEXT,digest TEXT,size INTEGER)')
-            for entry in self.entries(body['namespace']):
-                work.execute('INSERT INTO files VALUES(?,?,?,?,?)', (entry['path'],entry['snapshot'],entry['member'],entry['sha256'],entry['byte_count']))
-            work.commit()
-            for native, in work.execute('SELECT DISTINCT snapshot FROM files'):
-                readback, _ = self.repo.read_batch(native)
-                for name, member, digest, size in work.execute('SELECT path,member,digest,size FROM files WHERE snapshot=?', (native,)):
-                    target = destination / name
-                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    shutil.copyfile(readback / member, target)
-                    os.chmod(target, 0o600)
-                    if identity(target) != (digest, size):
-                        raise OSError('restored namespace content differs')
-                    sync_checkpoint(destination, [target], {target.parent})
-        sync_directory(destination)
-        return {'snapshot':snapshot, 'namespace':body['namespace'], 'repository_integrity':integrity, 'restored':True, 'lattice_detachment_verified':False}
+        from .durability import sync_tree_directories
+        snapshot = exact_id(snapshot)
+        destination = Path(os.path.abspath(destination))
+        if destination.resolve() != destination:
+            raise OSError('redirected restore destination')
+        home = destination.with_name('.' + destination.name + '.repository-restore')
+        if resume is not None and Path(os.path.abspath(resume)) != home:
+            raise OSError('restore resume home differs')
+        if home.is_symlink():
+            raise OSError('redirected restore operation')
+        home.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with materialization_lock(home), self.repo.locked(), closing(connect(home / 'state.sqlite3', self.catalog_bytes)) as work:
+            started = time.monotonic()
+            work.execute('PRAGMA temp.max_page_count=' + str(max(1,self.catalog_bytes // 4096)))
+            work.executescript('CREATE TABLE IF NOT EXISTS completed(path TEXT PRIMARY KEY,raw BLOB);'
+                              'CREATE TEMP TABLE files(path TEXT PRIMARY KEY,snapshot TEXT,member TEXT,digest TEXT,size INTEGER,mode INTEGER);'
+                              'CREATE TEMP TABLE dirs(path TEXT PRIMARY KEY);')
+            active = None
+            def status(phase, **fields):
+                count, size = work.execute('SELECT count(*),coalesce(sum(size),0) FROM files').fetchone()
+                complete = work.execute('SELECT count(*) FROM completed').fetchone()[0]
+                atomic(home / 'status.json', {
+                    'phase':phase, 'snapshot':snapshot, 'destination':str(destination),
+                    'operation':str(home), 'complete_units':complete, 'total_units':count if count >= complete else None,
+                    'remaining_units':max(0,count-complete) if count >= complete else None, 'active_unit':active,
+                    'failed_units':1 if phase == 'failed' and active is not None else 0,
+                    'completed_basis':'retained durable receipts; resumed output is independently revalidated',
+                    'results':'state.sqlite3:completed (exact file identities)',
+                    'elapsed_seconds_this_process':time.monotonic()-started,
+                    'logical_bytes':size, 'max_active_loss_bytes':self.repo.limits.large_file_bytes,
+                    'eta_seconds':None, 'eta_basis':'unqualified; native I/O and final validation may repeat',
+                    'cpu_seconds':time.process_time(),
+                    'peak_rss_platform_units':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                    'free_disk_bytes':shutil.disk_usage(home).free, **fields})
+            try:
+                status('validating')
+                body = self.load(snapshot)
+                # The catalog is an index, never independent root authority.
+                if document(self.repo.dump(snapshot, 'checkpoint.json')) != body:
+                    raise OSError('restore native root differs from catalog')
+                integrity = verify_namespace(self, body, recovery=True)['repository_integrity']
+                for entry in self.entries(body['namespace']):
+                    mode = 0o600 if file_modes is None else file_modes.get(entry['path'], 0o600)
+                    if type(mode) is not int or not 0 <= mode <= 0o7777:
+                        raise OSError('invalid restore file mode')
+                    if entry['byte_count'] > self.repo.limits.large_file_bytes:
+                        raise SnapshotResourceRefusal('restore file exceeds configured bound')
+                    work.execute('INSERT INTO files VALUES(?,?,?,?,?,?)',
+                        (entry['path'],entry['snapshot'],entry['member'],entry['sha256'],entry['byte_count'],mode))
+                    parts = entry['path'].split('/')
+                    work.executemany('INSERT OR IGNORE INTO dirs VALUES(?)',
+                                     (('/'.join(parts[:i]),) for i in range(1,len(parts))))
+                for name in directories:
+                    path_key(name)
+                    parts = name.split('/')
+                    work.executemany('INSERT OR IGNORE INTO dirs VALUES(?)',
+                                     (('/'.join(parts[:i]),) for i in range(1,len(parts)+1)))
+                if work.execute('SELECT 1 FROM files JOIN dirs USING(path)').fetchone():
+                    raise OSError('restore layout file/directory conflict')
+                h = hashlib.sha256()
+                for table in ('files','dirs'):
+                    for row in work.execute('SELECT * FROM ' + table + ' ORDER BY path'):
+                        raw = canonical_bytes(list(row))
+                        h.update(len(raw).to_bytes(8,'big') + raw)
+                binding = {'contract_version':'LatticeRepositoryMaterialization/1.0',
+                    'snapshot':snapshot, 'checkpoint_sha256':sha(canonical_bytes(body)),
+                    'repository_id':self.repo.repository_id, 'repository':str(self.repo.path),
+                    'destination':str(destination), 'operation':str(home),
+                    'layout_sha256':h.hexdigest(), 'configuration':configuration,
+                    'limits':vars(self.repo.limits), 'catalog_bytes':self.catalog_bytes,
+                    'scrub_metadata_records':self.scrub_metadata_records,
+                    'producer_sha256':{str(path.relative_to(Path(__file__).parent.parent)):identity(path)[0] for path in
+                        sorted(Path(__file__).parent.rglob('*.py')) + [Path(__file__).parent.parent/'pyproject.toml',Path(__file__).parent.parent/'uv.lock']},
+                    'recovery_kit':self.repo.settings}
+                request = home / 'request.json'
+                stage = home / 'payload'
+                if request.exists():
+                    retained = document(request)
+                    if retained['binding'] != binding:
+                        raise OSError('restore resume binding differs')
+                else:
+                    if destination.exists() or destination.is_symlink() or stage.exists() or stage.is_symlink():
+                        raise FileExistsError(destination)
+                    # Reserve the exact initialization before creating payload.
+                    # A retry may finish only an empty, private stage under this
+                    # intent; no file can be copied before its inode is bound.
+                    retained = {'binding':binding, 'payload_identity':None,
+                                'artifact_id':'artifact:'+str(uuid.uuid4()), 'generated_at':stamp()}
+                    atomic(request, retained)
+                if retained['payload_identity'] is None:
+                    if (destination.exists() or destination.is_symlink() or stage.is_symlink()
+                            or work.execute('SELECT 1 FROM completed LIMIT 1').fetchone()):
+                        raise OSError('restore initialization ownership differs')
+                    stage.mkdir(mode=0o700,exist_ok=True)
+                    if stat.S_IMODE(stage.stat().st_mode) != 0o700 or any(stage.iterdir()):
+                        raise OSError('restore initialization payload differs')
+                    sync_directory(home)
+                    retained['payload_identity'] = [stage.stat().st_dev,stage.stat().st_ino]
+                    atomic(request, retained)
+                published = destination.exists() or destination.is_symlink()
+                root = destination if published else stage
+                if root.is_symlink() or not root.is_dir() or [root.stat().st_dev,root.stat().st_ino] != retained['payload_identity']:
+                    raise OSError('restore publication ownership differs')
+                if stat.S_IMODE(root.stat().st_mode) != 0o700:
+                    raise OSError('restore root mode differs')
+                if published and stage.exists():
+                    raise FileExistsError(destination)
+                def checked_file(path, expected, mode):
+                    if identity(path,self.repo.check) != expected or stat.S_IMODE(path.stat().st_mode) != mode:
+                        raise OSError('restored completed output differs')
+                for name, in work.execute('SELECT path FROM dirs ORDER BY length(path),path'):
+                    target = root/name
+                    if target.is_symlink():
+                        raise OSError('redirected restore directory')
+                    if published and not target.is_dir():
+                        raise OSError('published restore directory missing')
+                    target.mkdir(mode=0o700,exist_ok=True)
+                    if stat.S_IMODE(target.stat().st_mode) != 0o700:
+                        raise OSError('restore directory mode differs')
+                # Completed rows are receipts, not authority: resolve each against
+                # the fresh namespace plan and re-read every admitted byte.
+                for name, raw in work.execute('SELECT * FROM completed ORDER BY path'):
+                    active = {'path':name, 'operation':'revalidating-completed-output'}
+                    status('revalidating')
+                    row = work.execute('SELECT * FROM files WHERE path=?',(name,)).fetchone()
+                    if row is None or canonical_bytes(list(row)) != raw:
+                        raise OSError('restore completed unit binding differs')
+                    checked_file(root/name,(row[3],row[4]),row[5])
+                active = None
+                for row in work.execute('SELECT * FROM files ORDER BY path'):
+                    self.repo.check()
+                    name,native,member,digest,size,mode = row
+                    if work.execute('SELECT 1 FROM completed WHERE path=?',(name,)).fetchone():
+                        continue
+                    if published:
+                        raise OSError('published restore has incomplete unit receipts')
+                    active = {'path':name,'sha256':digest,'byte_count':size,'mode':mode,
+                              'snapshot':native,'member':member}
+                    status('materializing')
+                    target = root/name
+                    if target.exists() or target.is_symlink():
+                        # A crash between durable output and receipt can reconcile
+                        # exact bytes; changed evidence is retained and refused.
+                        checked_file(target,(digest,size),mode)
+                    else:
+                        candidate = home / ('file-'+uuid.uuid4().hex)
+                        source = self.repo.dump(native,member,max_bytes=max(1,size))
+                        def copy(output):
+                            with source.open('rb') as incoming:
+                                while chunk := incoming.read(1024*1024):
+                                    self.repo.check()
+                                    output.write(chunk)
+                        stage_verified(candidate,(digest,size),copy,check=self.repo.check)
+                        os.chmod(candidate,mode)
+                        sync_checkpoint(home,[candidate],{home})
+                        os.rename(candidate,target)
+                    parents = {root,home}
+                    parent = target.parent
+                    while parent != root:
+                        parents.add(parent)
+                        parent = parent.parent
+                    sync_checkpoint(root,[target],parents)
+                    work.execute('INSERT INTO completed VALUES(?,?)',(name,canonical_bytes(list(row))))
+                    work.commit()
+                    active = None
+                    status('materializing',latest_completed=name)
+                    if self.repo.fault:
+                        self.repo.fault('restore-unit',name)
+                # Enumerate output independently; no extra file, redirected entry,
+                # or directory can hide behind the completion receipts.
+                work.executescript('CREATE TEMP TABLE actual_files(path TEXT PRIMARY KEY); CREATE TEMP TABLE actual_dirs(path TEXT PRIMARY KEY);')
+                # Disk queue follows SnapshotIndex.walk's bounded traversal;
+                # no directory-sized Python list is retained.
+                work.execute('CREATE TEMP TABLE queue(id INTEGER PRIMARY KEY,path TEXT)')
+                work.execute("INSERT INTO queue(path) VALUES('')")
+                while queued := work.execute('SELECT id,path FROM queue ORDER BY id LIMIT 1').fetchone():
+                    queue_id,parent = queued
+                    with os.scandir(root/parent) as children:
+                        for child in children:
+                            self.repo.check()
+                            relative = (Path(parent)/child.name).as_posix()
+                            mode = child.stat(follow_symlinks=False).st_mode
+                            if stat.S_ISDIR(mode):
+                                kind = 'actual_dirs'
+                                work.execute('INSERT INTO queue(path) VALUES(?)',(relative,))
+                            elif stat.S_ISREG(mode):
+                                kind = 'actual_files'
+                            else:
+                                raise OSError('redirected or unsupported restore output')
+                            work.execute('INSERT INTO '+kind+' VALUES(?)',(relative,))
+                    work.execute('DELETE FROM queue WHERE id=?',(queue_id,))
+                for expected,actual in (('files','actual_files'),('dirs','actual_dirs')):
+                    if work.execute('SELECT path FROM '+expected+' EXCEPT SELECT path FROM '+actual).fetchone() or work.execute('SELECT path FROM '+actual+' EXCEPT SELECT path FROM '+expected).fetchone():
+                        raise OSError('restore output membership differs')
+                status('verifying')
+                qualification = qualify(root) if qualify is not None else None
+                result = {'snapshot':snapshot, 'namespace':body['namespace'],
+                    'checkpoint_sha256':binding['checkpoint_sha256'], 'layout_sha256':binding['layout_sha256'],
+                    'operation':str(home), 'repository_integrity':integrity, 'restored':True,
+                    'lattice_detachment_verified':False, 'qualification':qualification}
+                if not published:
+                    sync_tree_directories(root)
+                    atomic(home/'verified.json',result)
+                    status('publishing')
+                    if self.repo.fault:
+                        self.repo.fault('restore-before-publication',str(destination))
+                    if destination.exists() or destination.is_symlink():
+                        raise FileExistsError(destination)
+                    publish_materialization(stage,destination)
+                    sync_directory(destination.parent)
+                    sync_directory(home)
+                    if self.repo.fault:
+                        self.repo.fault('restore-after-publication',str(destination))
+                atomic(home/'result.json',result)
+                status('complete',result=result)
+                return result
+            except BaseException as error:
+                status('failed',failure={'type':type(error).__name__,'message':str(error)})
+                raise

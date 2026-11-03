@@ -14,10 +14,9 @@ import sqlite3
 import time
 
 from .canonical import canonical_bytes
-from .durability import sync_tree_directories
 from .repository_checkpoint import connect
 from .repository_verification import verify_namespace
-from .snapshot_repository import atomic, document, identity, sha
+from .snapshot_repository import atomic, document, identity, sha, stage_verified
 from .snapshot_index import InventoryLimits
 from . import snapshot_verification, repository_verification
 from .snapshot_verification import (ValidationLimits, verify_snapshot_v5,
@@ -137,27 +136,60 @@ class RepositoryBackups:
              'total_seconds':time.monotonic()-started,'result':result})
         return result
 
-    def materialize(self, snapshot, destination):
-        """Raw Backup/5 materialization; never runnable historical state."""
+    def materialize(self, snapshot, destination, *, resume=None):
+        """Resumable raw Backup/5 recovery, qualified before publication."""
+        import shutil
+        destination = Path(os.path.abspath(destination))
+        home = destination.with_name('.' + destination.name + '.repository-restore')
+        if home.is_symlink() or destination.resolve() != destination:
+            raise OSError('redirected materialization path')
         body = self.store.load(snapshot)
         semantic = body.get('semantic_qualification')
         if not semantic or semantic.get('contract_version') != 'LatticeRepositorySemantics/1.0':
             raise OSError('checkpoint has no independent Lattice semantic qualification')
-        raw = self.store.restore(snapshot, destination)
-        destination = Path(destination).absolute()
-        manifest = document(destination/'snapshot.json')
+        metadata = home/'metadata'
+        if metadata.is_symlink():
+            raise OSError('redirected semantic metadata')
+        metadata.mkdir(parents=True,exist_ok=True,mode=0o700)
+        # Reconstruct layout only from hash-bound native metadata, never the old
+        # source/catalog. Retained metadata is checked rather than downloaded again.
+        for name in ('snapshot.json','inventory.jsonl','retained.jsonl'):
+            entry = self.store.lookup(body['namespace'],name)
+            if entry is None:
+                raise OSError('semantic layout metadata missing')
+            target = metadata/name
+            expected = (entry['sha256'],entry['byte_count'])
+            if target.exists() or target.is_symlink():
+                if identity(target,self.store.repo.check) != expected:
+                    raise OSError('retained semantic metadata differs')
+            else:
+                source = self.store.repo.dump(entry['snapshot'],entry['member'],max_bytes=max(1,entry['byte_count']))
+                def copy(output):
+                    with source.open('rb') as incoming:
+                        shutil.copyfileobj(incoming,output,1024*1024)
+                stage_verified(target,expected,copy,check=self.store.repo.check)
+        manifest = document(metadata/'snapshot.json')
         if sha(canonical_bytes(manifest)) != semantic['source_conclusion']['manifest_sha256']:
             raise OSError('restored semantic manifest binding differs')
-        for row in stream_rows(destination,'inventory.jsonl',manifest['inventory'],self.limits):
-            os.chmod(destination/path_name(row['path'],self.limits),row['mode'])
-        # Backup/5 declares retained empty directories; its existing format does
-        # not retain original directory modes. Preserve that explicit 0700 policy.
-        for row in stream_rows(destination,'retained.jsonl',manifest['streams']['retained.jsonl'],self.limits):
-            if row['kind'] == 'directory':
-                (destination/path_name(row['path'],self.limits)).mkdir(parents=True,exist_ok=True,mode=0o700)
-        conclusion = verify_snapshot_v5(destination,limits=self.limits,spool_directory=self.store.repo.control)
-        sync_tree_directories(destination)
-        return {'snapshot':snapshot,'repository_integrity':raw['repository_integrity'],'raw_backup_verified':True,'lattice_detachment_verified':False,'conclusion':conclusion}
+        with closing(connect(home/'layout.sqlite3',self.store.catalog_bytes)) as layout:
+            layout.executescript('CREATE TEMP TABLE modes(path TEXT PRIMARY KEY,mode INTEGER); CREATE TEMP TABLE dirs(path TEXT PRIMARY KEY);')
+            for row in stream_rows(metadata,'inventory.jsonl',manifest['inventory'],self.limits):
+                layout.execute('INSERT INTO modes VALUES(?,?)',(path_name(row['path'],self.limits),row['mode']))
+            for row in stream_rows(metadata,'retained.jsonl',manifest['streams']['retained.jsonl'],self.limits):
+                if row['kind'] == 'directory':
+                    layout.execute('INSERT INTO dirs VALUES(?)',(path_name(row['path'],self.limits),))
+            class Modes:
+                def get(self,name,default):
+                    row = layout.execute('SELECT mode FROM modes WHERE path=?',(name,)).fetchone()
+                    return row[0] if row else default
+            def qualify(root):
+                return verify_snapshot_v5(root,limits=self.limits,spool_directory=self.store.repo.control)
+            raw = self.store.restore(snapshot,destination,resume=resume,file_modes=Modes(),
+                directories=(row[0] for row in layout.execute('SELECT path FROM dirs ORDER BY path')),
+                configuration={'validation_limits':vars(self.limits)},qualify=qualify)
+        return {'snapshot':snapshot,'operation':raw['operation'],
+                'repository_integrity':raw['repository_integrity'],'raw_backup_verified':True,
+                'lattice_detachment_verified':False,'conclusion':raw['qualification']}
 
     def restore(self, snapshot, raw_destination, destination):
         """Source-free detached recovery using the existing historical boundary."""

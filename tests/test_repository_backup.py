@@ -71,6 +71,29 @@ def test_semantic_baseline_large_database_source_free_detached_recovery(lattice_
     recovered_repo = Repository(backend.repo.path,backend.repo.kit,tmp_path/'fresh-control',limits=backend.repo.limits)
     fresh = Checkpoints(recovered_repo)
     try:
+        def stop_after_unit(phase, unit):
+            if phase == 'restore-unit':
+                raise InterruptedError('durable raw unit completed')
+        fresh.repo.fault = stop_after_unit
+        with pytest.raises(InterruptedError, match='durable raw unit'):
+            RepositoryBackups(fresh).materialize(result['snapshot'],tmp_path/'raw')
+        operation = tmp_path/'.raw.repository-restore'
+        status = json.loads((operation/'status.json').read_bytes())
+        assert status['complete_units'] == 1
+        first = status['total_units']
+        assert first > 1
+        fresh.close()
+        recovered_repo = Repository(backend.repo.path,backend.repo.kit,tmp_path/'second-fresh-control',limits=backend.repo.limits)
+        fresh = Checkpoints(recovered_repo)
+        original_dump = recovered_repo.dump
+        first_name, raw_receipt = sqlite3.connect(operation/'state.sqlite3').execute('SELECT path,raw FROM completed').fetchone()
+        forbidden_member = json.loads(raw_receipt)[2]
+        def no_repeat(native, member, **kwargs):
+            # Semantic layout metadata was retained before dispatch; the first
+            # materialized payload must not be read again either.
+            assert member != forbidden_member, 'completed Backup/5 unit downloaded again'
+            return original_dump(native, member, **kwargs)
+        recovered_repo.dump = no_repeat
         recovery = RepositoryBackups(fresh).restore(result['snapshot'],tmp_path/'raw',tmp_path/'detached')
         assert recovery['repository_integrity']['state'] == 'unavailable'
         assert recovery['lattice_detachment_verified']
