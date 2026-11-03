@@ -1,0 +1,47 @@
+{
+  "context_blocks": {
+    "revision": "adb82b3",
+    "path": "loom/store.py",
+    "sha256": "9e1c616bac2136ea0e33355f83dd1a088fc805700474299b85a2baabeb80bd3b"
+  },
+  "roles": {
+    "revision": "adb82b3",
+    "path": "loom/store.py",
+    "sha256": "9e1c616bac2136ea0e33355f83dd1a088fc805700474299b85a2baabeb80bd3b"
+  },
+  "slices": {
+    "revision": "adb82b3",
+    "path": "loom/store.py",
+    "sha256": "9e1c616bac2136ea0e33355f83dd1a088fc805700474299b85a2baabeb80bd3b"
+  },
+  "attempts": {
+    "revision": "adb82b3",
+    "path": "loom/store.py",
+    "sha256": "9e1c616bac2136ea0e33355f83dd1a088fc805700474299b85a2baabeb80bd3b"
+  },
+  "workflow_commands": {
+    "revision": "f3fe0e4",
+    "path": "loom/store.py",
+    "sha256": "aaf32363de74428e782c3f1e33f0aecf9b771eadb09267ccf0b3f3d2c7ea9a92"
+  },
+  "workflow_instances": {
+    "revision": "25d7638",
+    "path": "loom/store.py",
+    "sha256": "511de58a79486ce29cbd1ac2acc7d1b5c98b0164c6106149bdb1bcac7f28c85e"
+  },
+  "workflow_transitions": {
+    "revision": "25d7638",
+    "path": "loom/store.py",
+    "sha256": "511de58a79486ce29cbd1ac2acc7d1b5c98b0164c6106149bdb1bcac7f28c85e"
+  },
+  "workflow_triggers": {
+    "revision": "25d7638",
+    "path": "loom/store.py",
+    "sha256": "511de58a79486ce29cbd1ac2acc7d1b5c98b0164c6106149bdb1bcac7f28c85e"
+  },
+  "base_and_rename_release": {
+    "revision": "28c45157be95e0099afdbe0c9d394255f2c44444",
+    "path": "lattice/store.py",
+    "sha256": "c91fd5b1b0eaa1bed19bd7911192978cf60a47f29df47baaad9a8d2e8a19ffbc"
+  }
+}

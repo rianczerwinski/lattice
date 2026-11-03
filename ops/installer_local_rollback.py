@@ -33,7 +33,7 @@ def status(i, home, phase, **extra):
 def selected(i):
     """Schema-sized routing only; actual guarded transaction rechecks all state."""
     from lattice import LatticeConfig, LatticeStore
-    from lattice.restricted_upgrade import _schema, _reference
+    from lattice.restricted_upgrade import _schema, admitted_reference, transition_reference
     database = i.DEFAULT_DATA_ROOT/'lattice.sqlite3'
     if not database.exists():
         return False
@@ -41,7 +41,13 @@ def selected(i):
     store.config = LatticeConfig(data_root=i.DEFAULT_DATA_ROOT, axisvi_root=None)
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as db:
         versions = [r[0] for r in db.execute('SELECT version FROM schema_migrations ORDER BY version')]
-        return versions == list(range(1,17)) and _schema(db) == _reference(store,16)[0]
+        if versions != list(range(1,17)):
+            return False
+        try:
+            admitted_reference(store, _schema(db))
+        except OSError:
+            return False
+        return True
 
 
 def _candidate(i, home, kind, name):
@@ -182,7 +188,7 @@ def verify(i, home):
 def compare(i, home, *, migrated):
     """Independent exact old-row oracle; no external file tree or history counts."""
     from lattice import LatticeConfig, LatticeStore
-    from lattice.restricted_upgrade import _schema, _reference
+    from lattice.restricted_upgrade import _schema, admitted_reference, transition_reference
     verify(i, home)
     from lattice.migration_permit import current_preparation_limits
     deadline=time.monotonic()+current_preparation_limits().seconds
@@ -193,7 +199,9 @@ def compare(i, home, *, migrated):
         for db in (old,new):
             db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
         new.execute('BEGIN')
-        if _schema(new) != _reference(access,17 if migrated else 16)[0]:
+        predecessor = admitted_reference(access, _schema(old))
+        expected = transition_reference(access, predecessor)[0] if migrated else predecessor
+        if _schema(new) != expected:
             raise i.RollbackSnapshotStale('restricted outcome schema differs')
         examined=0
         for (table,) in old.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name!='sqlite_sequence'"):

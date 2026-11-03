@@ -41,17 +41,97 @@ def _schema(conn):
         "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")}
 
 
-def _reference(store, version):
+# Fixed ALTER recipes from Store initialization (28c4515 through 423a860).
+# Each table admits its fresh declaration or this complete historical path;
+# its ledger triggers must match the same physical column order. Defaults are
+# intentional historical insert semantics, not SQL-equivalence normalization.
+_HISTORY_ADDITIONS = {
+    'context_blocks': ("issuer_kind TEXT NOT NULL DEFAULT 'legacy-unknown'", 'issuer_ref TEXT'),
+    'roles': ('workflow_role_key TEXT', 'route_policy_json TEXT NOT NULL DEFAULT \'{"kind":"operator-selectable"}\' CHECK(json_valid(route_policy_json))'),
+    'slices': ("scope TEXT NOT NULL DEFAULT 'project'",),
+    'attempts': ('runtime_receipt_json TEXT CHECK(runtime_receipt_json IS NULL OR json_valid(runtime_receipt_json))',),
+    'workflow_instances': ("selector_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(selector_json))",
+        'pack_canonical_sha256 TEXT', 'pack_definition_sha256 TEXT',
+        'current_blackboard_block_id TEXT REFERENCES context_blocks(block_id)',
+        'state_entry_seq INTEGER NOT NULL DEFAULT 0 CHECK(state_entry_seq>=0)'),
+    'workflow_transitions': ('pack_canonical_sha256 TEXT',),
+    'workflow_commands': ('expected_workflow_revision INTEGER', 'pack_canonical_sha256 TEXT',
+        'review_sha256 TEXT', 'review_json TEXT CHECK(review_json IS NULL OR json_valid(review_json))'),
+    'workflow_triggers': ('error_text TEXT', 'pack_canonical_sha256 TEXT', 'action_sha256 TEXT',
+        'action_json TEXT CHECK(action_json IS NULL OR json_valid(action_json))'),
+}
+
+
+def _historical_declaration(declaration):
+    # Remove only named declarations in fixed known tables. Reapply their
+    # actual ALTERs below; never derive a reference from the observed database.
+    for table, additions in _HISTORY_ADDITIONS.items():
+        start = declaration.index('CREATE TABLE IF NOT EXISTS ' + table + '(')
+        end = declaration.index(') STRICT;', start) + len(') STRICT;')
+        definition = declaration[start:end]
+        for addition in additions:
+            column = addition.split()[0]
+            line = next(line for line in definition.splitlines(keepends=True)
+                        if line.startswith('    ' + column + ' '))
+            definition = definition.replace(line, '', 1)
+        declaration = declaration[:start] + definition + declaration[end:]
+    # The actor-binding migration rebuilds these exact bodies via RENAME.
+    for table in ('drafts', 'invocations'):
+        declaration = declaration.replace('CREATE TABLE IF NOT EXISTS ' + table + '(',
+                                          'CREATE TABLE IF NOT EXISTS "' + table + '"(')
+    return declaration
+
+
+def _reference(store, version, *, historical=False):
     from .store import DDL
     with closing(sqlite3.connect(':memory:')) as reference:
         reference.row_factory = sqlite3.Row
         declaration = DDL.replace("'terminal','withdrawn'", "'terminal'") if version == 16 else DDL
-        reference.executescript(declaration)
+        reference.executescript(_historical_declaration(declaration) if historical else declaration)
+        if historical:
+            for table, additions in _HISTORY_ADDITIONS.items():
+                for addition in additions:
+                    reference.execute('ALTER TABLE ' + table + ' ADD COLUMN ' + addition)
         store._install_change_triggers(reference)
         schema = _schema(reference)
         triggers = [row[0] for row in reference.execute(
             "SELECT sql FROM sqlite_schema WHERE name IN (?,?,?) ORDER BY name", _TRIGGERS)]
     return schema, triggers
+
+
+
+def admitted_reference(store, observed, version=16):
+    """Return only source-derived declarations, binding each table to its triggers.
+
+    Tables evolved independently as releases added them. Known fresh/ALTER
+    histories may coexist; an unrecognized object or hybrid trigger refuses.
+    """
+    fresh, _ = _reference(store, version)
+    historical, _ = _reference(store, version, historical=True)
+    if observed.keys() != fresh.keys():
+        raise OSError('restricted migration unsupported predecessor schema/indexes/triggers')
+    expected = dict(fresh)
+    for table in (*_HISTORY_ADDITIONS, 'drafts', 'invocations'):
+        group = [key for key in fresh if key[2] == table]
+        for profile in (fresh, historical):
+            if all(observed[key] == profile[key] for key in group):
+                expected.update((key, profile[key]) for key in group)
+                break
+        else:
+            raise OSError('restricted migration unsupported predecessor schema/indexes/triggers: ' + table)
+    if expected != observed:
+        raise OSError('restricted migration unsupported predecessor schema/indexes/triggers')
+    return expected
+
+
+def transition_reference(store, predecessor):
+    """Preserve the admitted predecessor; only the four operation objects change."""
+    expected = admitted_reference(store, predecessor)
+    target, triggers = _reference(store, 17)
+    for key in target:
+        if key[2] == 'external_operations':
+            expected[key] = target[key]
+    return expected, triggers
 
 
 def _copy_operations(conn):
@@ -127,10 +207,7 @@ def _migrate(store, conn, guard):
         raise OSError('restricted migration requires an empty temporary schema')
     if [row[0] for row in conn.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1, 17)):
         raise OSError('restricted migration requires completed predecessor migrations 1 through 16')
-    expected16, _ = _reference(store, 16)
-    expected17, triggers = _reference(store, 17)
-    if _schema(conn) != expected16:
-        raise OSError('restricted migration unsupported predecessor schema/indexes/triggers')
+    expected17, triggers = transition_reference(store, _schema(conn))
     # Missing profiles require the general route; this path grants no profile
     # additions or backfill authority. Integrity scans retain their real cost.
     store._register_provider_profiles(conn, admit=False)
