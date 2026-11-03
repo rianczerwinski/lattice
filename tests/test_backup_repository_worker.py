@@ -13,7 +13,7 @@ import pytest
 
 from lattice import backup_operator as operator, backup_worker as worker
 from lattice import backup_repository as bridge
-from lattice.snapshot_repository import Repository, RepositoryLimits
+from lattice.snapshot_repository import Repository, RepositoryLimits, atomic
 from lattice.repository_checkpoint import Checkpoints
 from lattice.contracts import ProjectCreate
 from conftest import completed_invocation
@@ -98,10 +98,18 @@ def exclusive_available(path):
 
 
 def test_unassembled_native_runner_refuses_without_launch(tmp_path, monkeypatch):
+    for name in ('source', 'repo', 'kit', 'control'):
+        (tmp_path/name).mkdir()
+    binary = b'not executable; assembly fixture only'
+    (tmp_path/'kit/restic').write_bytes(binary)
+    atomic(tmp_path/'kit/recovery.json', {
+        'repository_id': 'a'*64, 'binary_sha256': hashlib.sha256(binary).hexdigest()})
+    backend = {'kind': bridge.KIND, 'repository': str(tmp_path/'repo'),
+        'kit': str(tmp_path/'kit'), 'control': str(tmp_path/'control')}
     monkeypatch.setattr(bridge, 'Repository', lambda: None)
     monkeypatch.setattr(worker.subprocess, 'Popen', lambda *a, **k: pytest.fail('unsafe native launch'))
     with pytest.raises(RuntimeError, match='inherit resource descriptors'):
-        bridge.bind({'kind': bridge.KIND}, tmp_path)
+        bridge.bind(backend, tmp_path/'source')
 
 
 def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, monkeypatch):
