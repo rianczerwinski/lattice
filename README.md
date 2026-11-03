@@ -22,7 +22,7 @@ lattice open
 lattice doctor
 ```
 
-The installed runtime remains `0.3.1-4aea75faf143-ecdca2e239e5`. The source interfaces described here have not undergone live cutover or production resource calibration. Source validation does not qualify installed behavior.
+The installed runtime is `0.3.1-451126869dbd-cc1fe26c960d`, with the cumulative-work CLI and schema 17 active. Corpus-dependent reservations still require successful Octopus coverage; command availability does not establish that coverage. The scheduled backup retains its configured Backup/5 backend while incremental repository integration and production resource calibration continue. Source validation does not qualify installed behavior.
 
 Submit an ordinary model call as a one-node graph through the same boundary used by compound workflows:
 
