@@ -49,20 +49,21 @@ class RepositoryBackups:
         self.store = checkpoints
         self.limits = validation_limits
 
-    def import_snapshot(self, job, source, *, baseline=None):
+    def import_snapshot(self, job, source, *, baseline=None, operation_lease=None):
         if not job or not job.isalnum() or len(job) > 64:
             raise ValueError('alphanumeric job identity required')
-        try:
-            return self._import_snapshot(job, source, baseline=baseline)
-        except BaseException as error:
-            home = self.store.repo.control / ('semantic-' + job)
-            home.mkdir(mode=0o700, exist_ok=True)
-            atomic(home/'status.json', {'phase':'failed','failure':{
-                'type':type(error).__name__,'message':str(error)},
-                'completed_native_units_retained':True})
-            raise
+        with self.store.repo.operation(operation_lease) as lease:
+            try:
+                return self._import_snapshot(job, source, baseline=baseline, operation_lease=lease)
+            except BaseException as error:
+                home = self.store.repo.control / ('semantic-' + job)
+                home.mkdir(mode=0o700, exist_ok=True)
+                atomic(home/'status.json', {'phase':'failed','failure':{
+                    'type':type(error).__name__,'message':str(error)},
+                    'completed_native_units_retained':True})
+                raise
 
-    def _import_snapshot(self, job, source, *, baseline=None):
+    def _import_snapshot(self, job, source, *, baseline=None, operation_lease=None):
         """Import an immutable, independently qualified Backup/5 generation.
 
         Caller retains any external source/volume hold. No live Store, source
@@ -130,7 +131,7 @@ class RepositoryBackups:
                 atomic(retained,qualification)
                 return qualification
             result = self.store.publish(job, ((name,source/name,digest,size) for name,(digest,size) in membership.items()),
-                                        baseline=baseline,expected=membership,qualify=qualify)
+                                        baseline=baseline,expected=membership,qualify=qualify,operation_lease=operation_lease)
         atomic(home/'status.json', {'phase':'complete','snapshot':result['snapshot'],
              'independent_source_validation_seconds':validation_seconds,
              'total_seconds':time.monotonic()-started,'result':result})

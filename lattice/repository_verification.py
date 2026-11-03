@@ -310,7 +310,7 @@ class Scrubber:
         else:
             purpose, member = 'scrub','scrub.json'
         # Deterministic unit and retained bytes reconcile intent/native ack loss.
-        receipt = self.repo.admit('scrubresult'+intent['check_id'], {member:(path,*identity(path))}, purpose=purpose)
+        receipt = self.repo.admit('scrubresult'+intent['check_id'], {member:(path,*identity(path))}, purpose=purpose, operation_lease=self.repo._operation)
         if record['outcome'] == 'corruption':
             raise corruption or RepositoryIntegrityError('known repository corruption: '+record['reason'])
         self.store.db.execute('INSERT OR IGNORE INTO scrub_imported VALUES(?)',(receipt['snapshot'],))
@@ -319,14 +319,14 @@ class Scrubber:
         atomic(self.repo.control/'scrub-status.json',self.status())
         return size
 
-    def recover(self, check_id, *, max_bytes, max_seconds):
+    def recover(self, check_id, *, max_bytes, max_seconds, operation_lease=None):
         """Explicit bounded resolution; ordinary backup never clears pending work.
 
         A fresh control rechecks the target; a retained local result reconciles
         exact native acknowledgement loss without regenerating incidental times.
         """
         self._budgets(max_bytes,max_seconds,256)
-        with self.repo.locked():
+        with self.repo.operation(operation_lease), self.repo.locked():
             started = time.monotonic()
             state = scrub_state(self.store)
             matches = [(n,v) for n,v in state['intents'].items() if v['check_id']==check_id]
@@ -354,9 +354,9 @@ class Scrubber:
         if type(max_bytes) is not int or max_bytes <= 0 or not isinstance(max_seconds,(int,float)) or max_seconds <= 0 or type(max_enroll_batches) is not int or max_enroll_batches <= 0:
             raise ValueError('positive bounded scrub budgets required')
 
-    def step(self, *, max_bytes, max_seconds, max_enroll_batches=256):
+    def step(self, *, max_bytes, max_seconds, max_enroll_batches=256, operation_lease=None):
         self._budgets(max_bytes,max_seconds,max_enroll_batches)
-        with self.repo.locked():
+        with self.repo.operation(operation_lease), self.repo.locked():
             started, consumed, complete = time.monotonic(), 0, 0
             health(self.store)
             self.enroll(max_batches=max_enroll_batches, deadline=started+max_seconds)
@@ -371,7 +371,7 @@ class Scrubber:
                 path = self.repo.control / ('scrub-intent-'+intent['check_id']+'.json')
                 atomic(path,intent)
                 try:
-                    receipt = self.repo.admit('scrubintent'+intent['check_id'], {'scrub-intent.json':(path,*identity(path))},purpose='scrub-intent')
+                    receipt = self.repo.admit('scrubintent'+intent['check_id'], {'scrub-intent.json':(path,*identity(path))},purpose='scrub-intent', operation_lease=self.repo._operation)
                     consumed += self._check(receipt['snapshot'],intent)
                 except (OSError, SnapshotCancelled, SnapshotResourceRefusal) as error:
                     atomic(self.repo.control/'scrub-status.json', {**self.status(),

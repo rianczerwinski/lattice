@@ -263,7 +263,7 @@ def test_publication_uses_once_spooled_membership_and_enforces_spool_bound(tmp_p
     from lattice import repository_verification
 
     repo = SimpleNamespace(control=tmp_path, repository_id='1'*64, limits=RepositoryLimits(),
-                           check=lambda:None, locked=nullcontext, commands=0, command_seconds=0,
+                           check=lambda:None, locked=nullcontext, operation=nullcontext, _operation=None, commands=0, command_seconds=0,
                            metrics={}, fault=None)
     def unexpected_admission(*args, **kwargs):
         raise AssertionError('no native dispatch permitted in spool check')
@@ -279,7 +279,7 @@ def test_publication_uses_once_spooled_membership_and_enforces_spool_bound(tmp_p
     def observe(store, body, *, expected):
         observations.append(dict(expected.items()))
         assert dict(expected.items()) == {}, 'validation must use the exact bound oracle'
-        return {'namespace_consistent':True}
+        return {'namespace_consistent':True, 'repository_integrity':{'state':'healthy'}}
     monkeypatch.setattr(repository_verification,'verify_namespace',observe)
     def stop(phase, job):
         raise InterruptedError('spooled oracle reached validation')

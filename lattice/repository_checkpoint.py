@@ -250,7 +250,7 @@ class Checkpoints:
         path = self.repo.control / 'selected.json'
         return document(path)['snapshot'] if path.exists() else None
 
-    def publish(self, job, changes, *, deletions=(), baseline=None, expected=None, qualify=None):
+    def publish(self, job, changes, *, deletions=(), baseline=None, expected=None, qualify=None, operation_lease=None):
         """Apply exact additions/replacements; previous roots retain all versions.
 
         `changes` yields (application path, source path, expected digest, length).
@@ -263,7 +263,7 @@ class Checkpoints:
         """
         if not job or not job.isalnum() or len(job) > 64:
             raise ValueError('alphanumeric checkpoint job identity required')
-        with self.repo.locked():
+        with self.repo.operation(operation_lease), self.repo.locked():
             return self._publish(job, changes, deletions=deletions, baseline=baseline, expected=expected, qualify=qualify)
 
     def _publish(self, job, changes, *, deletions, baseline, expected, qualify):
@@ -367,7 +367,7 @@ class Checkpoints:
                 nonlocal batch, batch_bytes, sequence
                 if not batch:
                     return
-                receipt = self.repo.admit(job + '-objects-' + str(sequence), batch)
+                receipt = self.repo.admit(job + '-objects-' + str(sequence), batch, operation_lease=self.repo._operation)
                 self.add_batch(receipt)
                 receipts.append(batch_reference(receipt))
                 sequence += 1
@@ -403,7 +403,7 @@ class Checkpoints:
             def nodes_batch():
                 nonlocal group, raw_nodes, count_bytes, sequence
                 if group:
-                    receipt = self.repo.admit(job + '-nodes-' + str(sequence), group)
+                    receipt = self.repo.admit(job + '-nodes-' + str(sequence), group, operation_lease=self.repo._operation)
                     self.add_batch(receipt, local_nodes=raw_nodes)
                     receipts.append(batch_reference(receipt))
                     group, raw_nodes, count_bytes = {}, {}, 0
@@ -441,7 +441,7 @@ class Checkpoints:
             if self.repo.fault:
                 self.repo.fault('before-root', job)
             root_bytes = (home / 'checkpoint.json').read_bytes()
-            receipt = self.repo.admit(job + '-root', {'checkpoint.json': (home / 'checkpoint.json', sha(root_bytes), len(root_bytes))})
+            receipt = self.repo.admit(job + '-root', {'checkpoint.json': (home / 'checkpoint.json', sha(root_bytes), len(root_bytes))}, operation_lease=self.repo._operation)
             result = {'snapshot': receipt['snapshot'], 'repository_id': self.repo.repository_id, 'checkpoint_sha256': sha(root_bytes), 'namespace': root,
                       'repository_verified': True, 'lattice_semantics_verified': body['semantic_qualification'] is not None,
                       'metrics': {key:self.repo.metrics[key]-metrics_before[key] for key in self.repo.metrics},

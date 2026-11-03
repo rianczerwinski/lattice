@@ -1,0 +1,264 @@
+"""Real worker/native transport with retained interruption boundaries."""
+from dataclasses import asdict
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import pytest
+
+from lattice import backup_operator as operator, backup_worker as worker
+from lattice import backup_repository as bridge
+from lattice.snapshot_repository import Repository, RepositoryLimits
+from lattice.repository_checkpoint import Checkpoints
+from lattice.contracts import ProjectCreate
+from conftest import completed_invocation
+from test_snapshot_restore_boundary import pending
+from test_backup_operator import config
+from test_backup_worker import wait_for
+
+
+DELAY_NATIVE = r'''
+import json, os, subprocess, sys, time
+from pathlib import Path
+home, descriptors, *command = sys.argv[1:]
+home = Path(home)
+fds = tuple(json.loads(descriptors))
+result = subprocess.run(command, pass_fds=fds)
+if result.returncode:
+    raise SystemExit(result.returncode)
+(home / 'native-admitted.json').write_text(json.dumps({'pid':os.getpid(), 'argv':command,
+    'descriptors':[{'fd':fd, 'dev':os.fstat(fd).st_dev, 'ino':os.fstat(fd).st_ino} for fd in fds]}))
+deadline = time.monotonic() + 90
+while not (home / 'native-release').exists() and time.monotonic() < deadline:
+    time.sleep(.02)
+raise SystemExit(0 if (home / 'native-release').exists() else 72)
+'''
+
+
+CHILD = r'''
+import sys, runpy, time, subprocess, json
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+scope = runpy.run_path(sys.argv[1])
+from lattice import backup_worker as worker, repository_online as online
+from lattice.snapshot_index import check_resources
+mode, home, attempt, *fds = sys.argv[2:]
+home = Path(home)
+if mode == 'capture':
+    native_popen = subprocess.Popen
+    def native(argv, **kwargs):
+        if (str(argv[0]).endswith('/restic') and 'backup' in argv
+                and (home / 'delay-native').exists() and not (home / 'native-admitted.json').exists()):
+            argv = [sys.executable, '-c', scope['DELAY_NATIVE'], str(home),
+                    json.dumps(kwargs.get('pass_fds', ())), *argv]
+        return native_popen(argv, **kwargs)
+    subprocess.Popen = native
+    prepare = online._Capture.prepare
+    def stop_after_prepared(self):
+        prepare(self)
+        if (home.parent / 'block').exists():
+            (home / 'prepared-boundary').write_text(str(self.staging))
+            while (home.parent / 'block').exists():
+                check_resources()
+                time.sleep(.02)
+    online._Capture.prepare = stop_after_prepared
+    raise SystemExit(worker._capture(home, attempt, tuple(map(int, fds))))
+original = subprocess.Popen
+def child(argv, **kwargs):
+    if argv[1:4] == ['-m', 'lattice.backup_worker', 'capture']:
+        argv = [sys.executable, '-c', scope['CHILD'], sys.argv[1], 'capture', *argv[4:]]
+    return original(argv, **kwargs)
+subprocess.Popen = child
+worker._supervise(home, attempt, int(fds[0]), tuple(map(int, fds[1:])))
+'''
+
+
+def settled(controller, job):
+    def done():
+        state = controller.status(job)
+        return state if not state['ownership_held'] and state['state'] != 'starting' else None
+    return wait_for(done, seconds=240)
+
+
+def exclusive_available(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY) if path.is_dir() else os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+def test_unassembled_native_runner_refuses_without_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, 'Repository', lambda: None)
+    monkeypatch.setattr(worker.subprocess, 'Popen', lambda *a, **k: pytest.fail('unsafe native launch'))
+    with pytest.raises(RuntimeError, match='inherit resource descriptors'):
+        bridge.bind({'kind': bridge.KIND}, tmp_path)
+
+
+def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, monkeypatch):
+    def checkpoint(phase, **values):
+        with (tmp_path / 'worker-assertions.jsonl').open('a') as stream:
+            stream.write(json.dumps({'phase': phase, **values}) + '\n')
+    root = lattice_env['config'].data_root
+    completed_invocation(lattice_env, 'exact old question', 'exact opaque old answer')
+    conversation, _ = pending(lattice_env)
+    repo = Repository.initialize(tmp_path/'repo', tmp_path/'kit', tmp_path/'native',
+        binary=Path('/opt/homebrew/bin/restic'), limits=RepositoryLimits(command_seconds=45, min_free_bytes=1024))
+    settings = config(tmp_path, root, reservation=True)
+    value = json.loads(settings.read_text())
+    value['worker_limits'].update(wall_seconds=240, terminate_seconds=2)
+    value['capture_limits'].update(deadline_seconds=240)
+    value['backend'] = {'kind': bridge.KIND, 'repository': str(repo.path), 'kit': str(repo.kit),
+        'control': str(repo.control), 'limits': asdict(repo.limits)}
+    settings.write_text(json.dumps(value))
+    original_popen = subprocess.Popen
+    supervisors = []
+    def launch(argv, **kwargs):
+        if argv[1:4] == ['-m', 'lattice.backup_worker', 'supervise']:
+            argv = [sys.executable, '-c', CHILD, __file__, 'supervise', *argv[4:]]
+            process = original_popen(argv, **kwargs)
+            supervisors.append(process)
+            return process
+        return original_popen(argv, **kwargs)
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    controller = worker.BackupWorker(tmp_path/'jobs')
+    reservation = tmp_path/'volume.lock'
+    def start_or_resume(job=None):
+        with reservation.open('a+b') as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return operator.resume(controller.root, job, lease_fds=(lease.fileno(),)) if job else operator.start(settings, lease_fds=(lease.fileno(),))
+    first = start_or_resume()['job_id']
+    try:
+        cold = settled(controller, first)
+        assert cold['state'] == 'complete', cold
+        good = (controller.root/'last-good.json').read_bytes()
+        checkpoint('cold-publication', snapshot=cold['publication']['repository_snapshot'])
+        store = Checkpoints(repo)
+        body = store.load(cold['publication']['repository_snapshot'])
+        digest = hashlib.sha256(b'exact opaque old answer').hexdigest()
+        name = 'blobs/'+digest[:2]+'/'+digest
+        leaf = store.lookup(body['namespace'], name)
+        store.close()
+        (root/name).rename(tmp_path/'opaque-unavailable')
+        completed_invocation(lattice_env, 'new exact question', 'new exact answer')
+        (controller.root/'block').write_text('stop after durable capture')
+        second = start_or_resume()['job_id']
+        home = controller.home(second)
+        wait_for(lambda: (home/'prepared-boundary').exists(), seconds=120)
+        live = controller.status(second)
+        assert live['ownership_held'] and live['latest_durable_checkpoint']
+        assert not exclusive_available(root/'maintenance-writer.lock')
+        assert not exclusive_available(root/'snapshot-maintenance.lock')
+        assert not exclusive_available(reservation)
+        assert not exclusive_available(repo.path)
+        # Distinct controls and a parent-directory alias still name one native
+        # operation domain; direct owners must refuse before preparing work.
+        alias = tmp_path/'repository-alias'
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        contender = Repository(alias/'repo', repo.kit, tmp_path/'other-control', limits=repo.limits)
+        other = Checkpoints(contender)
+        from lattice.repository_online import create_repository_capture
+        from lattice.repository_backup import RepositoryBackups
+        from lattice.repository_verification import Scrubber
+        def public_contenders():
+            selected = (repo.control/'selected.json').read_bytes()
+            calls = [
+                lambda: other.publish('contender', []),
+                lambda: RepositoryBackups(other).import_snapshot('contender', tmp_path/'other-source'),
+                lambda: create_repository_capture(other, 'contender', tmp_path/'other-source', reason='contender'),
+                lambda: Scrubber(other).step(max_bytes=1024, max_seconds=1),
+                lambda: Scrubber(other).recover('contender', max_bytes=1024, max_seconds=1),
+                lambda: contender.admit('contender', {}),
+            ]
+            for call in calls:
+                with pytest.raises(BlockingIOError):
+                    call()
+            assert (repo.control/'selected.json').read_bytes() == selected
+        public_contenders()
+        # A fresh control performs an actual independently verified raw restore
+        # while the capture is held. Recovery reads do not join mutation leases.
+        restored = other.restore(cold['publication']['repository_snapshot'], tmp_path/'independent-raw')
+        assert restored['restored']
+        assert (tmp_path/'independent-raw'/name).read_bytes() == b'exact opaque old answer'
+        checkpoint('prepared-public-exclusion-and-independent-recovery', restored=restored)
+        staging = Path(live['generation'])
+        seal = worker._digest(staging/'lattice.sqlite3')
+        manifest = worker._read(staging/'snapshot.json')
+        before_request = (home/'request.json').read_bytes()
+        # Real service-store write while bulk work owns source and volume holds.
+        foreground = lattice_env['store'].create_project(ProjectCreate(title='during backup', purpose='concurrent write'))
+        assert foreground['title'] == 'during backup'
+        controller.cancel(second)
+        cancelled = settled(controller, second)
+        assert cancelled['state'] == 'cancelled', cancelled
+        assert (controller.root/'last-good.json').read_bytes() == good
+        for path in (root/'maintenance-writer.lock', root/'snapshot-maintenance.lock', reservation, repo.path):
+            assert exclusive_available(path), path
+        checkpoint('cancelled-durable-boundary', seal=seal, checkpoint=live['latest_durable_checkpoint'])
+        (controller.root/'block').rename(controller.root/'block.released')
+        (home/'delay-native').write_text('delay first real native admission acknowledgment')
+        start_or_resume(second)
+        wait_for(lambda: (home/'native-admitted.json').exists(), seconds=120)
+        admitted = json.loads((home/'native-admitted.json').read_text())
+        tag = admitted['argv'][admitted['argv'].index('--tag')+1]
+        snapshots = repo.snapshots(tag)
+        assert len(snapshots) == 1
+        native_snapshot = snapshots[0]['id']
+        supervisors[-1].kill()  # Owned synthetic supervisor, never a saved PID.
+        supervisors[-1].wait(timeout=10)
+        wait_for(lambda: exclusive_available(root/'snapshot-maintenance.lock'), seconds=10)
+        orphan = controller.status(second)
+        assert not orphan['supervisor_alive'] and orphan['ownership_held']
+        assert orphan['state'] == 'orphaned'
+        held_paths = (root/'maintenance-writer.lock', reservation,
+            repo.path, repo.control/'repository.lock', controller.root/'worker.lock')
+        for path in held_paths:
+            assert not exclusive_available(path), path
+        public_contenders()
+        assert contender.dump(leaf['snapshot'], leaf['member']).read_bytes() == b'exact opaque old answer'
+        checkpoint('orphan-public-exclusion-and-recovery-read')
+        other.close()
+        with pytest.raises(RuntimeError, match='ownership'):
+            controller.resume(second)
+        assert (controller.root/'last-good.json').read_bytes() == good
+        checkpoint('native-outlives-supervisor', snapshot=native_snapshot, observed=admitted, status=orphan)
+        (home/'native-release').write_text('release owned synthetic native child')
+        wait_for(lambda: all(exclusive_available(path) for path in held_paths), seconds=15)
+        checkpoint('native-exit-releases-holds', snapshot=native_snapshot)
+        start_or_resume(second)
+        final = settled(controller, second)
+        assert final['state'] == 'complete', final
+        assert final['generation'] == str(staging)
+        assert worker._digest(staging/'lattice.sqlite3') == seal
+        assert (home/'request.json').read_bytes() == before_request
+        assert [row['id'] for row in repo.snapshots(tag)] == [native_snapshot]
+        assert final['publication']['sealed_epoch'] == manifest['capture']['sealed_epoch']
+        store = Checkpoints(repo)
+        newer = store.load(final['publication']['repository_snapshot'])
+        assert store.lookup(newer['namespace'], name) == leaf
+        assert not (staging/name).exists()
+        assert newer['semantic_qualification']['source_conclusion']['capture_verified'] is True
+        store.close()
+        import sqlite3
+        with sqlite3.connect(staging/'lattice.sqlite3') as db:
+            assert db.execute('SELECT count(*) FROM conversations WHERE conversation_id=?', (conversation,)).fetchone() == (1,)
+            assert db.execute('SELECT count(*) FROM projects WHERE project_id=?', (foreground['project_id'],)).fetchone() == (0,)
+        assert operator.protection(controller.root, max_age_seconds=3600)['status'] == 'protected'
+        for path in (root/'maintenance-writer.lock', root/'snapshot-maintenance.lock', reservation, repo.path):
+            assert exclusive_available(path), path
+        checkpoint('warm-exact-resume', snapshot=final['publication']['repository_snapshot'], inherited_leaf=leaf)
+    finally:
+        active = worker._read(controller.root/'active.json')['job_id']
+        (controller.home(active)/'native-release').write_text('ensure bounded fixture child exits')
+        controller.cancel(active)
+        wait_for(lambda: not worker._held(controller.root/'worker.lock'), seconds=15)
+

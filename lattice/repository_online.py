@@ -234,7 +234,15 @@ class _Capture(capture.Capture):
 
 def create_repository_capture(checkpoints, job, data_root, *, baseline=None, reason,
         source_revision=None, limits=capture.CaptureLimits(), row_limits=DEFAULT_LIMITS,
-        validation_limits=verification.ValidationLimits()):
+        validation_limits=verification.ValidationLimits(), operation_lease=None):
+    with checkpoints.repo.operation(operation_lease) as lease:
+        return _create_repository_capture(checkpoints, job, data_root, baseline=baseline, reason=reason,
+            source_revision=source_revision, limits=limits, row_limits=row_limits,
+            validation_limits=validation_limits, operation_lease=lease)
+
+
+def _create_repository_capture(checkpoints, job, data_root, *, baseline, reason,
+        source_revision, limits, row_limits, validation_limits, operation_lease):
     """Seal online state and publish finite new bytes over an exact native root.
 
     Holds the existing source maintenance exclusion through native publication.
@@ -251,7 +259,7 @@ def create_repository_capture(checkpoints, job, data_root, *, baseline=None, rea
         raise OSError('repository control is inside retained source content')
     home.mkdir(mode=0o700,parents=True,exist_ok=True)
     names = ('repository_online.py','snapshot_capture.py','snapshot_verification.py','repository_backup.py',
-        'repository_checkpoint.py','repository_verification.py','snapshot_repository.py')
+        'repository_checkpoint.py','repository_verification.py','snapshot_repository.py','repository_operation.py')
     source_info,db_info = source.stat(),(source/'lattice.sqlite3').stat()
     binding = {'source':str(source),'source_identity':[source_info.st_dev,source_info.st_ino,db_info.st_dev,db_info.st_ino],
         'baseline':baseline,'repository_id':checkpoints.repo.repository_id,'reason':reason,'source_revision':source_revision,
@@ -323,7 +331,7 @@ def create_repository_capture(checkpoints, job, data_root, *, baseline=None, rea
                     return value
                 result = checkpoints.publish(job,((name,current.staging/name,h,size)
                     for name,(h,size) in membership.items()),deletions=deletions,
-                    baseline=baseline,expected=membership,qualify=qualify)
+                    baseline=baseline,expected=membership,qualify=qualify,operation_lease=operation_lease)
             metrics['inherited_cas_files'] = len(inherited)
             metrics['inherited_cas_bytes'] = inherited.db.execute('SELECT coalesce(sum(size),0) FROM baseline JOIN chosen USING(path)').fetchone()[0]
             metrics['retained_census_files'] = current.db.execute("SELECT count(*) FROM files WHERE kind='file'").fetchone()[0]

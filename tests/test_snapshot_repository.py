@@ -540,11 +540,11 @@ def test_health_loss_after_actual_corruption_is_unavailable_from_fresh_controls(
     scrub.enroll()
     admit=repo.admit
     reached=[]
-    def fail_result(unit,inputs,*,purpose='data'):
+    def fail_result(unit,inputs,*,purpose='data',operation_lease=None):
         if purpose=='health':
             reached.append(unit)
             raise OSError('planted final native health publication unavailable')
-        return admit(unit,inputs,purpose=purpose)
+        return admit(unit,inputs,purpose=purpose,operation_lease=operation_lease)
     with monkeypatch.context() as patch:
         patch.setattr(repo,'admit',fail_result)
         with pytest.raises(OSError,match='planted final native health'):
@@ -594,10 +594,10 @@ def test_scrub_intent_recovery_and_exact_resolution(repo,tmp_path,monkeypatch,fa
             if fault=='enospc':
                 raise OSError(errno.ENOSPC,'planted target read ENOSPC')
         return read(native)
-    def unavailable(unit,inputs,*,purpose='data'):
+    def unavailable(unit,inputs,*,purpose='data',operation_lease=None):
         if purpose=='scrub-intent':
             raise OSError('planted intent admission unavailable')
-        return admit(unit,inputs,purpose=purpose)
+        return admit(unit,inputs,purpose=purpose,operation_lease=operation_lease)
     def ack(phase,unit):
         if unit.startswith('scrubresult'):
             raise RuntimeError('planted scrub result acknowledgment loss')
@@ -616,9 +616,9 @@ def test_scrub_intent_recovery_and_exact_resolution(repo,tmp_path,monkeypatch,fa
         assert scrub.step(max_bytes=size,max_seconds=120)['completed_batches_this_step']==1
         # The falsifier bypasses intent publication and reaches the real target
         # read. The read-boundary assertion must reject it before proof starts.
-        def omitted(unit,inputs,*,purpose='data'):
+        def omitted(unit,inputs,*,purpose='data',operation_lease=None):
             if purpose=='scrub-intent': return {'snapshot':'0'*64}
-            return admit(unit,inputs,purpose=purpose)
+            return admit(unit,inputs,purpose=purpose,operation_lease=operation_lease)
         def require_intent(native):
             assert any(v['snapshot']==native for v in scrub_state(store)['pending'].values()), 'target read lacks repository-visible intent'
             return read(native)

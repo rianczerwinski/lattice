@@ -63,7 +63,7 @@ def configuration(path):
     value = strict_json_loads(raw)
     required = {'contract_version', 'source', 'control_root', 'reason', 'worker_limits',
                 'capture_limits', 'max_age_seconds', 'volume_reservation_required'}
-    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {'row_limits', 'source_revision'}:
+    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {'row_limits', 'source_revision', 'backend'}:
         raise ValueError('backup operator configuration fields differ')
     if value['contract_version'] != 'BackupOperator/1.0':
         raise ValueError('unsupported backup operator configuration')
@@ -81,6 +81,10 @@ def configuration(path):
     WorkerLimits(**value['worker_limits'])
     CaptureLimits(**value['capture_limits'])
     InventoryLimits(**value.get('row_limits', {}))
+    if 'backend' in value:
+        backend = value['backend']
+        if not isinstance(backend, dict) or backend.get('kind') not in {'backup-v5', 'restic-online-v1'}:
+            raise ValueError('unsupported explicit backup backend')
     return path, value
 
 
@@ -105,7 +109,8 @@ def start(config_path, *, lease_fds=(), external_paths=(), reason=None):
     controller = worker.BackupWorker(Path(config['control_root']))
     job = controller.submit(Path(config['source']), limits=worker.WorkerLimits(**config['worker_limits']),
         capture_limits=CaptureLimits(**config['capture_limits']), row_limits=InventoryLimits(**config.get('row_limits', {})),
-        reason=config['reason'] if reason is None else reason, source_revision=config.get('source_revision'), consumer=consumer, inherited_fds=descriptors)
+        reason=config['reason'] if reason is None else reason, source_revision=config.get('source_revision'), consumer=consumer, inherited_fds=descriptors,
+        backend=config.get('backend'))
     return {'job_id': job, 'control_root': str(controller.root), 'state': 'submitted',
             'request': str(controller.home(job) / 'request.json')}
 

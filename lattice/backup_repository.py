@@ -1,0 +1,175 @@
+"""Incremental worker bridge; capture and native verification remain owner APIs.
+
+The native runner must inherit live resource descriptors on every command,
+including constructor probes. Unsupported assemblies refuse before dispatch.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import asdict
+import inspect
+from pathlib import Path
+import sqlite3
+
+from .repository_operation import OperationLease, operation
+from .snapshot_repository import Repository, RepositoryLimits, document, exact_id, identity
+
+
+KIND = 'restic-online-v1'
+LEGACY = {'kind': 'backup-v5'}
+
+
+def require_resource_inheritance():
+    if 'inherited_fds' not in inspect.signature(Repository).parameters:
+        raise RuntimeError('incremental worker deferred: Repository must inherit resource descriptors on every native command; parent interface integration required')
+
+
+def bind(value, source, *, retained=None, operation_lease=None):
+    # Retained binding checks do not select a baseline and remain read-only.
+    if isinstance(value, dict) and value.get('kind') == KIND and retained is None:
+        with operation(value['repository'], borrow=operation_lease):
+            return _bind(value, source, retained=retained)
+    return _bind(value, source, retained=retained)
+
+
+def _bind(value, source, *, retained=None):
+    if value is None or value == LEGACY:
+        return dict(LEGACY)
+    if not isinstance(value, dict) or set(value) - {'kind', 'repository', 'kit', 'control', 'limits'} or value.get('kind') != KIND:
+        raise ValueError('unsupported explicit backup backend')
+    require_resource_inheritance()
+    paths = {}
+    for name in ('repository', 'kit', 'control'):
+        path = Path(value[name]).expanduser()
+        if not path.is_absolute() or path.is_symlink():
+            raise ValueError('absolute unredirected repository paths required')
+        path = path.resolve(strict=True)
+        if path == source or path.is_relative_to(source) or source.is_relative_to(path):
+            raise ValueError('repository paths must be separate from source')
+        paths[name] = str(path)
+    locations = list(map(Path, paths.values()))
+    if any(a == b or a.is_relative_to(b) or b.is_relative_to(a) for i, a in enumerate(locations) for b in locations[i+1:]):
+        raise ValueError('repository, kit and control must be separate')
+    settings = document(Path(paths['kit']) / 'recovery.json')
+    binary = identity(Path(paths['kit']) / 'restic')[0]
+    if binary != settings['binary_sha256']:
+        raise OSError('repository recovery binary changed')
+    selected = Path(paths['control']) / 'selected.json'
+    baseline = retained['baseline'] if retained is not None else (document(selected)['snapshot'] if selected.exists() else None)
+    if baseline is not None:
+        exact_id(baseline)
+    result = {'kind': KIND, **paths, 'limits': asdict(RepositoryLimits(**value.get('limits', {}))),
+        'repository_id': exact_id(settings['repository_id']), 'baseline': baseline,
+        'binary_sha256': binary, 'recovery_sha256': identity(Path(paths['kit']) / 'recovery.json')[0],
+        'path_identities': {name: [Path(path).stat().st_dev, Path(path).stat().st_ino] for name, path in paths.items()}}
+    if retained is not None and result != retained:
+        raise OSError('retained repository backend binding changed')
+    return result
+
+
+def check(request):
+    backend = request.get('backend', LEGACY)
+    if backend['kind'] == KIND:
+        value = {key: backend[key] for key in ('kind', 'repository', 'kit', 'control', 'limits')}
+        bind(value, Path(request['source']), retained=backend)
+    elif backend != LEGACY:
+        raise ValueError('unsupported retained backup backend')
+
+
+def home(request):
+    return Path(request['backend']['control']) / ('online-' + request['job_id'])
+
+
+def generation(request):
+    pointer = home(request) / 'capture.json'
+    if not pointer.exists():
+        return None
+    path = Path(document(pointer)['staging'])
+    if path.parent != home(request) or path.is_symlink() or not path.name.startswith('.lattice-online-'):
+        raise OSError('repository capture pointer outside exact job')
+    return path
+
+
+def progress(request, staging, sampled):
+    """Read a fixed number of indexed metadata rows, never walk payload/history.
+
+    Capture's metrics sample may precede its last commit. The durable state is
+    the checkpoint authority; native admission progress is a separate sample.
+    """
+    from .canonical import strict_json_loads
+    state = staging.with_name(staging.name + '.work') / 'state.sqlite3'
+    try:
+        with closing(sqlite3.connect(state.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
+            rows = db.execute("SELECT key,value FROM meta WHERE key IN ('checkpoint','repository_ready','sealed','copy_completed_at')").fetchall()
+    except sqlite3.Error as error:
+        raise OSError('repository checkpoint observation unavailable: ' + str(error)) from error
+    values = {key: strict_json_loads(raw) for key, raw in rows}
+    result = dict(sampled)
+    result['latest_durable_checkpoint'] = values.get('checkpoint')
+    result['progress_basis'] = 'last capture metrics sample; counters may lag committed work; checkpoint read from durable state'
+    if values.get('repository_ready'):
+        result['latest_durable_checkpoint'] = {'prepared_manifest_sha256': values['repository_ready'],
+            'copy_completed_at': values['copy_completed_at'], 'file_checkpoint': values.get('checkpoint')}
+        result.update(phase='repository-publication', active='independent validation and native publication')
+    native = Path(request['backend']['control']) / ('checkpoint-' + request['job_id']) / 'status.json'
+    if native.exists():
+        result['native_progress'] = document(native)
+        result['phase'] = 'repository-' + result['native_progress']['phase']
+    return result
+
+
+def capture(request, attempt, *, inherited_fds):
+    from . import backup_worker as worker
+    from .repository_checkpoint import Checkpoints
+    backend = request['backend']
+    repo = Repository(backend['repository'], backend['kit'], backend['control'],
+        limits=RepositoryLimits(**backend['limits']),
+        cancel=lambda: (attempt / 'cancel.json').exists(), inherited_fds=inherited_fds)
+    lease = OperationLease.inherited(repo.path, worker._read(attempt / 'launch.json')['operation_fd'])
+    store = Checkpoints(repo)
+    try:
+        with repo.operation(lease):
+            return _capture_owned(request, attempt, repo, store, lease)
+    finally:
+        store.close()
+
+
+def _capture_owned(request, attempt, repo, store, lease):
+    from . import backup_worker as worker
+    from .repository_online import create_repository_capture
+    from .snapshot_capture import CaptureLimits
+    from .snapshot_index import InventoryLimits
+    from .snapshot_verification import ValidationLimits, verified_repository_baseline
+    backend = request['backend']
+    validation = ValidationLimits(**request['consumer']['validation_limits'])
+    result = create_repository_capture(store, request['job_id'], Path(request['source']),
+        baseline=backend['baseline'], reason=request['reason'], source_revision=request['source_revision'],
+        limits=CaptureLimits(**request['capture_limits']), row_limits=InventoryLimits(**request['row_limits']),
+        validation_limits=validation, operation_lease=lease)
+    # Exact native bytes, independent semantic authority and health gates.
+    body = verified_repository_baseline(store, result['snapshot'], limits=validation)
+    qualification = body['semantic_qualification']
+    staging = generation(request)
+    manifest = document(staging / 'snapshot.json')
+    receipt = worker._receipt(dict(request, generation_root=str(staging.parent)), staging, manifest)
+    receipt.update(path='restic:' + result['snapshot'], backend=backend,
+        repository_snapshot=result['snapshot'], checkpoint_sha256=result['checkpoint_sha256'],
+        namespace=result['namespace'], verification='independent native namespace and sparse Backup/5 validation',
+        independent_validation={'module': 'lattice.snapshot_verification',
+            'code_sha256': worker._digest(Path(__file__).with_name('snapshot_verification.py')),
+            'result': qualification['source_conclusion'], 'limits': asdict(validation),
+            'native_checkpoint_sha256': result['checkpoint_sha256']})
+    worker._atomic(attempt / 'independent-validation.json', {'state': 'complete',
+        'capture_complete': True, 'conclusion': receipt['independent_validation']})
+    return receipt
+
+
+def verify_receipt(request, receipt):
+    backend = request['backend']
+    result = document(Path(backend['control']) / ('checkpoint-' + request['job_id']) / 'result.json')
+    if (receipt.get('backend') != backend or receipt.get('repository_snapshot') != result['snapshot']
+            or receipt.get('path') != 'restic:' + result['snapshot']
+            or receipt.get('checkpoint_sha256') != result['checkpoint_sha256']
+            or not result.get('repository_verified') or not result.get('lattice_semantics_verified')):
+        raise OSError('repository worker publication receipt mismatch')
+

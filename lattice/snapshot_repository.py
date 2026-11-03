@@ -21,6 +21,7 @@ import subprocess
 import time
 import uuid
 
+from .repository_operation import operation
 from .canonical import canonical_bytes, strict_json_loads
 from .durability import sync_directory, sync_file
 from .snapshot_index import SnapshotCancelled, SnapshotResourceRefusal
@@ -135,7 +136,13 @@ class RepositoryLimits:
 
 
 class Repository:
-    def __init__(self, repository, kit, control, *, limits=RepositoryLimits(), cancel=None, fault=None):
+    def __init__(self, repository, kit, control, *, limits=RepositoryLimits(), cancel=None, fault=None, inherited_fds=()):
+        # Borrow live open descriptions from the enclosing owner. The owner
+        # keeps them open for this instance's lifetime; children retain their
+        # copies even when capture or supervisor exits abruptly.
+        self.inherited_fds = tuple(dict.fromkeys(inherited_fds))
+        for fd in self.inherited_fds:
+            os.fstat(fd)
         self.path, self.kit, self.control = (Path(p).absolute() for p in (repository, kit, control))
         if any(p.is_symlink() for p in (self.path, self.kit, self.control)):
             raise OSError('redirected repository/control/kit')
@@ -150,6 +157,7 @@ class Repository:
         self.command_seconds = 0.0
         self.metrics = {'admitted_files': 0, 'admitted_bytes': 0, 'readback_bytes': 0, 'inherited_payload_reads': 0}
         self._lock = None
+        self._operation = None
         if strict_json_loads(self.run(['cat', 'config']).read_bytes())['id'] != self.repository_id:
             raise OSError('wrong native repository')
 
@@ -182,6 +190,7 @@ class Repository:
         item.path, item.kit, item.control = repository, kit, control
         item.binary, item.limits = kit / 'restic', limits
         item.cancel, item.commands = None, 0
+        item.inherited_fds = ()
         item.run(['init', '--repository-version', '2'])
         config = strict_json_loads(item.run(['cat', 'config']).read_bytes())
         atomic(kit / 'recovery.json', {'contract_version': 'LatticeRepositoryRecovery/1.0',
@@ -189,6 +198,20 @@ class Repository:
                'native_version': item.run(['version']).read_text().strip(),
                'retention': 'all native snapshots; no pruning', 'key_file': 'password'})
         return cls(repository, kit, control, limits=limits)
+
+    @contextmanager
+    def operation(self, lease=None):
+        previous = self._operation
+        if previous is not None and lease is not previous:
+            raise RuntimeError('nested repository operation requires explicit borrowing')
+        if previous is None and self._lock is not None:
+            raise RuntimeError('repository operation must precede catalog lock')
+        with operation(self.path, borrow=lease) as owned:
+            self._operation = owned
+            try:
+                yield owned
+            finally:
+                self._operation = previous
 
     @contextmanager
     def locked(self):
@@ -220,9 +243,15 @@ class Repository:
         started = time.monotonic()
         # Deliberately do not inherit RESTIC_*, cloud credentials or PYTHONPATH.
         env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.control), 'TMPDIR': str(home), 'LANG': 'en_US.UTF-8', 'GOMAXPROCS': '2'}
+        active_operation = getattr(self, '_operation', None)
+        operation_fds = (active_operation.validate(self.path),) if active_operation is not None else ()
+        descriptors = tuple(dict.fromkeys((*self.inherited_fds, *operation_fds,
+            *((self._lock,) if getattr(self, '_lock', None) is not None else ()))))
+        for fd in descriptors:
+            os.fstat(fd)
         with stdout.open('xb') as out, stderr.open('xb') as err:
             process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                       start_new_session=True, pass_fds=((self._lock,) if getattr(self, '_lock', None) is not None else ()))
+                                       start_new_session=True, pass_fds=descriptors)
             try:
                 while True:
                     if self.cancel is not None and self.cancel():
@@ -321,7 +350,13 @@ class Repository:
                 raise RepositoryIntegrityError('independent logical admission readback differs')
         return target, manifest
 
-    def admit(self, unit, files, *, purpose='data'):
+    def admit(self, unit, files, *, purpose='data', operation_lease=None):
+        # Public low-level admission also joins owner exclusion. Internal calls
+        # explicitly borrow the enclosing publication/scrub operation.
+        with self.operation(operation_lease):
+            return self._admit(unit, files, purpose=purpose)
+
+    def _admit(self, unit, files, *, purpose='data'):
         """Admit an independently identified logical batch, even if deduplicated.
 
         `files` is name -> (source path, expected SHA-256, expected byte count).

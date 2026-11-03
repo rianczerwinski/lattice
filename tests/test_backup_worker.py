@@ -950,7 +950,7 @@ def test_actual_worker_capture_resources_and_foreground_sqlite(jobs, tmp_path):
     assert receipt['sealed_epoch'] < receipt['verified_epoch']
     assert receipt['generated_object']['schema']['version'] == 2
     request = worker._read(jobs.home(job_id) / 'request.json')
-    assert request['generated_object']['schema']['version'] == 2
+    assert request['generated_object']['schema']['version'] == 3
     controls = receipt['resource_controls']
     assert 0 < controls['sqlite_heap_limit_bytes'] <= 16 * 1024 * 1024
     metrics = receipt['resource_accounting']['capture_resources']

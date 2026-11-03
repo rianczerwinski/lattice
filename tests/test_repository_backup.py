@@ -56,10 +56,10 @@ def test_semantic_baseline_large_database_source_free_detached_recovery(lattice_
     # Repository-wide unresolved evidence must survive both recovery consumers.
     from lattice.repository_verification import Scrubber
     admit = backend.repo.admit
-    def unavailable(unit, inputs, *, purpose='data'):
+    def unavailable(unit, inputs, *, purpose='data', operation_lease=None):
         if purpose == 'scrub':
             raise OSError('planted success resolution unavailable')
-        return admit(unit, inputs, purpose=purpose)
+        return admit(unit, inputs, purpose=purpose, operation_lease=operation_lease)
     backend.repo.admit = unavailable
     try:
         with pytest.raises(OSError, match='planted success resolution'):

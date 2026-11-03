@@ -10,7 +10,7 @@ This is a trusted same-user Unix process contract, not a hostile-process sandbox
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import fcntl
@@ -165,6 +165,9 @@ def _generation(home):
     Legacy requests keep their original per-job capture root and eight-entry cap.
     """
     request = _read(home / 'request.json')
+    if request.get('backend', {}).get('kind') == 'restic-online-v1':
+        from .backup_repository import generation
+        return generation(request)
     root = _capture_root(home, request)
     baseline = set(request.get('generation_baseline', []))
     capacity = request['limits'].get('max_generation_entries', 8)
@@ -193,7 +196,12 @@ def _capture_status(home):
     if generation is None:
         return None, None
     try:
-        return generation, _read(generation.with_name(generation.name + '.work') / 'status.json')
+        status = _read(generation.with_name(generation.name + '.work') / 'status.json')
+        request = _read(home / 'request.json')
+        if request.get('backend', {}).get('kind') == 'restic-online-v1':
+            from .backup_repository import progress
+            status = progress(request, generation, status)
+        return generation, status
     except FileNotFoundError:
         return generation, None
 
@@ -267,14 +275,23 @@ class BackupWorker:
 
     def submit(self, source: Path, *, limits: WorkerLimits, capture_limits: CaptureLimits,
                row_limits: InventoryLimits = InventoryLimits(), reason: str,
-               source_revision: str | None = None, consumer=None, inherited_fds=()):
+               source_revision: str | None = None, consumer=None, inherited_fds=(), backend=None):
         inherited_fds = _open_descriptors(inherited_fds)
         source = source.expanduser().resolve(strict=True)
         if self.root == source or any(self.root.is_relative_to(source / name) for name in
                                       ('blobs', 'acceptance', 'model-runs', 'durable-runs')):
             raise ValueError('job domain must be outside retained source roots')
         lease = _control_lock(self.root / 'worker.lock')
+        operations = ExitStack()
         try:
+            from .backup_repository import bind
+            from .repository_operation import operation
+            owned = None
+            if isinstance(backend, dict) and backend.get('kind') == 'restic-online-v1':
+                owned = operations.enter_context(operation(backend['repository']))
+            backend = bind(backend, source, operation_lease=owned)
+            if backend['kind'] == 'restic-online-v1' and not consumer:
+                raise ValueError('incremental publication requires retained independent validation limits')
             if (self.root / 'active.json').exists():
                 prior_id = _read(self.root / 'active.json')['job_id']
                 prior = self.status(prior_id, _owns_lease=True)
@@ -309,7 +326,7 @@ class BackupWorker:
             for name in ('tmp', 'attempts'):
                 (home / name).mkdir(mode=0o700)
             code = _code()
-            body = {'job_id': job_id, 'source': str(source), 'source_identity': _input_identity(source),
+            body = {'job_id': job_id, 'backend': backend, 'source': str(source), 'source_identity': _input_identity(source),
                     'source_root_identity': _input_identity(source)[0],
                     'generation_root': str(generation_root), 'generation_baseline': baseline,
                     'source_revision': source_revision, 'reason': reason, 'code': code,
@@ -320,44 +337,55 @@ class BackupWorker:
             if consumer is not None:
                 body['consumer'] = consumer
             body['generated_object'] = generated_object(kind='backup-job', schema_name='backup-job',
-                schema_version=2, subject='lattice:backup:' + job_id, sources=[{'ref': path, 'revision': None, 'sha256': digest}
+                schema_version=3, subject='lattice:backup:' + job_id, sources=[{'ref': path, 'revision': None, 'sha256': digest}
                                                           for path, digest in code.items()])
             _atomic(home / 'request.json', body)
             _atomic(self.root / 'active.json', {'job_id': job_id})
-            if inherited_fds:
+            if owned is not None:
+                self._launch(home, lease, resume=None, inherited_fds=(*inherited_fds, owned.fd), operation_fd=owned.fd)
+            elif inherited_fds:
                 self._launch(home, lease, resume=None, inherited_fds=inherited_fds)
             else:
                 self._launch(home, lease, resume=None)
             return job_id
         finally:
+            operations.close()
             os.close(lease)
 
     def resume(self, job_id, *, inherited_fds=()):
         inherited_fds = _open_descriptors(inherited_fds)
         home = self.home(job_id)
         lease = _control_lock(self.root / 'worker.lock')
+        operations = ExitStack()
         try:
             if _read(self.root / 'active.json')['job_id'] != job_id:
                 raise RuntimeError('only the active retained job can resume; inspect its publication first')
             if self.status(job_id, _owns_lease=True)['state'] in {'complete', 'abandoned'}:
                 raise RuntimeError('complete/abandoned job cannot resume; submit a successor')
             request = _read(home / 'request.json')
+            from .repository_operation import operation
+            owned = None
+            if request.get('backend', {}).get('kind') == 'restic-online-v1':
+                owned = operations.enter_context(operation(request['backend']['repository']))
             _check_binding(request)
             generation = _generation(home)
             # Keep the original request, config, sealed image and application state.
-            if inherited_fds:
+            if owned is not None:
+                self._launch(home, lease, resume=generation, inherited_fds=(*inherited_fds, owned.fd), operation_fd=owned.fd)
+            elif inherited_fds:
                 self._launch(home, lease, resume=generation, inherited_fds=inherited_fds)
             else:
                 self._launch(home, lease, resume=generation)
         finally:
+            operations.close()
             os.close(lease)
 
-    def _launch(self, home, lease, *, resume, inherited_fds=()):
+    def _launch(self, home, lease, *, resume, inherited_fds=(), operation_fd=None):
         attempt_id = uuid.uuid4().hex
         attempt = home / 'attempts' / attempt_id
         attempt.mkdir(mode=0o700)
         sync_directory(home / 'attempts')
-        _atomic(attempt / 'launch.json', {'attempt_id': attempt_id, 'resume': str(resume) if resume else None,
+        _atomic(attempt / 'launch.json', {'attempt_id': attempt_id, 'resume': str(resume) if resume else None, 'operation_fd': operation_fd,
                 'request_sha256': _digest(home / 'request.json'), 'started_at': stamp(), 'started_epoch': time.time()})
         if resume is None:
             _atomic(home / 'generation.json', {'path': None, 'pending': True})
@@ -434,6 +462,8 @@ class BackupWorker:
         try:
             home = self.home(job_id)
             request = _read(home / 'request.json')
+            if request.get('backend', {}).get('kind') == 'restic-online-v1':
+                raise RuntimeError('incremental publication requires supervised exact-generation resume')
             if request.get('consumer', {}).get('independent_validation_required'):
                 raise RuntimeError('scheduled publication qualification requires supervised exact-generation resume')
             candidate = _publication_candidate(home, _generation(home))
@@ -577,6 +607,8 @@ def _check_binding(request):
         raise OSError('backup code/runtime binding changed')
     if _input_identity(Path(request['source'])) != request['source_identity']:
         raise OSError('backup source identity changed')
+    from .backup_repository import check
+    check(request)
     for path, digest in request.get('consumer', {}).get('external_bindings', {}).items():
         if _digest(Path(path)) != digest:
             raise OSError('backup operator external binding changed: ' + path)
@@ -607,6 +639,9 @@ def _consumer_validation(request, publication, spool):
 def _publication_candidate(home, generation):
     """Read one known generation's publication pointer, without a history walk."""
     request = _read(home / 'request.json')
+    if request.get('backend', {}).get('kind') == 'restic-online-v1':
+        candidate = Path(request['backend']['control']) / ('checkpoint-' + request['job_id']) / 'result.json'
+        return 'restic:' + _read(candidate)['snapshot'] if candidate.exists() else None
     if generation is None:
         return None
     state = generation.with_name(generation.name + '.work') / 'state.sqlite3'
@@ -783,7 +818,18 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     started = time.monotonic()
     failure = None
+    source_lease = None
     try:
+        if request.get('backend', {}).get('kind') == 'restic-online-v1':
+            from .repository_operation import OperationLease
+            if launch['operation_fd'] not in inherited_fds:
+                raise OSError('repository operation descriptor was not inherited')
+            OperationLease.inherited(request['backend']['repository'], launch['operation_fd'])
+        # Recovery/rollback takes EX here; ordinary SQLite writers do not.
+        source_lease = os.open(Path(request['source']) / 'maintenance-writer.lock',
+                               os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(source_lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        resource_fds = (lease, *inherited_fds, source_lease)
         _check_binding(request)
         try:
             os.nice(10)  # Inherited by child; no unsafe preexec_fn in threaded service.
@@ -791,8 +837,9 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
         except OSError as error:
             state['priority'] = {'error': str(error), 'io_policy': 'unavailable'}
         with (attempt / 'child.log').open('ab') as output:
-            process = subprocess.Popen([sys.executable, '-m', 'lattice.backup_worker', 'capture', str(home), attempt_id],
-                    stdin=subprocess.PIPE, stdout=output, stderr=output, pass_fds=(lease, *inherited_fds))
+            process = subprocess.Popen([sys.executable, '-m', 'lattice.backup_worker', 'capture', str(home), attempt_id,
+                                        *map(str, resource_fds)],
+                    stdin=subprocess.PIPE, stdout=output, stderr=output, pass_fds=resource_fds)
         state.update(child_pid=process.pid, child_identity=attempt_id, phase='capture')
         # Durable identity before gate release; Popen remains the signal authority.
         _atomic(home / 'status.json', dict(state, updated_at=stamp()))
@@ -884,9 +931,13 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
             state.update(state=classification, failure=child_failure['message'])
         else:
             receipt = _read(attempt / 'result.json')
-            publication = Path(receipt['path'])
-            if publication.parent != _capture_root(home, request) or _digest(publication / 'snapshot.json') != receipt['manifest_sha256']:
-                raise OSError('capture publication receipt mismatch')
+            if request.get('backend', {}).get('kind') == 'restic-online-v1':
+                from .backup_repository import verify_receipt
+                verify_receipt(request, receipt)
+            else:
+                publication = Path(receipt['path'])
+                if publication.parent != _capture_root(home, request) or _digest(publication / 'snapshot.json') != receipt['manifest_sha256']:
+                    raise OSError('capture publication receipt mismatch')
             promoted = _promote(home.parent, request, receipt)
             state.update(state='complete', publication=receipt, failure=None,
                          publication_scope='current-source' if promoted else 'historical; source changed or newer boundary already retained')
@@ -916,9 +967,12 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
             os.close(lease)
             for fd in inherited_fds:
                 os.close(fd)
+            for fd in (source_lease,):
+                if fd is not None:
+                    os.close(fd)
 
 
-def _capture(home, attempt_id):
+def _capture(home, attempt_id, inherited_fds=()):
     # EOF after launcher/supervisor loss cannot leave a free-running capture.
     # No parent PID test or PID-based signal is involved.
     if os.read(0, 1) != b'G':
@@ -956,6 +1010,12 @@ def _capture(home, attempt_id):
     try:
         controls = _sqlite_heap_budget(WorkerLimits(**request['limits']))
         _atomic(home / 'attempts' / attempt_id / 'resource-controls.json', controls)
+        if request.get('backend', {}).get('kind') == 'restic-online-v1':
+            from .backup_repository import capture
+            receipt = capture(request, home / 'attempts' / attempt_id, inherited_fds=_open_descriptors(inherited_fds))
+            receipt['resource_controls'] = controls
+            _atomic(home / 'attempts' / attempt_id / 'result.json', receipt)
+            return 0
         result = create_online_snapshot(Path(request['source']), backup_root=_capture_root(home, request),
             reason=request['reason'], source_revision=request['source_revision'],
             resume=Path(launch['resume']) if launch['resume'] else None,
@@ -985,7 +1045,7 @@ def main():
         _supervise(Path(home), attempt_id, int(rest[0]), tuple(map(int, rest[1:])))
         return 0
     if mode == 'capture':
-        return _capture(Path(home), attempt_id)
+        return _capture(Path(home), attempt_id, tuple(map(int, rest)))
     raise ValueError('unknown backup worker mode')
 
 
