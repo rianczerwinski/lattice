@@ -2158,7 +2158,7 @@ def migrate_database_for_publication(target: Path, snapshot: Path | None, *, mig
     print('Canonical migration completed; starting service readiness', flush=True)
 
 
-def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: PublicationState | None = None, record: bool = False, migration_permit=None) -> None:
+def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: PublicationState | None = None, record: bool = False, migration_permit=None, finish_preparation: Callable[[], None] | None = None) -> None:
     prior = prior or capture_publication_state()
     started = False
     baseline_heads: dict | None = None
@@ -2173,6 +2173,11 @@ def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: Public
             migration_permit.verify_outcome()
         if snapshot is not None:
             baseline_heads = append_stream_heads(DEFAULT_DATA_ROOT / "lattice.sqlite3")
+        # Preparation owns migration and its independent outcome checks. End
+        # that budget before selectors/startup, whose own readiness and recovery
+        # contracts must determine the publication outcome.
+        if finish_preparation is not None:
+            finish_preparation()
         if record:
             write_maintenance_record(phase="launching", prior=prior, snapshot=snapshot, target=target, target_version=version, extra={"post_migration_heads": baseline_heads})
         install_links(target)
@@ -2816,12 +2821,14 @@ def release_publication_admission(target, version):
 def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate, before_cutover, scheduled_sources=None, preparation_limits=None):
     from lattice.migration_permit import PreparationLimits, preparation_scope
     limits = preparation_limits if preparation_limits is not None else PreparationLimits()
-    with preparation_scope(limits):
+    with ExitStack() as preparation:
+        preparation.enter_context(preparation_scope(limits))
         return _perform_upgrade(target, rollback_snapshot=rollback_snapshot, verify_candidate=verify_candidate,
-                                before_cutover=before_cutover, scheduled_sources=scheduled_sources)
+                                before_cutover=before_cutover, scheduled_sources=scheduled_sources,
+                                finish_preparation=preparation.close)
 
 
-def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate: Callable[[Path, Path | None], None], before_cutover: Callable[[], None], scheduled_sources: ScheduledSources | None = None) -> None:
+def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate: Callable[[Path, Path | None], None], before_cutover: Callable[[], None], scheduled_sources: ScheduledSources | None = None, finish_preparation: Callable[[], None] | None = None) -> None:
     """Build first; hold admissions through capture, qualification and publication.
 
     Drain/freeze precede the verified rollback generation. Reads stay available
@@ -2840,7 +2847,7 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
             raise MaintenanceRecoveryRefused('resolve retained local upgrade before selecting another route')
     if restricted:
         return _perform_restricted_upgrade(target, historical_snapshot=rollback_snapshot,
-            before_cutover=before_cutover, scheduled_sources=scheduled_sources)
+            before_cutover=before_cutover, scheduled_sources=scheduled_sources, finish_preparation=finish_preparation)
     prior = capture_publication_state()
     input_home = DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
     inputs = QualifiedInputs(limits=limits,home=input_home)
@@ -2913,9 +2920,9 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
                     unload_job(SERVICE_LABEL)
                     unload_job(BACKUP_LABEL)
                 if permit is None:
-                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True)
+                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True,finish_preparation=finish_preparation)
                 else:
-                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True,migration_permit=permit)
+                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True,migration_permit=permit,finish_preparation=finish_preparation)
     except BaseException as upgrade_error:
         if identity is not None:
             identity.close()
@@ -2930,7 +2937,7 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
         inputs.close()
 
 
-def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, scheduled_sources):
+def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, scheduled_sources, finish_preparation=None):
     """Final local recovery boundary, without a new disaster capture/tree rehearsal."""
     from ops import installer_local_rollback as local
     from lattice.migration_permit import current_preparation_limits
@@ -3006,7 +3013,7 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
                 unload_job(BACKUP_LABEL)
             # Reservation transfers to child; exact sentinel checks any gap commit
             # while child holds BEGIN IMMEDIATE, before its first DDL.
-            publish_runtime(target,snapshot=home,prior=prior,record=True,migration_permit=permit)
+            publish_runtime(target,snapshot=home,prior=prior,record=True,migration_permit=permit,finish_preparation=finish_preparation)
         local.status(i,home,'published',completed=['copy','migration','startup'],remaining=[])
     except BaseException as error:
         local.status(i,home,'failed',error=type(error).__name__+': '+str(error))
