@@ -33,7 +33,11 @@ def test_restore_containment_refuses_before_any_source_write(lattice_env, tmp_pa
     if selection == 'configured-explicit':
         argv.insert(1, str(saved))
     args = cli.parser().parse_args(argv)
-    with pytest.raises(OSError, match='inside its immutable snapshot'):
+    refusal = 'restore destination cannot live inside its immutable snapshot'
+    if selection == 'default' and location == 'symlink':
+        # Retained native work is checked before default snapshot discovery.
+        refusal += '|redirected restore operation'
+    with pytest.raises(OSError, match=f'^(?:{refusal})$'):
         args.handler(args)
     assert census(saved) == before
     assert not list(saved.parent.glob('.*.restore-*.work')), 'containment created sibling work before refusal'
