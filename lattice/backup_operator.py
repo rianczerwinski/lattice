@@ -63,7 +63,7 @@ def configuration(path):
     value = strict_json_loads(raw)
     required = {'contract_version', 'source', 'control_root', 'reason', 'worker_limits',
                 'capture_limits', 'max_age_seconds', 'volume_reservation_required'}
-    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {'row_limits', 'source_revision', 'backend'}:
+    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {'row_limits', 'source_revision', 'backend', 'integrity'}:
         raise ValueError('backup operator configuration fields differ')
     if value['contract_version'] != 'BackupOperator/1.0':
         raise ValueError('unsupported backup operator configuration')
@@ -85,7 +85,41 @@ def configuration(path):
         backend = value['backend']
         if not isinstance(backend, dict) or backend.get('kind') not in {'backup-v5', 'restic-online-v1'}:
             raise ValueError('unsupported explicit backup backend')
+        if backend['kind'] == 'backup-v5' and backend != {'kind': 'backup-v5'}:
+            raise ValueError('Backup/5 backend has no repository settings')
+        if backend['kind'] == 'restic-online-v1':
+            from .snapshot_repository import RepositoryLimits
+            if not {'kind', 'repository', 'kit', 'control'} <= backend.keys() or backend.keys() - {'kind', 'repository', 'kit', 'control', 'limits'}:
+                raise ValueError('repository backend fields differ')
+            for name in ('repository', 'kit', 'control'):
+                if not isinstance(backend[name], str) or not Path(backend[name]).is_absolute():
+                    raise ValueError('repository backend paths must be absolute')
+            RepositoryLimits(**backend.get('limits', {}))
+    from .backup_integrity import validate
+    validate(value.get('integrity'), value.get('backend', {}))
     return path, value
+
+
+def configure_online(base, output, *, repository, kit, control, max_bytes, max_seconds, reservation_bytes):
+    """Create a new explicit configuration, preserving the supplied Backup/5 budgets."""
+    _, config = configuration(base)
+    from .backup_repository import bind
+    from .backup_integrity import validate
+    backend = {'kind': 'restic-online-v1', 'repository': str(repository.resolve(strict=True)),
+               'kit': str(kit.resolve(strict=True)), 'control': str(control.resolve(strict=True))}
+    bound = bind(backend, Path(config['source']))
+    backend['limits'] = bound['limits']
+    integrity = {'max_bytes': max_bytes, 'max_seconds': max_seconds, 'max_enroll_batches': 256,
+                 'catalog_bytes': 1024 * 1024 * 1024, 'metadata_records': 4096, 'reservation_bytes': reservation_bytes}
+    validate(integrity, backend)
+    config.update(backend=backend, integrity=integrity)
+    # Never overwrite an installed configuration or an unfinished request's input.
+    with output.open('x') as stream:
+        os.chmod(output, 0o600)
+        stream.write(canonical_bytes(config).decode())
+        stream.flush()
+        os.fsync(stream.fileno())
+    return {'state': 'configured', 'configuration': str(output.resolve()), 'backend': backend['kind']}
 
 
 def start(config_path, *, lease_fds=(), external_paths=(), reason=None):
@@ -149,6 +183,19 @@ def protection(control_root, *, max_age_seconds):
             result['independent_validation'] = str(error)
         if not qualified:
             result['status'] = 'unqualified'
+        if publication.get('backend', {}).get('kind') == 'restic-online-v1':
+            from .backup_integrity import status
+            request = worker._read(worker.BackupWorker(control_root).home(publication['job_id']) / 'request.json')
+            result['integrity'] = status(request['consumer']['configuration'])
+            integrity = result['integrity']
+            # A subsequent independently qualified publication passed native
+            # health admission. An earlier budget refusal remains visible but
+            # cannot invalidate that publication or require finishing a scrub.
+            budget_requalified = (integrity['state'] == 'refused'
+                and integrity.get('observed_epoch') is not None
+                and publication.get('sealed_epoch', 0) > integrity['observed_epoch'])
+            if result['status'] == 'protected' and integrity['state'] in {'failed', 'refused', 'cancelled', 'paused', 'interrupted'} and not budget_requalified:
+                result['status'] = 'degraded'
     return result
 
 
@@ -158,6 +205,17 @@ def main(argv=None):
     start_parser = commands.add_parser('start')
     start_parser.add_argument('--config', type=Path, required=True)
     start_parser.add_argument('--lease-fd', type=int, action='append', default=[])
+    configure = commands.add_parser('configure-online')
+    for name in ('base', 'output', 'repository', 'kit', 'control'):
+        configure.add_argument('--' + name, type=Path, required=True)
+    configure.add_argument('--integrity-bytes', type=int, required=True)
+    configure.add_argument('--integrity-seconds', type=float, required=True)
+    configure.add_argument('--integrity-reservation-bytes', type=int, required=True)
+    for name in ('integrity', 'integrity-status', 'integrity-cancel'):
+        command = commands.add_parser(name)
+        command.add_argument('--config', type=Path, required=True)
+        if name == 'integrity':
+            command.add_argument('--lease-fd', type=int, action='append', default=[])
     for name in ('status', 'resume', 'cancel', 'protection'):
         command = commands.add_parser(name)
         command.add_argument('--control-root', type=Path, required=True)
@@ -169,7 +227,16 @@ def main(argv=None):
             command.add_argument('--max-age-seconds', type=float, required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == 'start':
+        if args.command == 'configure-online':
+            result = configure_online(args.base, args.output, repository=args.repository, kit=args.kit,
+                control=args.control, max_bytes=args.integrity_bytes, max_seconds=args.integrity_seconds, reservation_bytes=args.integrity_reservation_bytes)
+        elif args.command.startswith('integrity'):
+            from . import backup_integrity
+            _, config = configuration(args.config)
+            result = (backup_integrity.run(config, lease_fds=args.lease_fd) if args.command == 'integrity'
+                      else backup_integrity.status(config) if args.command == 'integrity-status'
+                      else backup_integrity.cancel(config))
+        elif args.command == 'start':
             result = start(args.config, lease_fds=args.lease_fd)
         elif args.command == 'resume':
             result = resume(args.control_root, args.job, lease_fds=args.lease_fd)
@@ -178,6 +245,8 @@ def main(argv=None):
         else:
             result = getattr(worker.BackupWorker(args.control_root), args.command)(args.job)
         print(canonical_bytes(result).decode())
+        if args.command == 'integrity' and result['state'] not in {'complete', 'disabled'}:
+            return 75
         return 0
     except (OSError, RuntimeError, ValueError) as error:
         print(canonical_bytes({'state': 'deferred' if isinstance(error, (VerifierUnavailable, worker.BackupJobActive)) else 'failed',

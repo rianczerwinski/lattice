@@ -24,15 +24,15 @@ def require_resource_inheritance():
         raise RuntimeError('incremental worker deferred: Repository must inherit resource descriptors on every native command; parent interface integration required')
 
 
-def bind(value, source, *, retained=None, operation_lease=None):
+def bind(value, source, *, retained=None, operation_lease=None, select_baseline=True):
     # Retained binding checks do not select a baseline and remain read-only.
     if isinstance(value, dict) and value.get('kind') == KIND and retained is None:
         with operation(value['repository'], borrow=operation_lease):
-            return _bind(value, source, retained=retained)
-    return _bind(value, source, retained=retained)
+            return _bind(value, source, retained=retained, select_baseline=select_baseline)
+    return _bind(value, source, retained=retained, select_baseline=select_baseline)
 
 
-def _bind(value, source, *, retained=None):
+def _bind(value, source, *, retained=None, select_baseline=True):
     if value is None or value == LEGACY:
         return dict(LEGACY)
     if not isinstance(value, dict) or set(value) - {'kind', 'repository', 'kit', 'control', 'limits'} or value.get('kind') != KIND:
@@ -55,7 +55,7 @@ def _bind(value, source, *, retained=None):
     if binary != settings['binary_sha256']:
         raise OSError('repository recovery binary changed')
     selected = Path(paths['control']) / 'selected.json'
-    baseline = retained['baseline'] if retained is not None else (document(selected)['snapshot'] if selected.exists() else None)
+    baseline = retained['baseline'] if retained is not None else (document(selected)['snapshot'] if select_baseline and selected.exists() else None)
     if baseline is not None:
         exact_id(baseline)
     result = {'kind': KIND, **paths, 'limits': asdict(RepositoryLimits(**value.get('limits', {}))),
