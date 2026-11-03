@@ -373,7 +373,8 @@ class Capture:
         self.phase('sealing')
         candidate = self.work / ('database-' + uuid.uuid4().hex + '.sqlite3')
         with self.working_file(candidate, sqlite=True):
-            # No BEGIN or source read transaction survives this Backup API call.
+            # WAL permits a stable historical reader while other connections
+            # commit. Without one, commits can restart every backup batch.
             reader = sqlite3.connect((self.source / 'lattice.sqlite3').as_uri() + '?mode=ro', uri=True,
                                      timeout=self.config.busy_seconds)
             target = sqlite3.connect(candidate)
@@ -381,10 +382,14 @@ class Capture:
             previous = None
             restarts = callbacks = 0
             sealed_epoch = None
+            completed = False
+            clock_basis = 'wall-clock observation at successful SQLite Backup API completion; wall-clock adjustments may affect age'
             def progress(status, remaining, total):
-                nonlocal previous, restarts, callbacks, sealed_epoch
+                nonlocal previous, restarts, callbacks, sealed_epoch, completed
                 if status == sqlite3.SQLITE_DONE:
-                    sealed_epoch = time.time()
+                    completed = True
+                    if sealed_epoch is None:
+                        sealed_epoch = time.time()
                 callbacks += 1
                 if previous is not None and remaining > previous:
                     restarts += 1
@@ -401,9 +406,22 @@ class Capture:
                 reader.execute('PRAGMA mmap_size=0')
                 target.execute('PRAGMA cache_size=-2048')
                 target.execute('PRAGMA temp_store=FILE')
+                # BEGIN is deferred: force a database read before copying.
+                # Timestamp before acquisition conservatively includes its wait;
+                # completing the copy must never rejuvenate this recovery point.
+                boundary_epoch = time.time()
+                reader.execute('BEGIN')
+                reader.execute('SELECT rootpage FROM sqlite_schema LIMIT 1').fetchone()
+                if reader.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal':
+                    sealed_epoch = boundary_epoch
+                    clock_basis = 'wall-clock observation before acquiring SQLite WAL read snapshot; conservative recovery age; wall-clock adjustments may affect age'
+                else:
+                    # A rollback-journal read lock would block writer commits
+                    # throughout bulk copy. Preserve incremental locking there.
+                    reader.rollback()
                 reader.backup(target, pages=self.config.pages, progress=progress, sleep=self.config.busy_seconds)
                 target.commit()
-                if sealed_epoch is None:
+                if not completed or sealed_epoch is None:
                     raise OSError('SQLite Backup API did not expose a successful seal boundary')
             except sqlite3.OperationalError as error:
                 if getattr(error, 'sqlite_errorcode', None) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
@@ -431,7 +449,7 @@ class Capture:
         self.put('sealed_at', stamp())
         self.put('sealed_epoch', sealed_epoch)
         self.put('sealed_at_utc', datetime.fromtimestamp(sealed_epoch, timezone.utc).strftime('%Y%m%dT%H%M%SZ+00'))
-        self.put('sealed_clock_basis', 'wall-clock observation at successful SQLite Backup API completion; wall-clock adjustments may affect age')
+        self.put('sealed_clock_basis', clock_basis)
         self.barrier()
 
     def remember(self, path, kind, source):
