@@ -490,6 +490,14 @@ class Capture:
         self.put('refs_done', True)
         self.barrier()
 
+    def inherited_file(self, relative):
+        """Optional externally qualified immutable extent; ordinary capture copies all.
+
+        Repository consumers bind this to an independently verified native root,
+        never filesystem metadata. Return (digest, length), or None.
+        """
+        return None
+
     def copy_files(self):
         self.phase('copying-finite-extents')
         pending, directories = [], set()
@@ -534,6 +542,15 @@ class Capture:
                 changed_directory(target)
                 if len(directories) >= self.config.checkpoint_files * self.rows.path_depth:
                     checkpoint()
+                continue
+            inherited = self.inherited_file(relative)
+            if inherited is not None:
+                # The inherited member remains in native custody, not staging.
+                # Mutable diagnostics must never use this seam.
+                if _address(relative) != inherited[0]:
+                    raise OSError('only exact immutable CAS extents may be inherited')
+                self.db.execute('UPDATE files SET sha256=?,byte_count=?,completed_at=? WHERE path=?',
+                                (*inherited, stamp(), relative))
                 continue
             if complete:
                 if target.is_symlink() or _hash(target, self.check) != (expected_sha, expected_size):

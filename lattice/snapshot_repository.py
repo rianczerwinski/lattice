@@ -1,0 +1,410 @@
+"""Local native Restic admission, with exact acknowledgment-loss reconciliation.
+
+This is a repository backend, not a Backup/5 verifier or a protection receipt.
+No forget/prune/unlock operation is exposed. Native snapshots are retention roots.
+The recovery kit is separate from both the repository and the rebuildable catalog.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import time
+import uuid
+
+from .canonical import canonical_bytes, strict_json_loads
+from .durability import sync_directory, sync_file
+from .snapshot_index import SnapshotCancelled, SnapshotResourceRefusal
+
+
+SHA = re.compile(r'[0-9a-f]{64}\Z')
+
+
+class RepositoryIntegrityError(OSError):
+    """Read bytes or native authentication demonstrate an integrity violation."""
+
+
+class NativeCommandFailure(OSError):
+    """A failed native operation is unavailable until integrity is demonstrated."""
+    def __init__(self, operation, returncode, home):
+        self.operation, self.returncode, self.home = operation, returncode, home
+        super().__init__(f'native restic {operation} exited {returncode}; logs: {home}')
+
+
+def stage_verified(path, expected, write, *, check):
+    """Only complete, verified, synchronized bytes reach a reusable member name.
+
+    Candidates are outside the explicit native member list. Interruption leaves
+    them intact; retry reconstructs only the active member. Predecessor partial
+    final members are retained under the same diagnostic directory.
+    """
+    candidates = path.parent / '.staging-candidates'
+    if path.exists():
+        if identity(path, check) == expected:
+            return
+        candidates.mkdir(mode=0o700, exist_ok=True)
+        os.rename(path, candidates / (path.name + '.' + uuid.uuid4().hex + '.incomplete'))
+        sync_directory(candidates)
+        sync_directory(path.parent)
+    candidates.mkdir(mode=0o700, exist_ok=True)
+    candidate = candidates / (path.name + '.' + uuid.uuid4().hex + '.tmp')
+    with candidate.open('xb') as outgoing:
+        os.chmod(candidate, 0o600)
+        write(outgoing)
+        outgoing.flush()
+        sync_file(outgoing.fileno())
+    if identity(candidate, check) != expected:
+        raise OSError('logical admission source differs')
+    os.replace(candidate, path)
+    sync_directory(path.parent)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def identity(path, check=None):
+    h, size = hashlib.sha256(), 0
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError('repository input is not regular')
+        while raw := source.read(1024 * 1024):
+            if check is not None:
+                check()
+            h.update(raw)
+            size += len(raw)
+        after = os.fstat(source.fileno())
+        if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise OSError('repository input changed during observation')
+    return h.hexdigest(), size
+
+
+def atomic(path, value):
+    """Preserve interrupted temporaries for diagnosis; publish only synced bytes."""
+    path = Path(path)
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    with temporary.open('xb') as target:
+        os.chmod(temporary, 0o600)
+        target.write(canonical_bytes(value))
+        target.flush()
+        sync_file(target.fileno())
+    os.replace(temporary, path)
+    sync_directory(path.parent)
+
+
+def document(path):
+    raw = Path(path).read_bytes()
+    value = strict_json_loads(raw)
+    if canonical_bytes(value) != raw:
+        raise OSError('noncanonical repository control')
+    return value
+
+
+def exact_id(value):
+    if not isinstance(value, str) or not SHA.fullmatch(value):
+        raise OSError('exact full repository identity required')
+    return value
+
+
+@dataclass(frozen=True)
+class RepositoryLimits:
+    batch_bytes: int = 64 * 1024 * 1024
+    large_file_bytes: int = 16 * 1024 * 1024 * 1024
+    batch_files: int = 256
+    command_seconds: float = 120.0
+    command_output_bytes: int = 8 * 1024 * 1024
+    min_free_bytes: int = 64 * 1024 * 1024
+
+    def __post_init__(self):
+        for name, value in asdict(self).items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0 or not value < float('inf'):
+                raise ValueError('positive finite repository limit required: ' + name)
+        if any(type(getattr(self, key)) is not int for key in ('batch_bytes', 'large_file_bytes', 'batch_files', 'command_output_bytes', 'min_free_bytes')):
+            raise ValueError('repository byte/count limits must be integers')
+
+
+class Repository:
+    def __init__(self, repository, kit, control, *, limits=RepositoryLimits(), cancel=None, fault=None):
+        self.path, self.kit, self.control = (Path(p).absolute() for p in (repository, kit, control))
+        if any(p.is_symlink() for p in (self.path, self.kit, self.control)):
+            raise OSError('redirected repository/control/kit')
+        self.limits, self.cancel, self.fault = limits, cancel, fault
+        self.control.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.settings = document(self.kit / 'recovery.json')
+        self.binary = self.kit / 'restic'
+        if identity(self.binary)[0] != self.settings['binary_sha256']:
+            raise OSError('recovery binary differs')
+        self.repository_id = exact_id(self.settings['repository_id'])
+        self.commands = 0
+        self.command_seconds = 0.0
+        self.metrics = {'admitted_files': 0, 'admitted_bytes': 0, 'readback_bytes': 0, 'inherited_payload_reads': 0}
+        self._lock = None
+        if strict_json_loads(self.run(['cat', 'config']).read_bytes())['id'] != self.repository_id:
+            raise OSError('wrong native repository')
+
+    @classmethod
+    def initialize(cls, repository, kit, control, *, binary, limits=RepositoryLimits()):
+        """One-time local setup; kit copies recover without the source installation.
+
+        This creates new fixture/deployment material only. Existing credentials,
+        kits and repositories are never overwritten or edited.
+        """
+        repository, kit, control = (Path(p).absolute() for p in (repository, kit, control))
+        for a, b in ((repository, kit), (repository, control), (kit, control)):
+            if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+                raise ValueError('repository, recovery kit and control must be separate')
+        if repository.exists() or kit.exists() or control.exists():
+            raise FileExistsError('initialization requires three fresh paths')
+        kit.mkdir(parents=True, mode=0o700)
+        control.mkdir(parents=True, mode=0o700)
+        shutil.copyfile(binary, kit / 'restic')
+        os.chmod(kit / 'restic', 0o700)
+        with (kit / 'password').open('x') as stream:
+            os.chmod(kit / 'password', 0o600)
+            stream.write(secrets.token_hex(32) + '\n')
+            stream.flush()
+            sync_file(stream.fileno())
+        with (kit / 'restic').open('rb') as stream:
+            sync_file(stream.fileno())
+        # Run through the same bounded route before repository identity exists.
+        item = object.__new__(cls)
+        item.path, item.kit, item.control = repository, kit, control
+        item.binary, item.limits = kit / 'restic', limits
+        item.cancel, item.commands = None, 0
+        item.run(['init', '--repository-version', '2'])
+        config = strict_json_loads(item.run(['cat', 'config']).read_bytes())
+        atomic(kit / 'recovery.json', {'contract_version': 'LatticeRepositoryRecovery/1.0',
+               'repository_id': config['id'], 'binary_sha256': identity(item.binary)[0],
+               'native_version': item.run(['version']).read_text().strip(),
+               'retention': 'all native snapshots; no pruning', 'key_file': 'password'})
+        return cls(repository, kit, control, limits=limits)
+
+    @contextmanager
+    def locked(self):
+        if self._lock is not None:
+            raise RuntimeError('repository operations may not recursively lock')
+        fd = os.open(self.control / 'repository.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._lock = fd
+            yield
+        finally:
+            self._lock = None
+            os.close(fd)
+
+    def run(self, arguments, *, cwd=None, output_limit=None):
+        """Finite native command, persistent logs, cooperative cancellation.
+
+        Disk and free space are sampled once per second. No hard native RSS or
+        total-job disk cap is claimed. The enclosing worker must supervise it.
+        """
+        self.commands += 1
+        token = uuid.uuid4().hex
+        home = self.control / ('native-' + token)
+        home.mkdir(mode=0o700)
+        stdout, stderr = home / 'stdout', home / 'stderr'
+        limit = output_limit or self.limits.command_output_bytes
+        command = [str(self.binary), '--repo', str(self.path), '--password-file', str(self.kit / 'password'), '--no-cache', *arguments]
+        atomic(home / 'command.json', {'argv': command, 'cwd': str(cwd) if cwd else None, 'started_epoch': time.time(), 'output_limit': limit})
+        started = time.monotonic()
+        # Deliberately do not inherit RESTIC_*, cloud credentials or PYTHONPATH.
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.control), 'TMPDIR': str(home), 'LANG': 'en_US.UTF-8', 'GOMAXPROCS': '2'}
+        with stdout.open('xb') as out, stderr.open('xb') as err:
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                       start_new_session=True, pass_fds=((self._lock,) if getattr(self, '_lock', None) is not None else ()))
+            try:
+                while True:
+                    if self.cancel is not None and self.cancel():
+                        raise SnapshotCancelled('native repository command cancelled; intent retained')
+                    if time.monotonic() - started > self.limits.command_seconds:
+                        raise SnapshotResourceRefusal('native command deadline; intent retained')
+                    if stdout.stat().st_size > limit or stderr.stat().st_size > self.limits.command_output_bytes:
+                        raise SnapshotResourceRefusal('native command output budget')
+                    if shutil.disk_usage(self.control).free < self.limits.min_free_bytes:
+                        raise SnapshotResourceRefusal('native command free space budget')
+                    try:
+                        process.wait(timeout=1.0)
+                        break
+                    except subprocess.TimeoutExpired:
+                        atomic(home / 'progress.json', {'pid': process.pid, 'elapsed_seconds': time.monotonic()-started,
+                               'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size,
+                               'cpu_seconds': None, 'rss_bytes': None, 'resource_basis': 'sampled output/free space; native CPU/RSS unknown'})
+                if stdout.stat().st_size > limit or stderr.stat().st_size > self.limits.command_output_bytes:
+                    raise SnapshotResourceRefusal('native command output budget')
+                if process.returncode != 0:
+                    raise NativeCommandFailure(arguments[0], process.returncode, home)
+            except BaseException:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=2)
+                raise
+            finally:
+                elapsed = time.monotonic()-started
+                self.command_seconds = getattr(self, 'command_seconds', 0.0) + elapsed
+                atomic(home / 'result.json', {'returncode': process.poll(), 'elapsed_seconds': elapsed,
+                                             'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size})
+        return stdout
+
+    def check(self):
+        """Observe allocation/cancellation at bounded streaming boundaries."""
+        from .snapshot_index import check_resources
+        check_resources()
+        if self.cancel is not None and self.cancel():
+            raise SnapshotCancelled('repository streaming cancelled; completed units retained')
+        if shutil.disk_usage(self.control).free < self.limits.min_free_bytes:
+            raise SnapshotResourceRefusal('repository streaming free space budget')
+
+    def snapshots(self, tag):
+        return strict_json_loads(self.run(['snapshots', '--json', '--tag', tag]).read_bytes()) or []
+
+    def dump(self, snapshot, relative, *, max_bytes=None):
+        exact_id(snapshot)
+        if relative.startswith('/') or any(p in ('', '.', '..') for p in relative.split('/')):
+            raise OSError('invalid repository member path')
+        return self.run(['dump', snapshot, '/' + relative], output_limit=max_bytes)
+
+    def read_batch(self, snapshot):
+        """Read one bounded native unit; callers independently hash its members.
+
+        Only snapshots carrying our pre-dispatch batch contract are accepted.
+        The metadata is read before allocation. Restore has no dependency on
+        source paths and never overwrites a previous readback.
+        """
+        try:
+            return self._read_batch(snapshot)
+        except NativeCommandFailure as error:
+            # This exact native authentication diagnostic is evidenced by the
+            # pinned Restic binary. Exit status alone, I/O and access failures
+            # are inconclusive. Unknown/new diagnostics fail closed without
+            # inventing a permanent repository corruption report.
+            diagnostic = (error.home / 'stderr').read_bytes().decode('utf-8', errors='replace')
+            if re.search(r'decrypting blob <(?:data|tree)/[0-9a-f]+> from pack [0-9a-f]{64} failed: ciphertext verification failed(?:\n|$)', diagnostic):
+                raise RepositoryIntegrityError(str(error) + '; native ciphertext authentication failed') from error
+            raise
+
+    def _read_batch(self, snapshot):
+        manifest = document(self.dump(snapshot, 'batch.json'))
+        members = manifest['files']
+        if manifest.get('contract_version') != 'LatticeRepositoryBatch/1.0' or manifest.get('repository_id') != self.repository_id:
+            raise RepositoryIntegrityError('batch repository/contract differs')
+        allowance = self.limits.large_file_bytes if len(members) == 1 else self.limits.batch_bytes
+        if len(members) > self.limits.batch_files or sum(v['byte_count'] for v in members.values()) > allowance:
+            raise SnapshotResourceRefusal('readback exceeds configured native batch bounds')
+        for name, item in members.items():
+            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', name) or name in ('.', '..') or type(item['byte_count']) is not int or item['byte_count'] < 0:
+                raise RepositoryIntegrityError('invalid native batch member')
+            exact_id(item['sha256'])
+        target = self.control / ('readback-' + uuid.uuid4().hex)
+        target.mkdir(mode=0o700)
+        self.run(['restore', exact_id(snapshot), '--target', str(target), '--verify', '--quiet'])
+        if {p.name for p in target.iterdir()} != set(members) | {'batch.json'}:
+            raise RepositoryIntegrityError('native batch membership differs')
+        if document(target / 'batch.json') != manifest:
+            raise RepositoryIntegrityError('native batch manifest changed')
+        for name, item in members.items():
+            if identity(target / name, self.check) != (item['sha256'], item['byte_count']):
+                raise RepositoryIntegrityError('independent logical admission readback differs')
+        return target, manifest
+
+    def admit(self, unit, files, *, purpose='data'):
+        """Admit an independently identified logical batch, even if deduplicated.
+
+        `files` is name -> (source path, expected SHA-256, expected byte count).
+        Names are flat; the namespace above this layer owns application paths.
+        A completed native snapshot is reconciled before any source is reopened.
+        """
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', unit):
+            raise ValueError('invalid admission unit identity')
+        if purpose not in ('data', 'health', 'scrub', 'scrub-intent'):
+            raise ValueError('unsupported repository admission purpose')
+        allowance = self.limits.large_file_bytes if len(files) == 1 else self.limits.batch_bytes
+        if not files or len(files) > self.limits.batch_files or sum(v[2] for v in files.values()) > allowance:
+            raise SnapshotResourceRefusal('immutable batch exceeds declared bound')
+        expected = {}
+        for name, (_, digest, size) in sorted(files.items()):
+            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', name) or name in ('.', '..') or type(size) is not int or size < 0:
+                raise ValueError('invalid logical admission')
+            expected[name] = {'sha256': exact_id(digest), 'byte_count': size}
+        intent = {'contract_version': 'LatticeRepositoryBatch/1.0', 'repository_id': self.repository_id, 'unit': unit, 'purpose':purpose, 'files': expected}
+        work = self.control / ('batch-' + unit)
+        work.mkdir(mode=0o700, exist_ok=True)
+        intent_path = work / 'intent.json'
+        if intent_path.exists():
+            if document(intent_path) != intent:
+                raise OSError('admission intent changed; no automatic retry')
+        else:
+            atomic(intent_path, intent)
+        tag = 'lattice-unit:' + sha(canonical_bytes(intent))
+        matches = self.snapshots(tag)
+        if len(matches) > 1:
+            raise OSError('ambiguous native admission identity')
+        if matches:
+            snapshot = exact_id(matches[0]['id'])
+        else:
+            stage = work / 'stage'
+            stage.mkdir(mode=0o700, exist_ok=True)
+            for name, (source, digest, size) in files.items():
+                target = stage / name
+                def write(outgoing):
+                    # Finite immutable caller identity is enforced before upload.
+                    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(descriptor, 'rb') as incoming:
+                        if not stat.S_ISREG(os.fstat(incoming.fileno()).st_mode):
+                            raise OSError('admission source must be regular')
+                        remaining = size
+                        while remaining:
+                            self.check()
+                            raw = incoming.read(min(1024 * 1024, remaining))
+                            if not raw:
+                                raise OSError('logical admission source truncated')
+                            remaining -= len(raw)
+                            outgoing.write(raw)
+                        if incoming.read(1):
+                            raise OSError('logical admission source grew')
+                stage_verified(target, (digest, size), write, check=self.check)
+            atomic(stage / 'batch.json', intent)
+            sync_directory(stage)
+            # Relative entries yield a repository tree independent of staging path.
+            result = self.run(['backup', '--json', '--no-scan', '--force', '--parent', '', '--read-concurrency', '1',
+                               '--tag', tag, '--tag', 'lattice-purpose:'+purpose, '--', *sorted(expected), 'batch.json'], cwd=stage)
+            summaries = [strict_json_loads(row) for row in result.read_bytes().splitlines()]
+            snapshot = exact_id(next(row['snapshot_id'] for row in summaries if row.get('message_type') == 'summary'))
+            if self.fault:
+                self.fault('native-ack', unit)
+        # Native success is never the application oracle. Compare logical bytes
+        # from the exact snapshot to the separately persisted expected identities.
+        observed = document(self.dump(snapshot, 'batch.json'))
+        if observed != intent:
+            raise OSError('native admission manifest differs')
+        receipt_path = work / 'receipt.json'
+        if receipt_path.exists():
+            receipt = document(receipt_path)
+            if receipt['snapshot'] != snapshot or receipt['intent_sha256'] != sha(canonical_bytes(intent)):
+                raise OSError('admission receipt binding differs')
+            return receipt
+        _, read_manifest = self.read_batch(snapshot)
+        if read_manifest != intent:
+            raise OSError('readback intent differs')
+        self.metrics['readback_bytes'] += sum(v['byte_count'] for v in expected.values())
+        receipt = {'contract_version': 'LatticeRepositoryAdmission/1.0', 'repository_id': self.repository_id,
+                   'snapshot': snapshot, 'intent_sha256': sha(canonical_bytes(intent)), 'files': expected,
+                   'verified_epoch': time.time(), 'basis': 'independent logical admission readback; native dedup never waives readback'}
+        atomic(receipt_path, receipt)
+        self.metrics['admitted_files'] += len(expected)
+        self.metrics['admitted_bytes'] += sum(v['byte_count'] for v in expected.values())
+        return receipt

@@ -1020,7 +1020,77 @@ def capture_clock(capture: dict) -> dict:
                          else 'legacy local timestamp; epoch/timezone unknown'}
 
 
-def verify_snapshot_v5(root: Path, *, limits: ValidationLimits = ValidationLimits(), spool_directory: Path | None = None) -> dict:
+def verified_repository_baseline(store, snapshot, *, limits: ValidationLimits = ValidationLimits()):
+    """Bind inheritance to native roots/intents, never catalog-only assertions.
+
+    Read metadata, not old opaque payload. Native qualified roots retain the
+    original readback epochs; a catalog cannot grant or refresh that authority.
+    Existing namespace verification owns health, availability and trie checks.
+    """
+    from .repository_verification import verify_namespace
+    from .snapshot_repository import exact_id
+    snapshot = exact_id(snapshot)
+    body = store.load(snapshot)
+    # The catalog is a rebuildable cache. Compare each cached ancestor/root to
+    # its exact native bytes before using its qualification or receipt epochs.
+    temporary = Path(tempfile.mkdtemp(prefix='lattice-baseline-',dir=store.repo.control))
+    with closing(sqlite3.connect(temporary/'seen.sqlite3')) as seen:
+        seen.executescript('PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;')
+        seen.execute('PRAGMA max_page_count='+str(max(1,limits.spool_bytes//4096)))
+        seen.executescript('CREATE TABLE roots(id TEXT PRIMARY KEY); CREATE TABLE batches(id TEXT PRIMARY KEY,intent TEXT,epoch REAL);')
+        current = snapshot
+        while current is not None:
+            store.repo.check()
+            try:
+                seen.execute('INSERT INTO roots VALUES(?)',(current,))
+            except sqlite3.IntegrityError as error:
+                raise SnapshotValidationError('inherited native ancestry cycle') from error
+            cached = body if current == snapshot else strict_json_loads(
+                store.db.execute('SELECT raw FROM roots WHERE snapshot=?',(current,)).fetchone()[0])
+            raw = document(store.repo.dump(current,'checkpoint.json',max_bytes=limits.document_bytes),limits)
+            if canonical_bytes(cached) != raw:
+                fail('inherited cached root differs from exact native checkpoint')
+            root_intent = strict_json_loads(document(store.repo.dump(current,'batch.json',max_bytes=limits.document_bytes),limits))
+            if (root_intent.get('contract_version') != 'LatticeRepositoryBatch/1.0'
+                    or root_intent.get('repository_id') != store.repo.repository_id
+                    or root_intent.get('purpose') != 'data'
+                    or root_intent.get('files') != {'checkpoint.json':{'sha256':digest(raw),'byte_count':len(raw)}}):
+                fail('inherited native root admission differs')
+            for receipt in cached['batches']:
+                native = exact_id(receipt['snapshot'])
+                if receipt['repository_id'] != store.repo.repository_id:
+                    fail('inherited admission repository differs')
+                binding = (receipt['intent_sha256'],receipt['verified_epoch'])
+                prior = seen.execute('SELECT intent,epoch FROM batches WHERE id=?',(native,)).fetchone()
+                if prior is not None:
+                    if prior != binding:
+                        fail('inherited admission identity/epoch conflicts')
+                    continue
+                intent_raw = document(store.repo.dump(native,'batch.json',max_bytes=limits.document_bytes),limits)
+                intent = strict_json_loads(intent_raw)
+                if (canonical_bytes(intent) != intent_raw or digest(intent_raw) != binding[0]
+                        or intent.get('contract_version') != 'LatticeRepositoryBatch/1.0'
+                        or intent.get('repository_id') != store.repo.repository_id or intent.get('purpose') != 'data'):
+                    fail('inherited native batch intent differs')
+                if store.db.execute('SELECT count(*) FROM locations WHERE snapshot=?',(native,)).fetchone()[0] != len(intent['files']):
+                    fail('inherited catalog/native admission membership differs')
+                for member, item in intent['files'].items():
+                    observed = store.db.execute('SELECT digest,size,verified FROM locations WHERE snapshot=? AND member=?',(native,member)).fetchone()
+                    if observed != (item['sha256'],item['byte_count'],binding[1]):
+                        fail('inherited catalog/native member binding differs')
+                seen.execute('INSERT INTO batches VALUES(?,?,?)',(native,*binding))
+            current = cached['parent']
+        semantic = body.get('semantic_qualification')
+        if not semantic or semantic.get('contract_version') != 'LatticeRepositorySemantics/1.0':
+            fail('inherited baseline lacks independent semantic qualification')
+        unsigned = {**body,'semantic_qualification':None}
+        if semantic['validation_binding']['checkpoint_sha256'] != digest(canonical_bytes(unsigned)):
+            fail('inherited semantic qualification checkpoint binding differs')
+        verify_namespace(store,body)
+    return body
+
+
+def verify_snapshot_v5(root: Path, *, limits: ValidationLimits = ValidationLimits(), spool_directory: Path | None = None, inherited_cas=None, repository_baseline=None) -> dict:
     """Validate a frozen Backup/5 capture; return ordinary data, never an attestation.
 
     No source writes (including SQLite sidecars). The plain database must be a
@@ -1028,6 +1098,12 @@ def verify_snapshot_v5(root: Path, *, limits: ValidationLimits = ValidationLimit
     access. Legacy Backup/1–4 entrypoints are untouched. HistoricalRestore/1.0
     inheritance is validated from admitted events and retained CAS; acceptance
     files remain diagnostic interval observations for capture claims.
+
+    A sparse repository consumer may supply externally qualified inherited CAS
+    membership (path -> digest, length, mode) and (Checkpoints, exact root).
+    The verifier independently binds every certificate to that qualified root.
+    It cannot qualify mutable files or replace bytes needed for interpretation.
+    Opaque inherited payload retains its prior verification age, not a new read.
     """
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
@@ -1092,6 +1168,44 @@ def verify_snapshot_v5(root: Path, *, limits: ValidationLimits = ValidationLimit
                         else:
                             fail('snapshot symlink/unsupported object')
                 spool.execute('DELETE FROM queue WHERE id=?', (item[0],))
+            if inherited_cas is not None:
+                if repository_baseline is None:
+                    fail('independent repository baseline required for inherited CAS')
+                store, native_root = repository_baseline
+                baseline = verified_repository_baseline(store,native_root,limits=limits)
+                semantic = baseline.get('semantic_qualification')
+                if not semantic or semantic.get('contract_version') != 'LatticeRepositorySemantics/1.0':
+                    fail('inherited baseline lacks independent semantic qualification')
+                metadata = {}
+                for name in ('snapshot.json', 'inventory.jsonl'):
+                    entry = store.lookup(baseline['namespace'], name)
+                    if entry is None:
+                        fail('inherited baseline metadata missing')
+                    path = store.repo.dump(entry['snapshot'],entry['member'],max_bytes=entry['byte_count']+1)
+                    if file_identity(path) != (entry['sha256'],entry['byte_count']):
+                        fail('inherited baseline metadata identity differs')
+                    metadata[name] = path
+                baseline_raw = document(metadata['snapshot.json'],limits)
+                if digest(baseline_raw) != semantic['source_conclusion']['manifest_sha256']:
+                    fail('inherited baseline semantic manifest differs')
+                baseline_manifest = strict_json_loads(baseline_raw)
+                spool.execute('CREATE TABLE inherited(path TEXT PRIMARY KEY,sha TEXT,size INTEGER,mode INTEGER)')
+                for row in stream_rows(root,'inventory.jsonl',baseline_manifest['inventory'],limits,source_path=metadata['inventory.jsonl']):
+                    spool.execute('INSERT INTO inherited VALUES(?,?,?,?)',(row['path'],row['sha256'],row['byte_count'],row['mode']))
+                for name, (h, size, mode) in inherited_cas.items():
+                    parts = path_name(name, limits).split('/')
+                    if (len(parts) != 3 or parts[0] != 'blobs' or not SHA.fullmatch(parts[2])
+                            or parts[1] != parts[2][:2] or h != parts[2] or type(size) is not int or size < 0
+                            or type(mode) is not int or not 0 <= mode <= 0o7777):
+                        fail('invalid inherited immutable CAS membership')
+                    entry = store.lookup(baseline['namespace'],name)
+                    bound = spool.execute('SELECT sha,size,mode FROM inherited WHERE path=?',(name,)).fetchone()
+                    if bound != (h,size,mode) or entry is None or (entry['sha256'],entry['byte_count']) != (h,size):
+                        fail('inherited CAS certificate differs from independent baseline')
+                    observed = spool.execute('SELECT sha,size,mode FROM files WHERE path=?', (name,)).fetchone()
+                    if observed is not None and observed != (h, size, mode):
+                        fail('local/inherited CAS identity differs')
+                    spool.execute('INSERT OR IGNORE INTO files VALUES(?,?,?,?)', (name,h,size,mode))
             for item in stream_rows(root,'inventory.jsonl',manifest['inventory'],limits):
                 if set(item) != {'path','sha256','byte_count','mode'} or not isinstance(item['sha256'],str) or not SHA.fullmatch(item['sha256']) or type(item['byte_count']) is not int or item['byte_count'] < 0 or type(item['mode']) is not int or not 0 <= item['mode'] <= 0o7777:
                     fail('inventory row malformed')
