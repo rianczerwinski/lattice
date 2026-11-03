@@ -83,18 +83,14 @@ def test_preparation_deadline_ownership(request, monkeypatch, route, boundary):
     monkeypatch.setattr(install, 'verify_live_service', healthy)
     if boundary in ('preparation', 'outcome'):
         if route == 'restricted' and boundary == 'preparation':
-            # Capture expiry keeps the unfinished local preparation. Its nested
-            # recovery inherits the same exhausted budget; neither may write.
-            with pytest.raises(BaseExceptionGroup) as refused:
+            # Capture expiry reopens the unchanged predecessor with a fresh,
+            # bounded recovery allowance, then reports the original refusal.
+            with pytest.raises((SnapshotResourceRefusal, PreparationDeferred), match='deadline'):
                 install.perform_upgrade(target, rollback_snapshot=None, verify_candidate=verify,
                                         before_cutover=before_cutover)
-            assert len(refused.value.exceptions) == 2
-            for error in refused.value.exceptions:
-                assert isinstance(error, (SnapshotResourceRefusal, PreparationDeferred))
-                assert 'deadline' in str(error)
-            retained = install.read_maintenance_record()
-            assert retained['phase'] == 'local-preparing'
-            assert not (Path(retained['local_rollback'])/'canonical-command.json').exists()
+            assert install.read_maintenance_record() is None
+            home = next((store.config.data_root/'acceptance/local-upgrades').iterdir())
+            assert not (home/'canonical-command.json').exists()
             assert rows(store) == before_rows
             with closing(sqlite3.connect(store.config.database)) as db:
                 assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 16

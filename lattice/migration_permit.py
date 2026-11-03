@@ -61,13 +61,15 @@ def current_preparation_limits():
 
 
 @contextmanager
-def preparation_scope(limits):
+def preparation_scope(limits, *, independent=False):
     if not isinstance(limits, PreparationLimits):
         raise ValueError('expected validated PreparationLimits')
     from .snapshot_index import JobResources, current_resources, SnapshotResourceRefusal
     previous = current_resources()
     deadline = time.monotonic() + limits.seconds
-    if previous is not None and previous.deadline is not None:
+    # Recovery has its own bounded work even when preparation exhausted its
+    # allowance. Ordinary nested preparation still shares its parent's deadline.
+    if not independent and previous is not None and previous.deadline is not None:
         deadline = min(deadline, previous.deadline)
     temporary = tempfile.TemporaryDirectory(prefix="lattice-preparation-")
     job = JobResources(directory=temporary.name, max_spool_bytes=limits.spool_bytes, deadline=deadline)

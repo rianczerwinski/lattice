@@ -2051,7 +2051,7 @@ def installer_maintenance_client():
     return LatticeClient(service.loopback_url, ensure_cli_token(config.operator_token), f"127.0.0.1:{service.port}")
 
 
-def recover_maintenance(*, preparation_limits=None) -> bool:
+def recover_maintenance(*, preparation_limits=None, local_preparation_identity=None) -> bool:
     from lattice.migration_permit import PreparationLimits, preparation_scope
     record = read_maintenance_record()
     retained = record.get('preparation') if record else None
@@ -2060,11 +2060,13 @@ def recover_maintenance(*, preparation_limits=None) -> bool:
         raise MaintenanceRecoveryRefused('retained preparation identity differs')
     if preparation_limits is not None and preparation_limits != accepted and record is not None:
         raise MaintenanceRecoveryRefused('explicit preparation limits differ from retained recovery input')
-    with preparation_scope(accepted):
-        return _recover_maintenance()
+    # Recovery owns a fresh allowance with the exact retained limits, rather
+    # than inheriting the failed operation's exhausted deadline or spool charge.
+    with preparation_scope(accepted, independent=True):
+        return _recover_maintenance(local_preparation_identity=local_preparation_identity)
 
 
-def _recover_maintenance() -> bool:
+def _recover_maintenance(*, local_preparation_identity=None) -> bool:
     """Consume an interrupted maintenance record. Caller holds `maintenance_lock`.
 
     Returns True when a record was found and resolved. A candidate that answers
@@ -2082,6 +2084,9 @@ def _recover_maintenance() -> bool:
     if phase == 'local-preparing':
         if capture_publication_state() != prior:
             raise MaintenanceRecoveryRefused('local preparation publication controls changed; retained image not consumed')
+        if local_preparation_identity is not None:
+            release_unchanged_local_preparation(record, local_preparation_identity)
+            return True
         # No migration has been dispatched. Ordinary entry rebinds exact inputs
         # and compares current source to the retained image under quiescence.
         print('Local preparation retained for ordinary installer resume; no copy or migration repeated',flush=True)
@@ -2127,6 +2132,50 @@ def _recover_maintenance() -> bool:
     protected_rollback(prior=prior, snapshot=snapshot if phase not in ("stopped", "restored") else None, target=target, started=phase == "launching", baseline_heads=record.get("post_migration_heads"), record=True, exclude_writers=phase not in ("stopped", "restored"))
     print("Interrupted maintenance recovered; prior publication restored", flush=True)
     return True
+
+
+def release_unchanged_local_preparation(record, identity):
+    """Release a failed copy's hold only with its still-live source sentinel.
+
+    No database image is consumed. A fresh operator without that sentinel keeps
+    the existing identical-input resume route; persisted metadata is no grant.
+    """
+    from lattice import LatticeStore
+    from lattice.restricted_upgrade import _schema, admitted_reference
+    from lattice.snapshot_index import job_connect
+    home = Path(record['local_rollback'])
+    prior = decode_publication_state(record['prior'])
+    with candidate_writer_exclusion():
+        with upgrade_quiescence():
+            if record['phase'] != 'local-preparing' or any((home/name).exists() for name in ('canonical-command.json', 'authorized.json')):
+                raise MaintenanceRecoveryRefused('local preparation may have dispatched migration; retained recovery required')
+            identity.assert_unchanged()
+            if capture_publication_state() != prior:
+                raise MaintenanceRecoveryRefused('local preparation publication controls changed; retained recovery required')
+            # Drift proof is not an integrity proof. Independently validate the
+            # untouched predecessor before reopening admissions, without Store
+            # construction, migration, journal-mode changes or restore writes.
+            access = object.__new__(LatticeStore)
+            with closing(job_connect(identity.database.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute('BEGIN')
+                admitted_reference(access, _schema(db))
+                if [row[0] for row in db.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1, 17)):
+                    raise MaintenanceRecoveryRefused('local preparation source migration history differs')
+                if [tuple(row) for row in db.execute('PRAGMA integrity_check')] != [('ok',)]:
+                    raise MaintenanceRecoveryRefused('local preparation source integrity failure')
+                if db.execute('PRAGMA foreign_key_check').fetchone() is not None:
+                    raise MaintenanceRecoveryRefused('local preparation source foreign key failure')
+                access._validate_integrity(db)
+            identity.assert_unchanged()
+        # The admission endpoint must write its release; end SQLite quiescence
+        # first, while retaining exclusion of candidate migration children.
+        if record.get('admission') is not None:
+            AdmissionHandover(installer_maintenance_client(), record).transition('release')
+        if prior.service_loaded and prior.current_target is not None:
+            verify_live_service(prior.current_target.name, installed_runtime_version(prior.current_target), timeout_seconds=60)
+        clear_maintenance_record()
+    print('Failed local preparation released; unchanged prior database and publication retained', flush=True)
 
 
 def migrate_database_for_publication(target: Path, snapshot: Path | None, *, migration_permit=None) -> None:
@@ -3017,12 +3066,13 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
         local.status(i,home,'published',completed=['copy','migration','startup'],remaining=[])
     except BaseException as error:
         local.status(i,home,'failed',error=type(error).__name__+': '+str(error))
-        if identity is not None:
-            identity.close()
         if read_maintenance_record() is not None:
             try:
                 with rollback_section():
-                    recover_maintenance()
+                    from lattice.migration_permit import PreparationDeferred
+                    from lattice.snapshot_index import SnapshotResourceRefusal
+                    recovery_identity = identity if isinstance(error, (PreparationDeferred, SnapshotResourceRefusal, TimeoutError)) else None
+                    recover_maintenance(local_preparation_identity=recovery_identity)
             except BaseException as recovery_error:
                 raise BaseExceptionGroup('restricted upgrade and recovery failed',[error,recovery_error])
         raise
