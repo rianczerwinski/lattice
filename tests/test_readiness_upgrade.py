@@ -92,6 +92,9 @@ def test_busy_upgrade_does_not_restore_or_reload_unrelated_work(tmp_path, monkey
     snapshot = tmp_path / 'rollback'
     snapshot.mkdir()
     (snapshot / 'snapshot.json').write_text('{}')
+    # Supported standalone synthetic image; keep the real early schema gate.
+    from lattice import LatticeConfig, LatticeStore
+    LatticeStore(LatticeConfig(data_root=snapshot, axisvi_root=None))
     monkeypatch.setattr(sys, 'argv', ['readiness_upgrade', '--rollback-snapshot', str(snapshot)])
     with pytest.raises(RuntimeError, match='busy'):
         upgrade.main()

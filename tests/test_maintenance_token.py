@@ -10,6 +10,7 @@ import os
 import select
 import shutil
 import sqlite3
+import sys
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -19,6 +20,19 @@ from lattice import LatticeConfig, LatticeStore
 from lattice.contracts import ProjectCreate
 from ops import install as deployment
 from test_migration_permit import candidate
+
+
+def assert_private_candidate_command(arguments, options, tmp_path):
+    # A venv's executable may symlink to the installed base interpreter. Bind
+    # the invoked venv path and isolated flags, not the symlink's destination.
+    target = tmp_path / "candidate"
+    executable = Path(arguments[0])
+    assert executable == target / ".venv/bin/python", "subprocess escaped synthetic runtime"
+    assert executable.parent.resolve().is_relative_to(tmp_path.resolve()), "subprocess escaped synthetic runtime"
+    assert executable.resolve() == Path(sys._base_executable).resolve(), "unexpected base interpreter"
+    assert (target / ".venv/pyvenv.cfg").is_file(), "missing synthetic venv"
+    assert arguments[1:3] == ["-I", "-B"], "candidate isolation flags missing"
+    assert Path(options["cwd"]).resolve() == target.resolve(), "subprocess escaped synthetic cwd"
 
 
 @pytest.fixture(autouse=True)
@@ -40,8 +54,7 @@ def private_installer_routes(tmp_path, monkeypatch):
         monkeypatch.setattr(deployment, name, path)
     real_run = deployment.run
     def confined_run(arguments, **options):
-        assert Path(arguments[0]).resolve().is_relative_to(tmp_path.resolve()), "subprocess escaped synthetic runtime"
-        assert Path(options["cwd"]).resolve().is_relative_to(tmp_path.resolve()), "subprocess escaped synthetic cwd"
+        assert_private_candidate_command(arguments, options, tmp_path)
         options["env"] = {"HOME": str(root / "home"), "PATH": os.defpath,
                           "AXISVI_ROOT": str(root / "axisvi"), "TMPDIR": str(root / "tmp"),
                           "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
@@ -634,3 +647,20 @@ def test_manifest_watch_accepts_sibling_activity_without_rehash(tmp_path, monkey
         assert path.read_bytes() == original
     finally:
         control.close()
+
+
+@pytest.mark.oracle
+@pytest.mark.parametrize("fault", ["base-path", "other-venv", "outside-cwd", "missing-isolation"])
+def test_private_candidate_guard_rejects_escaped_routes(tmp_path, candidate, fault):
+    arguments = [str(candidate / ".venv/bin/python"), "-I", "-B", "-c", "pass"]
+    options = {"cwd": candidate}
+    if fault == "base-path":
+        arguments[0] = str(Path(sys._base_executable).resolve())
+    elif fault == "other-venv":
+        arguments[0] = str(tmp_path / "other/.venv/bin/python")
+    elif fault == "outside-cwd":
+        options["cwd"] = tmp_path.parent
+    else:
+        arguments.remove("-I")
+    with pytest.raises(AssertionError, match="synthetic runtime|synthetic cwd|isolation flags"):
+        assert_private_candidate_command(arguments, options, tmp_path)

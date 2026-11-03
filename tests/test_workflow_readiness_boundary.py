@@ -51,10 +51,10 @@ def test_candidate_validation_checks_only_shipped_packs(tmp_path, monkeypatch):
     commands = []
 
     def run(command, **kwargs):
-        assert command[:2] == [str(target / ".venv/bin/python"), "-c"]
+        assert command[:4] == [str(target / ".venv/bin/python"), "-I", "-B", "-c"]
         assert kwargs["cwd"] == target
         commands.append(command)
-        exec(command[2], {})
+        exec(command[4], {})
 
     monkeypatch.setattr(deployment, "run", run)
     monkeypatch.setattr(deployment, "verify_candidate_backup", lambda *_args: None)

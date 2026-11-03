@@ -255,6 +255,8 @@ def test_outport_is_the_only_lattice_service_identity(tmp_path) -> None:
 @pytest.mark.contract
 def test_lattice_remains_an_independent_ignored_nested_repository() -> None:
     root = deployment.AXISVI_ROOT
+    if deployment.SOURCE_ROOT != root / "axis/chariots/lattice":
+        pytest.skip("requires the actual AXISVI nested-checkout layout")
     assert not (root / ".gitmodules").exists() or "axis/chariots/lattice" not in (root / ".gitmodules").read_text(encoding="utf-8")
     tracked = subprocess.run(["git", "ls-files", "-s", "--", "axis/chariots/lattice"], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     ignored = subprocess.run(["git", "check-ignore", "-q", "axis/chariots/lattice/README.md"], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -371,7 +373,8 @@ def test_candidate_must_verify_the_exact_prepublication_backup(monkeypatch, tmp_
     with pytest.raises(RuntimeError, match="unsupported"):
         deployment.verify_candidate_backup(target, snapshot)
     assert observed[0][0][0] == str(target / ".venv" / "bin" / "python")
-    assert observed[0][0][3] == str(snapshot)
+    assert observed[0][0][1:4] == ["-I", "-B", "-c"]
+    assert observed[0][0][5] == str(snapshot)
     assert 0 < float(observed[0][0][-1]) <= observed[0][1]["timeout"]
 
 
@@ -1019,6 +1022,8 @@ def test_installer_reexecs_before_application_imports(monkeypatch, tmp_path) -> 
 
 @pytest.mark.regression
 def test_installer_verification_includes_static_cockpit_diagnostics(monkeypatch) -> None:
+    monkeypatch.setattr(deployment, "source_python", lambda: Path(__import__("sys").executable))
+    monkeypatch.setattr(deployment, "git_revision", lambda _root: "fixture-revision")
     calls = []
 
     def fake_run(arguments, *, cwd=deployment.SOURCE_ROOT, env=None, capture=False):
@@ -1059,6 +1064,7 @@ def test_installer_ignores_unrelated_dirty_files_but_rejects_release_input_drift
 
 @pytest.mark.regression
 def test_installer_rejects_revision_change_during_verification(monkeypatch) -> None:
+    monkeypatch.setattr(deployment, "source_python", lambda: Path(__import__("sys").executable))
     revisions = iter(("source-before", "source-after"))
     monkeypatch.setattr(deployment, "git_revision", lambda _root: next(revisions))
     monkeypatch.setattr(deployment, "run", lambda arguments, **kwargs: subprocess.CompletedProcess(arguments, 0, stdout=b""))

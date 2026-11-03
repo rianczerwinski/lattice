@@ -1,5 +1,8 @@
 """Independent file/descriptor and interruption oracles for job resource wiring."""
 import gzip
+from functools import wraps
+import subprocess
+import sys
 import hashlib
 import json
 import os
@@ -33,7 +36,28 @@ def job(tmp_path, **kwargs):
     return JobResources(directory=home, max_spool_bytes=kwargs.pop('max_spool_bytes', 64 * 1024 * 1024), **kwargs)
 
 
+def clean_descriptor_process(check):
+    """Keep pytest capture allocations out of tiny process-wide disk budgets."""
+    @wraps(check)
+    def isolated(tmp_path):
+        bootstrap = (
+            "import runpy,sys; from pathlib import Path; "
+            "source=Path(sys.argv[1]); sys.path.insert(0,str(source.parents[1])); "
+            "namespace=runpy.run_path(str(source)); "
+            "namespace[sys.argv[2]].__wrapped__(Path(sys.argv[3]))"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", bootstrap, __file__, check.__name__, str(tmp_path)],
+            stdin=subprocess.DEVNULL, capture_output=True, close_fds=True, timeout=60,
+        )
+        (tmp_path / "resource-child.stdout").write_bytes(result.stdout)
+        (tmp_path / "resource-child.stderr").write_bytes(result.stderr)
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+    return isolated
+
+
 @pytest.mark.oracle
+@clean_descriptor_process
 def test_nested_spools_share_budget_and_refuse_real_growth(tmp_path):
     resources = job(tmp_path, max_spool_bytes=220 * 1024)
     with resources.activate(), SnapshotIndex() as outer, SnapshotIndex() as inner:
@@ -59,6 +83,7 @@ def test_nested_spools_share_budget_and_refuse_real_growth(tmp_path):
 
 
 @pytest.mark.oracle
+@clean_descriptor_process
 def test_single_statement_page_guard_refuses_before_large_disk_growth(tmp_path):
     resources = job(tmp_path, max_spool_bytes=96 * 1024)
     with resources.activate(), SnapshotIndex() as index:
@@ -70,6 +95,7 @@ def test_single_statement_page_guard_refuses_before_large_disk_growth(tmp_path):
 
 
 @pytest.mark.oracle
+@clean_descriptor_process
 def test_sqlite_sort_spill_is_observed_outside_main_pages(tmp_path):
     resources = job(tmp_path)
     with resources.activate(), SnapshotIndex() as index:
@@ -92,7 +118,7 @@ def test_sqlite_sort_spill_is_observed_outside_main_pages(tmp_path):
                 if fd >= 3 and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
                     observed.append(info)
         assert observed, 'installed SQLite must actually exercise disk spill'
-        expected = sum(s.st_size for s in observed)
+        expected = sum(s.st_size for s in {(s.st_dev, s.st_ino): s for s in observed}.values())
         assert resources.anonymous_bytes == expected > 6 * 1024 * 1024
         main_pages = db.execute('PRAGMA page_count').fetchone()[0] * db.execute('PRAGMA page_size').fetchone()[0]
         assert main_pages < resources.known_bytes + resources.anonymous_bytes
