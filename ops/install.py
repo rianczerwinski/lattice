@@ -1057,6 +1057,120 @@ def qualified_cutover_identity(target: Path, snapshot: Path | None):
     finally:
         identity.close()
 
+def _native_rollback_home() -> Path:
+    # One installed predecessor owns one recovery intent. A successful upgrade
+    # changes the predecessor path; retry never selects a newer backup root.
+    key = hashlib.sha256(str(CURRENT_LINK.resolve(strict=True)).encode()).hexdigest()
+    # Keep recovered payloads and operation spools outside captured content.
+    return DEFAULT_DATA_ROOT / 'backups' / 'native-upgrade-backups' / key
+
+
+def _materialize_native_rollback(response: dict | None, home: Path) -> Path:
+    """Admit an exact worker publication, then reuse the native recovery engine.
+
+    request.json is recovery intent, not qualification or a cutover permit.
+    It precedes native I/O and binds retries to the same returned root, code,
+    installed custody and preparation limits. File-sized checkpoints belong to
+    RepositoryBackups; all ordinary candidate/currentness checks still follow.
+    """
+    import_source_modules()
+    from lattice.backup_repository import KIND, bind
+    from lattice.backup_worker import _input_identity
+    from lattice.canonical import canonical_bytes
+    from lattice.repository_backup import RepositoryBackups
+    from lattice.repository_checkpoint import Checkpoints
+    from lattice.scheduled_settings import resolve
+    from lattice.snapshot_repository import Repository, RepositoryLimits, atomic, document, exact_id
+    from lattice.snapshot_verification import verified_repository_baseline, verify_snapshot_v5
+    from lattice.snapshot_index import check_resources
+    from lattice.migration_permit import current_preparation_limits
+
+    selected = resolve(CURRENT_LINK, data_root=DEFAULT_DATA_ROOT)
+    limits = preparation_validation_limits()
+    binding = {'runtime': str(selected.runtime), 'source': str(DEFAULT_DATA_ROOT.resolve(strict=True)),
+        'source_identity': _input_identity(DEFAULT_DATA_ROOT),
+        'schedule_sha256': exact_sha256(selected.runtime / 'scheduled-backup.json'),
+        'preparation': current_preparation_limits().identity(),
+        'producer_sha256': {str(p.relative_to(SOURCE_ROOT)): exact_sha256(p) for p in
+            [Path(__file__).resolve(), *sorted((SOURCE_ROOT / 'lattice').rglob('*.py')),
+             SOURCE_ROOT / 'pyproject.toml', SOURCE_ROOT / 'uv.lock']}}
+    if home.is_symlink() or home.resolve() != home:
+        raise RuntimeError('native rollback intent home is redirected')
+    home.mkdir(parents=True, mode=0o700, exist_ok=True)
+    request = home / 'request.json'
+    if request.exists() or request.is_symlink():
+        if request.is_symlink():
+            raise RuntimeError('native rollback intent is redirected')
+        retained = document(request)
+        if retained['binding'] != binding:
+            raise RuntimeError('native rollback resume binding changed; retained root requires explicit inspection')
+        response = retained['response']
+    elif response is None:
+        raise RuntimeError('native rollback resume intent missing')
+    publication = response.get('publication')
+    job = response.get('job_id')
+    if (response.get('state') != 'complete' or not isinstance(publication, dict)
+            or not isinstance(job, str) or re.fullmatch(r'[0-9a-f]{32}', job) is None
+            or publication.get('job_id') != job):
+        raise RuntimeError('native backup did not return an exact completed publication')
+    snapshot = exact_id(publication.get('repository_snapshot'))
+    if response.get('snapshot') != 'restic:' + snapshot or publication.get('path') != response['snapshot']:
+        raise RuntimeError('native backup locator and publication differ')
+    backend = publication.get('backend')
+    if not isinstance(backend, dict) or backend.get('kind') != KIND:
+        raise RuntimeError('native backup has no repository custody binding')
+    # Installed committed settings supply custody. The returned baseline is
+    # historical request identity, never permission to consult selected/latest.
+    bound = bind(selected.operator.get('backend'), DEFAULT_DATA_ROOT, retained=backend)
+    if bound != backend:
+        raise RuntimeError('native backup differs from installed repository settings')
+    if not request.exists():
+        atomic(request, {'contract_version': 'LatticeInstallerNativeRollback/1.0',
+            'binding': binding, 'response': response})
+    atomic(home / 'status.json', {'phase': 'validating-native-authority', 'snapshot': snapshot, 'job_id': job})
+    check_resources()
+    repo = Repository(backend['repository'], backend['kit'], backend['control'],
+        limits=RepositoryLimits(**backend['limits']), cancel=lambda: (check_resources() or False))
+    with repo.operation(), closing(Checkpoints(repo, catalog_bytes=current_preparation_limits().spool_bytes)) as store:
+        body = verified_repository_baseline(store, snapshot, limits=limits)
+        semantic = body['semantic_qualification']['source_conclusion']
+        independent = publication.get('independent_validation', {})
+        proof = independent.get('result')
+        digest = hashlib.sha256(canonical_bytes(body)).hexdigest()
+        if (body.get('job') != job or body.get('parent') != backend['baseline']
+                or publication.get('checkpoint_sha256') != digest
+                or independent.get('native_checkpoint_sha256') != digest
+                or publication.get('namespace') != body['namespace']
+                or proof != semantic or semantic.get('capture_verified') is not True
+                or publication.get('manifest_sha256') != semantic.get('manifest_sha256')
+                or response.get('artifact_id') != semantic.get('snapshot_artifact_id')
+                or publication.get('artifact_id') != response['artifact_id']
+                or publication.get('source') != binding['source']
+                or publication.get('source_identity') != binding['source_identity']
+                or publication.get('database', {}).get('sha256') != semantic.get('database_sha256')):
+            raise RuntimeError('native backup publication and independent authority differ')
+        destination = home / 'snapshot'
+        atomic(home / 'status.json', {'phase': 'materializing', 'snapshot': snapshot, 'job_id': job,
+            'operation': str(home / '.snapshot.repository-restore')})
+        raw = RepositoryBackups(store, validation_limits=limits).materialize(snapshot, destination)
+    # Independent consumer validation reads actual recovered bytes. A producer
+    # success or mutable catalog alone cannot grant installer rollback authority.
+    conclusion = verify_snapshot_v5(destination, limits=limits)
+    manifest = document(destination / 'snapshot.json')
+    if (raw.get('raw_backup_verified') is not True or raw.get('snapshot') != snapshot
+            or conclusion != raw.get('conclusion')
+            or conclusion['manifest_sha256'] != semantic['manifest_sha256']
+            or conclusion['snapshot_artifact_id'] != response['artifact_id']
+            or manifest['generation_binding']['source'] != binding['source']
+            or manifest['generation_binding']['source_identity'] != [x for pair in binding['source_identity'] for x in pair]):
+        raise RuntimeError('native materialized rollback bytes differ from admitted publication')
+    check_resources()
+    atomic(home / 'result.json', {'snapshot': snapshot, 'job_id': job, 'path': str(destination),
+        'conclusion': conclusion, 'materialization': raw})
+    atomic(home / 'status.json', {'phase': 'complete', 'snapshot': snapshot, 'job_id': job, 'path': str(destination)})
+    return destination
+
+
 def backup_before_upgrade() -> Path | None:
     def source_backup(reason: str) -> Path | None:
         import_source_modules()
@@ -1072,6 +1186,9 @@ def backup_before_upgrade() -> Path | None:
 
     current_cli = CURRENT_LINK / ".venv" / "bin" / "lattice"
     if current_cli.is_file():
+        home = _native_rollback_home()
+        if (home / "request.json").exists() or (home / "request.json").is_symlink():
+            return _materialize_native_rollback(None, home)
         try:
             result = run([str(current_cli), "backup", "--reason", "pre-runtime-upgrade", "--json"], capture=True)
         except RuntimeError as error:
@@ -1080,10 +1197,17 @@ def backup_before_upgrade() -> Path | None:
             detail = str(error)
             if "canonical JSON exceeds" not in detail or "structural nodes" not in detail:
                 raise
+            if (CURRENT_LINK / 'scheduled-backup.json').exists():
+                import_source_modules()
+                from lattice.scheduled_settings import resolve
+                if resolve(CURRENT_LINK, data_root=DEFAULT_DATA_ROOT).operator.get('backend', {}).get('kind') == 'restic-online-v1':
+                    raise  # Native failure never authorizes a legacy full capture.
             return source_backup("pre-runtime-upgrade")
         response = json.loads(result.stdout)
         if not isinstance(response, dict) or not isinstance(response.get("snapshot"), str):
             raise RuntimeError("installed backup command did not return a snapshot path")
+        if response["snapshot"].startswith("restic:"):
+            return _materialize_native_rollback(response, home)
         snapshot = Path(response["snapshot"]).resolve(strict=True)
         if (CURRENT_LINK / 'scheduled-backup.json').exists() or {'state', 'publication', 'job_id'} & response.keys():
             import_source_modules()
