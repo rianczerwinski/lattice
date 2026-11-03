@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import stat
 import resource
+import re
 import sqlite3
 import sys
 import time
@@ -68,6 +69,64 @@ def publish_materialization(stage, destination):
 def path_key(name):
     checked_path(name, DEFAULT_LIMITS)
     return hashlib.sha256(name.encode()).hexdigest()
+
+
+def materialization_producer_binding():
+    """Bind source inputs or actual installed bytes, never source-file stand-ins.
+
+    Source operations retain their checkout/lockfile identity. Wheels have no
+    checkout neighbors: use the installer's cache-free application inventory
+    and rehash installed distribution files instead of trusting RECORD hashes
+    or version strings. Bind the whole environment, like runtime.json's frozen
+    package set, so transitive dependencies and optional extras cannot escape
+    the resume fence. An installed environment must be non-editable and have
+    complete distribution inventories; no identity is cached across restores.
+    """
+    from importlib import metadata
+    from .runtime_attestation import tree_inventory
+
+    package = Path(__file__).resolve().parent
+    root = package.parent
+    manifests = [root/'pyproject.toml', root/'uv.lock']
+    if any(path.exists() for path in manifests):
+        # A partial source input set must refuse, not become an installed bind.
+        return {str(path.relative_to(root)):identity(path)[0] for path in
+                sorted(package.rglob('*.py')) + manifests}
+    application = metadata.distribution('lattice')
+    if Path(application.locate_file('lattice')).resolve() != package:
+        raise OSError('materializer distribution does not own imported package')
+    binding = {'installed/lattice/'+str(item['path']):item['sha256']
+               for item in tree_inventory(package)}
+    binding['installed/python'] = sha(canonical_bytes({
+        'version':sys.version, 'implementation':sys.implementation.name,
+        'executable_sha256':identity(Path(sys.executable).resolve())[0],
+        'sqlite_version':sqlite3.sqlite_version}))
+    seen = set()
+    for distribution in metadata.distributions():
+        name = distribution.metadata['Name']
+        if not name or not distribution.version:
+            raise OSError('materializer dependency identity missing')
+        name = re.sub(r'[-_.]+', '-', name).lower()
+        if name in seen:
+            raise OSError('ambiguous materializer dependency: '+name)
+        seen.add(name)
+        direct = distribution.read_text('direct_url.json')
+        if direct and strict_json_loads(direct).get('dir_info',{}).get('editable'):
+            raise OSError('editable materializer dependency: '+name)
+        files = distribution.files
+        if not files:
+            raise OSError('materializer dependency inventory missing: '+name)
+        inventory = []
+        for path in sorted(files):
+            if '__pycache__' in path.parts or path.suffix == '.pyc':
+                continue
+            digest, size = identity(distribution.locate_file(path))
+            inventory.append({'path':str(path),'sha256':digest,'byte_count':size})
+        if not inventory:
+            raise OSError('materializer dependency inventory empty: '+name)
+        binding['installed/distribution/'+name] = sha(canonical_bytes({
+            'name':name,'version':distribution.version,'files':inventory}))
+    return binding
 
 
 def batch_reference(receipt):
@@ -551,8 +610,7 @@ class Checkpoints:
                     'layout_sha256':h.hexdigest(), 'configuration':configuration,
                     'limits':vars(self.repo.limits), 'catalog_bytes':self.catalog_bytes,
                     'scrub_metadata_records':self.scrub_metadata_records,
-                    'producer_sha256':{str(path.relative_to(Path(__file__).parent.parent)):identity(path)[0] for path in
-                        sorted(Path(__file__).parent.rglob('*.py')) + [Path(__file__).parent.parent/'pyproject.toml',Path(__file__).parent.parent/'uv.lock']},
+                    'producer_sha256':materialization_producer_binding(),
                     'recovery_kit':self.repo.settings}
                 request = home / 'request.json'
                 stage = home / 'payload'
