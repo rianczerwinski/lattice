@@ -1020,12 +1020,13 @@ def capture_clock(capture: dict) -> dict:
                          else 'legacy local timestamp; epoch/timezone unknown'}
 
 
-def verified_repository_baseline(store, snapshot, *, limits: ValidationLimits = ValidationLimits()):
+def verified_repository_baseline(store, snapshot, *, limits: ValidationLimits = ValidationLimits(), recovery=False):
     """Bind inheritance to native roots/intents, never catalog-only assertions.
 
     Read metadata, not old opaque payload. Native qualified roots retain the
     original readback epochs; a catalog cannot grant or refresh that authority.
     Existing namespace verification owns health, availability and trie checks.
+    Recovery may retain health warnings; new inheritance remains fail-closed.
     """
     from .repository_verification import verify_namespace
     from .snapshot_repository import exact_id
@@ -1086,7 +1087,7 @@ def verified_repository_baseline(store, snapshot, *, limits: ValidationLimits = 
         unsigned = {**body,'semantic_qualification':None}
         if semantic['validation_binding']['checkpoint_sha256'] != digest(canonical_bytes(unsigned)):
             fail('inherited semantic qualification checkpoint binding differs')
-        verify_namespace(store,body)
+        verify_namespace(store,body,recovery=recovery)
     return body
 
 

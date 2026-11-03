@@ -412,18 +412,60 @@ def command_backup_legacy(args: argparse.Namespace) -> int:
 def command_restore(args: argparse.Namespace) -> int:
     config = LatticeConfig.from_environment()
     destination = Path(args.to).expanduser()
-    from .backup_recovery import settings, limits as recovery_limits, discover
+    from .backup_recovery import settings, limits as recovery_limits, discover, repository_store, native_candidate, retained_native_reference
     operator = None
     runtime = Path(args.runtime) if args.runtime else None
-    if args.operator_config or runtime is not None or not args.snapshot:
+    if args.operator_config or runtime is not None or (not args.snapshot and not args.repository) or (args.snapshot and args.snapshot.startswith('restic:') and not args.repository):
         operator = settings(data_root=config.data_root, runtime=runtime, operator_config=args.operator_config, bind_source=not bool(args.snapshot))
     inventory_limits, limits = recovery_limits(operator)
     selected = None
-    if args.snapshot:
-        snapshot = Path(args.snapshot).expanduser()
+    native_reference = bool(args.snapshot and args.snapshot.startswith('restic:'))
+    raw = Path(args.raw_to).expanduser() if args.raw_to else destination.with_name('.' + destination.name + '.repository-raw')
+    raw = raw.absolute()
+    destination = destination.absolute()
+    if native_reference or not args.snapshot or any((args.repository, args.recovery_kit, args.recovery_control)):
+        with repository_store(source=config.data_root, operator=operator, repository=args.repository,
+                              kit=args.recovery_kit, control=args.recovery_control) as store:
+            retained = retained_native_reference(raw)
+            if args.snapshot:
+                if not native_reference:
+                    raise ValueError('repository controls require a restic: recovery reference')
+                if retained is not None and args.snapshot != retained:
+                    raise OSError('restore resume binding differs: explicit recovery point conflicts')
+                reference = args.snapshot
+            elif retained is not None:
+                reference = retained
+            else:
+                selected = discover(source=config.data_root, backups=config.backups,
+                                    operator=operator or {'control_root':str(config.backups.parent)}, store=store)
+                reference = selected['path']
+            if reference.startswith('restic:'):
+                if store is None:
+                    raise ValueError('native recovery requires repository custody and a separately retained kit')
+                from .repository_backup import RepositoryBackups
+                from .snapshot_repository import document
+                selected = native_candidate(store, reference.removeprefix('restic:'), operator=operator)
+                if raw == destination or raw.is_relative_to(destination) or destination.is_relative_to(raw):
+                    raise ValueError('raw and detached destinations must be separate')
+                for target in (raw, destination):
+                    for custody in (store.repo.path, store.repo.kit, store.repo.control):
+                        if target == custody or target.is_relative_to(custody) or custody.is_relative_to(target):
+                            raise ValueError('restore destinations must be separate from repository custody')
+                result = RepositoryBackups(store, validation_limits=limits).restore(selected['repository_snapshot'], raw, destination)
+                operation = raw.with_name('.' + raw.name + '.repository-restore')
+                _emit({'destination':str(destination.resolve()), 'source_snapshot':reference,
+                       'backend':selected['backend'], 'artifact_id':selected['artifact_id'],
+                       'recovery_boundary':selected, 'raw_destination':str(raw),
+                       'materialization':document(operation/'status.json'),
+                       'validation':result['conclusion'], 'repository_integrity':result['repository_integrity'],
+                       'lattice_detachment_verified':result['lattice_detachment_verified'],
+                       'continuation_policy':'detached-history-explicit-continuation-only'}, as_json=args.json)
+                return 0
+            snapshot = Path(reference)
     else:
-        selected = discover(source=config.data_root, backups=config.backups, operator=operator)
-        snapshot = Path(selected['path'])
+        snapshot = Path(args.snapshot).expanduser()
+    if args.raw_to:
+        raise ValueError('--raw-to requires a native repository recovery point')
     header = verify_snapshot(snapshot, materialize_inventory=False, limits=inventory_limits)
     online = header.get("contract_version") == "LatticeBackup/5.0"
     if online:
@@ -448,7 +490,7 @@ def command_restore(args: argparse.Namespace) -> int:
         if manifest.get("state_digest") is not None and report["state_digest"] != manifest["state_digest"]:
             raise OSError("restored Lattice state does not match its snapshot")
         result = {"state_digest": report["state_digest"]}
-    _emit({"destination": str(destination.resolve()), "source_snapshot": str(snapshot.resolve()), "artifact_id": manifest["generated_object"]["artifact_id"], **result, 'recovery_boundary': selected}, as_json=args.json)
+    _emit({"destination": str(destination.resolve()), "source_snapshot": str(snapshot.resolve()), "backend": "filesystem", "artifact_id": manifest["generated_object"]["artifact_id"], **result, 'recovery_boundary': selected}, as_json=args.json)
     return 0
 
 
@@ -699,10 +741,14 @@ def parser() -> argparse.ArgumentParser:
     legacy.set_defaults(handler=command_backup_legacy)
 
     restore = subparsers.add_parser("restore", help="restore a verified snapshot into a new directory")
-    restore.add_argument("snapshot", nargs="?", help="snapshot directory; defaults to the newest canonical backup")
+    restore.add_argument("snapshot", nargs="?", help="snapshot directory or restic:ROOT_ID; defaults to the newest verified recovery boundary")
     restore.add_argument("--to", required=True, help="new, nonexistent destination directory")
     restore.add_argument("--runtime", help="installed runtime supplying recovery settings")
     restore.add_argument("--operator-config", help="explicit operator configuration supplying recovery verifier limits")
+    restore.add_argument("--repository", help="native repository path; supply with recovery kit/control")
+    restore.add_argument("--recovery-kit", help="separately retained native recovery kit")
+    restore.add_argument("--recovery-control", help="rebuildable native control directory; may be fresh")
+    restore.add_argument("--raw-to", help="retained raw materialization destination; retry the same command to resume")
     restore.add_argument("--json", action="store_true")
     restore.set_defaults(handler=command_restore)
 

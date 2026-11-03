@@ -1,6 +1,7 @@
 """Source-bound recovery selection; live-source applicability is a separate claim."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -45,14 +46,133 @@ def candidate(path, *, source, operator=None):
     return {'path': str(path.resolve()), 'artifact_id': manifest['generated_object']['artifact_id'], **clock}
 
 
-def discover(*, source, backups, operator):
+@contextmanager
+def repository_store(*, source, operator=None, repository=None, kit=None, control=None):
+    """Open configured custody, or an explicitly supplied separately retained kit.
+
+    Control is rebuildable and may be fresh; repository and kit must exist.
+    Never use backup-production binding, which requires the original catalog.
+    """
+    from .backup_repository import KIND, LEGACY
+    from .repository_checkpoint import Checkpoints
+    from .snapshot_repository import Repository, RepositoryLimits
+    backend = operator.get('backend', LEGACY) if operator else LEGACY
+    if not isinstance(backend, dict) or backend.get('kind') not in {KIND, LEGACY['kind']}:
+        raise ValueError('unsupported recovery backend')
+    explicit = (repository, kit, control)
+    if any(value is not None for value in explicit):
+        if not all(value is not None for value in explicit):
+            raise ValueError('repository, recovery kit and recovery control must be supplied together')
+        backend = {**backend, 'kind':KIND, 'repository':repository, 'kit':kit, 'control':control}
+    if backend['kind'] == LEGACY['kind']:
+        if backend != LEGACY:
+            raise ValueError('unsupported recovery backend fields')
+        yield None
+        return
+    if set(backend) - {'kind','repository','kit','control','limits'}:
+        raise ValueError('unsupported recovery backend fields')
+    paths = [Path(backend[name]).expanduser().absolute() for name in ('repository','kit','control')]
+    for path in paths:
+        if path.resolve() != path or path == source.resolve() or path.is_relative_to(source.resolve()) or source.resolve().is_relative_to(path):
+            raise ValueError('unredirected recovery custody separate from source required')
+    if any(a == b or a.is_relative_to(b) or b.is_relative_to(a) for i,a in enumerate(paths) for b in paths[i+1:]):
+        raise ValueError('repository, kit and control must be separate')
+    for path in paths[:2]:
+        if not path.is_dir():
+            raise OSError('recovery custody unavailable: ' + str(path))
+    store = Checkpoints(Repository(*paths, limits=RepositoryLimits(**backend.get('limits', {}))))
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+def native_candidate(store, snapshot, *, source=None, operator=None):
+    """Verify native metadata and original semantic authority without payload scan."""
+    from .canonical import strict_json_loads
+    from .snapshot_repository import identity
+    from .snapshot_verification import verified_repository_baseline
+    _, validation = limits(operator)
+    body = verified_repository_baseline(store, snapshot, limits=validation, recovery=True)
+    entry = store.lookup(body['namespace'], 'snapshot.json')
+    if entry is None or entry['byte_count'] > validation.document_bytes:
+        raise OSError('native recovery manifest missing or exceeds limit')
+    raw = store.repo.dump(entry['snapshot'], entry['member'], max_bytes=validation.document_bytes)
+    if identity(raw) != (entry['sha256'], entry['byte_count']):
+        raise OSError('native recovery manifest bytes differ')
+    manifest = strict_json_loads(raw.read_bytes())
+    semantic = body['semantic_qualification']['source_conclusion']
+    if (manifest.get('contract_version') != 'LatticeBackup/5.0'
+            or semantic.get('capture_verified') is not True
+            or semantic['manifest_sha256'] != entry['sha256']
+            or semantic['snapshot_artifact_id'] != manifest['generated_object']['artifact_id']):
+        raise OSError('native recovery semantic manifest binding differs')
+    if source is not None and manifest['generation_binding']['source'] != str(source.resolve()):
+        raise ValueError('snapshot source differs: restic:' + snapshot)
+    return {'path':'restic:' + snapshot, 'backend':'restic-online-v1',
+            'repository_id':store.repo.repository_id, 'repository_snapshot':snapshot,
+            'artifact_id':manifest['generated_object']['artifact_id'], **capture_clock(manifest['capture'])}
+
+
+
+def retained_native_reference(raw_destination):
+    """Select retained work before discovery; the engine verifies the full bind.
+
+    A canonical request identifies a pending or completed native operation,
+    never evidence of success. Do not infer ownership from payload presence.
+    """
+    from .snapshot_repository import document, exact_id
+    raw = Path(raw_destination).absolute()
+    home = raw.with_name('.' + raw.name + '.repository-restore')
+    if raw.resolve() != raw or home.resolve() != home:
+        raise OSError('redirected restore operation')
+    request = home/'request.json'
+    if request.is_symlink():
+        raise OSError('redirected restore request')
+    if not request.exists():
+        return None
+    retained = document(request)
+    binding = retained.get('binding') if isinstance(retained, dict) else None
+    if (not isinstance(binding, dict)
+            or binding.get('contract_version') != 'LatticeRepositoryMaterialization/1.0'
+            or binding.get('destination') != str(raw) or binding.get('operation') != str(home)):
+        raise OSError('restore resume binding differs')
+    return 'restic:' + exact_id(binding.get('snapshot'))
+
+
+def native_candidates(store, *, source, operator):
+    # Native batches share the data tag. Read only their bounded admission
+    # metadata to distinguish roots; native upload order is not recovery order.
+    from .snapshot_repository import document, exact_id
+    found = []
+    for item in store.repo.snapshots('lattice-purpose:data'):
+        snapshot = exact_id(item['id'])
+        batch = document(store.repo.dump(snapshot, 'batch.json'))
+        if (batch.get('contract_version') != 'LatticeRepositoryBatch/1.0'
+                or batch.get('repository_id') != store.repo.repository_id
+                or batch.get('purpose') != 'data' or not isinstance(batch.get('files'), dict)):
+            raise OSError('native recovery batch metadata differs')
+        root_path = any(Path(path).name == 'checkpoint.json' for path in item['paths'])
+        if root_path != ('checkpoint.json' in batch['files']):
+            raise OSError('native recovery root membership differs')
+        if root_path:
+            if set(batch['files']) != {'checkpoint.json'}:
+                raise OSError('ambiguous native recovery root batch')
+            found.append(native_candidate(store, snapshot, source=source, operator=operator))
+    return found
+
+
+def discover(*, source, backups, operator, store=None):
     """Verify admitted candidates, never substitute an older image after failure.
 
     Hidden work generations are unfinished state, not published candidates. An
     unknown clock cannot establish a newest boundary against another candidate.
     """
+    if store is None and operator.get('backend', {}).get('kind') == 'restic-online-v1':
+        with repository_store(source=source, operator=operator) as opened:
+            return discover(source=source, backups=backups, operator=operator, store=opened)
     roots = {backups.absolute(), (Path(operator['control_root']) / 'generations').absolute()}
-    found = []
+    found = native_candidates(store, source=source, operator=operator) if store is not None else []
     for root in sorted(roots):
         if not root.exists():
             continue
@@ -63,8 +183,6 @@ def discover(*, source, backups, operator):
                 continue
             if path.is_symlink():
                 raise OSError('recovery candidate is redirected: ' + str(path))
-            # Publication is the non-hidden directory rename. A lost manifest
-            # damages that generation; it must not erase it from discovery.
             if path.is_dir():
                 found.append(candidate(path, source=source, operator=operator))
     if not found:
