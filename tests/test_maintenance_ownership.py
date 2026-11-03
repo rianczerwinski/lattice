@@ -67,7 +67,7 @@ def reap_test_children():
     CHILDREN.clear()
 
 HARNESS = textwrap.dedent('''
-    import json, os, signal, sys, time, shutil, shlex
+    import json, os, signal, sys, time, shutil, venv
     from contextlib import closing, contextmanager
     from pathlib import Path
     sys.path.insert(0, str(Path(sys.argv[1]).parent))
@@ -118,14 +118,17 @@ HARNESS = textwrap.dedent('''
     shutil.copytree(Path(sys.argv[1]).parent / "lattice", package, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     if not (target / "lattice").exists():
         (target / "lattice").symlink_to(package, target_is_directory=True)
-    (target / ".venv/bin").mkdir(parents=True, exist_ok=True)
-    interpreter = target / ".venv/bin/python"
-    interpreter.write_text("#!/bin/sh\\nexec " + shlex.quote(sys.executable) + ' "$@"\\n')
-    interpreter.chmod(0o755)
+    # The native import preflight uses -I: give it a real private candidate,
+    # with only dependencies reused from this test interpreter's environment.
+    if not (target / ".venv/pyvenv.cfg").exists():
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(target / ".venv")
+        site = next((target / ".venv/lib").glob("python*/site-packages"))
+        dependencies = [p for p in sys.path if p.endswith("site-packages")]
+        (site / "fixture.pth").write_text(str(target / "package") + "\\n" + "\\n".join(dependencies) + "\\n")
     (target / "runtime.json").write_text(json.dumps({"module_locations":{"lattice":str(target/"package/lattice/__init__.py")},"source_trees":{}}))
-    # This suite's minimal version1 SQL rows exercise OS ownership/cancellation,
-    # not candidate qualification. Real schema/catalog/preservation and the new
-    # public admission path are covered by test_installer_publication.py.
+    # Snapshot qualification and publication permits are outside the ownership
+    # claim. Real schema preflight and candidate import binding remain enabled;
+    # full catalog/preservation/admission are covered by test_installer_publication.py.
     class SyntheticInputs:
         def __init__(self, **_kwargs): pass
         def file(self, _path): pass
@@ -143,7 +146,7 @@ HARNESS = textwrap.dedent('''
         def verify_outcome(self): pass
         def run(self, descriptor):
             # The orphan scenario replaces run with a local shell and needs the
-            # actual inherited writer descriptor, independently of fake SQL.
+            # actual inherited writer descriptor, independently of qualification.
             install.run([str(target/".venv/bin/python")],pass_fds=(descriptor,))
     install.PublicationPermit = SyntheticPermit
     sys.path.insert(0, str(Path(sys.argv[1]).parent / "tests"))
@@ -162,8 +165,8 @@ HARNESS = textwrap.dedent('''
     install.backup_before_upgrade = backup
     install.verify_candidate_backup = lambda *_a: note("verify-backup")
     install.qualify_candidate_migration = lambda *_a: note("qualify")
-    # Empty fake candidate has no .venv; bundled-pack validation is proven
-    # by tests/test_workflow_readiness_boundary.py.
+    # Bundled-pack validation is outside these ownership assertions and is
+    # proven by tests/test_workflow_readiness_boundary.py.
     install.verify_candidate_workflow_packs = lambda *_a: None
     @contextmanager
     def quiescence():
@@ -179,26 +182,28 @@ HARNESS = textwrap.dedent('''
     def identity(_target, _snapshot):
         yield SyntheticIdentity()
     install.qualified_cutover_identity = identity
-    if plan.get("orphan_migration"):
-        # Real migrate_database_for_publication (inherited LOCK_SH descriptor); the
-        # child is a shell that holds the descriptor before any Python runs.
-        real_run = install.run
-        def run_orphan(_arguments, **options):
+    real_run = install.run
+    from ops.installer_rehearsal import IMPORT_PROBE
+    def ownership_command(arguments, **options):
+        if arguments == install.candidate_python(target, "-c", IMPORT_PROBE):
+            note("preflight")
+            if plan.get("preflight_failure"):
+                raise RuntimeError("planted candidate import failure")
+            return real_run(arguments, **options)
+        if plan.get("orphan_migration") and arguments == [str(target / ".venv/bin/python")]:
+            # Keep the real inherited LOCK_SH descriptor in a local shell.
             note("migrate")
             return real_run(["/bin/sh", "-c", "echo $$ > " + str(root / "orphan.pid") + "; exec sleep 60"], pass_fds=options.get("pass_fds", ()))
-        install.run = run_orphan
-    else:
+        raise AssertionError("unexpected subprocess in ownership fixture: " + repr(arguments))
+    install.run = ownership_command
+    if not plan.get("orphan_migration"):
         def migrate(_target, _snapshot, **_kwargs):
             note("migrate"); pause("migrate")
         install.migrate_database_for_publication = migrate
-        def unexpected_command(arguments, **options):
-            raise AssertionError("unexpected subprocess in ownership fixture: " + repr(arguments))
-        install.run = unexpected_command
     install.install_links = lambda _target: note("links")
     def admit():
-        import sqlite3
-        with closing(sqlite3.connect(root / "lattice.sqlite3")) as connection, connection:
-            connection.execute("INSERT INTO events(body) VALUES('admitted after candidate start')")
+        from test_maintenance_ownership import admit_event
+        admit_event(root, "admitted after candidate start")
     def launch(_target):
         note("launch"); set_loaded(install.SERVICE_LABEL, True); set_loaded(install.BACKUP_LABEL, True)
         if plan.get("admit_in_launch"):
@@ -310,10 +315,20 @@ def test_service_is_stopped_only_after_live_snapshot_and_candidate_verification(
     code, err = finish(launch(root))
     assert code == 0, err
     order = names(root)
-    assert order.index("unload") > max(order.index("backup"), order.index("verify-backup"), order.index("qualify"))
+    assert order.index("unload") > max(order.index("preflight"), order.index("backup"), order.index("verify-backup"), order.index("qualify"))
     assert order[order.index("quiescence-enter"):order.index("quiescence-exit") + 1] == ["quiescence-enter", "unload", "unload", "quiescence-exit"]
     assert order[-1] == "done" and record(root) is None
     assert loaded(root) == {SERVICE: True, BACKUP: True}
+
+
+@pytest.mark.oracle
+@pytest.mark.parametrize("orphan_migration", [False, True])
+def test_candidate_import_failure_keeps_prior_services_running(tmp_path, orphan_migration):
+    root = data_root(tmp_path)
+    code, err = finish(launch(root, {"preflight_failure": True, "orphan_migration": orphan_migration}))
+    assert code != 0 and "planted candidate import failure" in err
+    assert names(root) == ["preflight"]
+    assert loaded(root) == {SERVICE: True, BACKUP: True} and record(root) is None
 
 
 @pytest.mark.oracle
@@ -420,22 +435,28 @@ def test_retry_consumes_record_before_capturing_prior_and_stays_cancellable(tmp_
     assert names(root)[-1] == "verify-live" and loaded(root) == {SERVICE: True, BACKUP: True} and record(root) is None
 
 
-def events_table(root: Path) -> None:
-    with closing(sqlite3.connect(root / "lattice.sqlite3")) as connection, connection:
-        connection.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, body TEXT)")
+def ownership_store(root: Path):
+    """Use supported synthetic SQL so the real schema preflight can run."""
+    from lattice.config import LatticeConfig
+    from lattice.store import LatticeStore
+    return LatticeStore(LatticeConfig(data_root=root, axisvi_root=None))
+
+
+def admit_event(root: Path, body: str) -> None:
+    ownership_store(root).record_event(project_id=None, event_type="ownership-fixture-admitted",
+                                      subject_type="fixture", subject_id="ownership", payload={"body": body})
 
 
 @pytest.mark.oracle
 def test_recovery_preserves_candidate_that_admitted_work_after_start(tmp_path):
     root = data_root(tmp_path)
-    events_table(root)
+    ownership_store(root)
     process = launch(root, {"sleep_in": "launch"})
     wait_for(root, ["sleeping", "launch"])
     process.kill()
     process.wait()
     assert record(root)["phase"] == "launching"
-    with closing(sqlite3.connect(root / "lattice.sqlite3")) as connection, connection:
-        connection.execute("INSERT INTO events(body) VALUES('admitted after candidate start')")
+    admit_event(root, "admitted after candidate start")
     reset_log(root)
     code, err = finish(launch(root, {"health": "fail"}, "--recover"))
     assert code != 0 and "admitted work after it started" in err
@@ -447,14 +468,14 @@ def test_recovery_preserves_candidate_that_admitted_work_after_start(tmp_path):
 @pytest.mark.oracle
 def test_in_process_rollback_applies_the_same_admission_guard(tmp_path):
     root = data_root(tmp_path)
-    events_table(root)
+    ownership_store(root)
     code, err = finish(launch(root, {"health": "fail", "admit_in_launch": True}))
     assert code != 0 and "admitted work after it started" in err
     assert "unload" not in names(root)[names(root).index("launch"):] and "restore-database" not in names(root)
     assert loaded(root) == {SERVICE: True, BACKUP: True} and "refusal" in record(root)
     # Control: without admitted work the same failure restores the prior runtime.
     root = data_root(tmp_path / "control")
-    events_table(root)
+    ownership_store(root)
     code, err = finish(launch(root, {"health": "fail"}))
     assert code != 0 and "restore-database" in names(root) and record(root) is None and loaded(root)[SERVICE] is True
 
@@ -592,6 +613,9 @@ def test_readiness_upgrade_holds_the_same_lock_and_lifecycle(tmp_path, monkeypat
     snapshot = root / "backups/snapshot"
     snapshot.mkdir(parents=True)
     (snapshot / "snapshot.json").write_text("{}")
+    # A real standalone synthetic image passes the early schema gate; the
+    # deliberately busy quiescence seam remains the first refused lifecycle step.
+    ownership_store(snapshot)
     monkeypatch.setattr(sys, "argv", ["readiness_upgrade", "--rollback-snapshot", str(snapshot)])
     with pytest.raises(RuntimeError, match="busy"):
         upgrade.main()
@@ -617,12 +641,11 @@ def test_readiness_upgrade_holds_the_same_lock_and_lifecycle(tmp_path, monkeypat
 @pytest.mark.oracle
 def test_recovery_after_prior_restart_never_restores_database_again(tmp_path):
     root = data_root(tmp_path)
-    events_table(root)
+    ownership_store(root)
     process = launch(root, {"health": "fail", "sleep_in": "reload-service"})
     wait_for(root, ["sleeping", "reload-service"])
     assert record(root) is not None
-    with closing(sqlite3.connect(root / "lattice.sqlite3")) as connection, connection:
-        connection.execute("INSERT INTO events(body) VALUES('work served by restored runtime')")
+    admit_event(root, "work served by restored runtime")
     process.kill()
     process.wait()
     reset_log(root)
@@ -630,7 +653,8 @@ def test_recovery_after_prior_restart_never_restores_database_again(tmp_path):
     assert code == 0, err
     assert "restore-database" not in names(root) and "unload" not in names(root)
     with closing(sqlite3.connect(root / "lattice.sqlite3")) as connection, connection:
-        assert connection.execute("SELECT body FROM events").fetchone()[0] == 'work served by restored runtime'
+        payload, = connection.execute("SELECT payload_json FROM events WHERE event_type='ownership-fixture-admitted'").fetchone()
+        assert json.loads(payload)["body"] == "work served by restored runtime"
     assert record(root) is None
 
 
