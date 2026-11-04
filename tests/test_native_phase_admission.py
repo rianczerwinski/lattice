@@ -133,18 +133,21 @@ def test_bridge_checks_final_growth_propagates_native_floor_and_fds(tmp_path, mo
     _, _, _, _, config = native(tmp_path)
     request = {'backend': config['backend'], 'capture_limits': asdict(CaptureLimits(**config['capture_limits'])), 'limits': config['worker_limits']}
     request['backend']['limits'] = asdict(RepositoryLimits())
+    request['job_id'] = 'a'*32
+    request['backend']['repository_id'] = 'b'*64
     attempt = tmp_path/'attempt'; attempt.mkdir(); (attempt/'launch.json').write_text('{"operation_fd":17}')
     free = [40*G]
     monkeypatch.setattr(pressure.shutil, 'disk_usage', lambda _: SimpleNamespace(free=free[0]))
     class Repo:
         def __init__(self, *args, limits, cancel, inherited_fds):
-            self.path = Path(args[0]); self.cancel = cancel
+            self.path = Path(args[0]); self.control = Path(args[2]); self.cancel = cancel
             assert limits.min_free_bytes == 10*G and inherited_fds == (17,18)
             assert cancel() is False
         def operation(self, lease): return nullcontext(lease)
     monkeypatch.setattr(bridge, 'Repository', Repo)
     monkeypatch.setattr(bridge.OperationLease, 'inherited', lambda *a: object())
-    from lattice import repository_checkpoint
+    from lattice import repository_checkpoint, payload_scratch
+    monkeypatch.setattr(payload_scratch, 'PayloadScratch', lambda *a, **k: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(repository_checkpoint, 'Checkpoints', lambda repo: SimpleNamespace(close=lambda: None))
     def capture(*a): free[0] -= 25*G; return {}
     monkeypatch.setattr(bridge, '_capture_owned', capture)

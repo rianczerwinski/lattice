@@ -283,7 +283,8 @@ def _create_repository_capture(checkpoints, job, data_root, *, baseline, reason,
             inherited = _Inherited(checkpoints,baseline,home,validation_limits)
             pointer = home/'capture.json'
             resume = Path(document(pointer)['staging']) if pointer.exists() else None
-            current = _Capture(source,home,resume,limits,row_limits,reason,source_revision)
+            current = _Capture(source,home,resume,limits,row_limits,reason,source_revision,
+                payload_scratch=getattr(checkpoints.repo, 'payload_scratch', None))
             if resume is None:
                 atomic(pointer,{'staging':str(current.staging)})
             current.inheritance,current.validation_limits = inherited,validation_limits

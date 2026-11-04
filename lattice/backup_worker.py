@@ -295,6 +295,10 @@ class BackupWorker:
             if (self.root / 'active.json').exists():
                 prior_id = _read(self.root / 'active.json')['job_id']
                 prior = self.status(prior_id, _owns_lease=True)
+                previous_request = _read(self.home(prior_id) / 'request.json')
+                if owned is not None and previous_request.get('backend', {}).get('repository') == backend['repository']:
+                    from .backup_repository import retire_success
+                    retire_success(previous_request, self.home(prior_id), owned)
                 if prior['state'] not in TERMINAL:
                     raise RuntimeError('previous job needs inspection/exact-generation resume')
                 if consumer is not None and prior['state'] not in {'complete', 'abandoned'}:
@@ -360,6 +364,14 @@ class BackupWorker:
         try:
             if _read(self.root / 'active.json')['job_id'] != job_id:
                 raise RuntimeError('only the active retained job can resume; inspect its publication first')
+            request = _read(home / 'request.json')
+            if request.get('backend', {}).get('kind') == 'restic-online-v1':
+                from .backup_repository import successful_receipt, retire_success
+                from .repository_operation import operation
+                if successful_receipt(request, home) is not None:
+                    with operation(request['backend']['repository']) as completed_lease:
+                        retire_success(request, home, completed_lease)
+                    return
             if self.status(job_id, _owns_lease=True)['state'] in {'complete', 'abandoned'}:
                 raise RuntimeError('complete/abandoned job cannot resume; submit a successor')
             request = _read(home / 'request.json')
@@ -499,6 +511,14 @@ class BackupWorker:
             # for discoverability. Do not invent a child/attempt identity.
             _read(home / 'request.json')
             result = {'state': 'orphaned', 'attempt_id': None, 'status_observation_error': str(error)}
+        request = _read(home / 'request.json')
+        if request.get('backend', {}).get('kind') == 'restic-online-v1':
+            from .backup_repository import successful_receipt
+            success = successful_receipt(request, home)
+            if success is not None:
+                result.update(state='complete', publication=success[1], failure=None)
+                retirement = home / 'payload-retirement.json'
+                result['payload_retirement'] = _read(retirement) if retirement.exists() else {'state': 'pending'}
         launch = None
         if result.get('attempt_id'):
             try:
@@ -941,6 +961,9 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
             promoted = _promote(home.parent, request, receipt)
             state.update(state='complete', publication=receipt, failure=None,
                          publication_scope='current-source' if promoted else 'historical; source changed or newer boundary already retained')
+            if request.get('backend', {}).get('kind') == 'restic-online-v1':
+                from .backup_repository import record_success
+                record_success(request, home, attempt_id)
     except BaseException as error:
         state.update(state='failed', failure=f'{type(error).__name__}: {error}')
         if process is not None and process.poll() is None:
@@ -962,6 +985,16 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
             _atomic(home / 'generation.json', {'path': str(generation) if generation else None})
             _atomic(home / 'status.json', state)
             _atomic(attempt / 'terminal.json', state)
+            if state['state'] == 'complete' and request.get('backend', {}).get('kind') == 'restic-online-v1':
+                from .backup_repository import retire_success
+                from .repository_operation import OperationLease
+                try:
+                    retire_success(request, home, OperationLease.inherited(request['backend']['repository'], launch['operation_fd']))
+                except Exception as error:
+                    # Backup success is durable; cleanup failure remains visible
+                    # and retries under resume/successor operation ownership.
+                    _atomic(home / 'payload-retirement.json', {'state': 'pending',
+                        'error': {'type': type(error).__name__, 'message': str(error)}})
         finally:
             os.close(supervisor_lease)
             os.close(lease)

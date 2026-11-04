@@ -159,6 +159,10 @@ def resume(control_root, job_id, *, lease_fds=()):
     if consumer['configuration']['volume_reservation_required'] and not lease_fds:
         raise ValueError('resume requires a newly admitted live volume reservation')
     controller.resume(job_id, inherited_fds=lease_fds)
+    current = controller.status(job_id)
+    if current['state'] == 'complete':
+        return {'job_id': job_id, 'control_root': str(controller.root), 'state': 'complete',
+                'payload_retirement': current.get('payload_retirement')}
     return {'job_id': job_id, 'control_root': str(controller.root), 'state': 'resuming'}
 
 

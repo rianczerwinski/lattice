@@ -237,6 +237,9 @@ class Repository:
         home = self.control / ('native-' + token)
         home.mkdir(mode=0o700)
         stdout, stderr = home / 'stdout', home / 'stderr'
+        payload = getattr(self, 'payload_scratch', None) if arguments[0] == 'dump' else None
+        if payload is not None:
+            payload.claim(stdout, 'dump')
         limit = output_limit or self.limits.command_output_bytes
         command = [str(self.binary), '--repo', str(self.path), '--password-file', str(self.kit / 'password'), '--no-cache', *arguments]
         atomic(home / 'command.json', {'argv': command, 'cwd': str(cwd) if cwd else None, 'started_epoch': time.time(), 'output_limit': limit})
@@ -250,6 +253,8 @@ class Repository:
         for fd in descriptors:
             os.fstat(fd)
         with stdout.open('xb') as out, stderr.open('xb') as err:
+            if payload is not None:
+                payload.created(stdout)
             process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                        start_new_session=True, pass_fds=descriptors)
             try:
@@ -287,6 +292,8 @@ class Repository:
                 self.command_seconds = getattr(self, 'command_seconds', 0.0) + elapsed
                 atomic(home / 'result.json', {'returncode': process.poll(), 'elapsed_seconds': elapsed,
                                              'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size})
+        if payload is not None:
+            payload.ready(stdout)
         return stdout
 
     def check(self):
@@ -339,7 +346,12 @@ class Repository:
                 raise RepositoryIntegrityError('invalid native batch member')
             exact_id(item['sha256'])
         target = self.control / ('readback-' + uuid.uuid4().hex)
+        payload = getattr(self, 'payload_scratch', None)
+        if payload is not None:
+            payload.claim(target, 'readback')
         target.mkdir(mode=0o700)
+        if payload is not None:
+            payload.created(target)
         self.run(['restore', exact_id(snapshot), '--target', str(target), '--verify', '--quiet'])
         if {p.name for p in target.iterdir()} != set(members) | {'batch.json'}:
             raise RepositoryIntegrityError('native batch membership differs')
@@ -348,6 +360,8 @@ class Repository:
         for name, item in members.items():
             if identity(target / name, self.check) != (item['sha256'], item['byte_count']):
                 raise RepositoryIntegrityError('independent logical admission readback differs')
+        if payload is not None:
+            payload.ready(target)
         return target, manifest
 
     def admit(self, unit, files, *, purpose='data', operation_lease=None):
@@ -392,7 +406,12 @@ class Repository:
             snapshot = exact_id(matches[0]['id'])
         else:
             stage = work / 'stage'
+            payload = getattr(self, 'payload_scratch', None)
+            if payload is not None:
+                payload.claim(stage, 'stage')
             stage.mkdir(mode=0o700, exist_ok=True)
+            if payload is not None:
+                payload.created(stage)
             for name, (source, digest, size) in files.items():
                 target = stage / name
                 def write(outgoing):
@@ -431,6 +450,9 @@ class Repository:
             receipt = document(receipt_path)
             if receipt['snapshot'] != snapshot or receipt['intent_sha256'] != sha(canonical_bytes(intent)):
                 raise OSError('admission receipt binding differs')
+            payload = getattr(self, 'payload_scratch', None)
+            if payload is not None:
+                payload.ready(work / 'stage')
             return receipt
         _, read_manifest = self.read_batch(snapshot)
         if read_manifest != intent:
@@ -440,6 +462,9 @@ class Repository:
                    'snapshot': snapshot, 'intent_sha256': sha(canonical_bytes(intent)), 'files': expected,
                    'verified_epoch': time.time(), 'basis': 'independent logical admission readback; native dedup never waives readback'}
         atomic(receipt_path, receipt)
+        payload = getattr(self, 'payload_scratch', None)
+        if payload is not None:
+            payload.ready(work / 'stage')
         self.metrics['admitted_files'] += len(expected)
         self.metrics['admitted_bytes'] += sum(v['byte_count'] for v in expected.values())
         return receipt

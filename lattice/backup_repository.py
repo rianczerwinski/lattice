@@ -135,10 +135,14 @@ def capture(request, attempt, *, inherited_fds):
     lease = OperationLease.inherited(repo.path, worker._read(attempt / 'launch.json')['operation_fd'])
     store = Checkpoints(repo)
     try:
-        with repo.operation(lease):
+        from .payload_scratch import PayloadScratch
+        with repo.operation(lease), closing(PayloadScratch(repo.path, repo.control,
+                'backup-' + request['job_id'], payload_binding(request), lease)) as payload:
+            repo.payload_scratch = payload
             result = _capture_owned(request, attempt, repo, store, lease)
             pressure.check(force=True)
             result['native_phase_pressure'] = pressure.observation
+            payload.ready(generation(request))
             return result
     finally:
         store.close()
@@ -183,3 +187,72 @@ def verify_receipt(request, receipt):
             or not result.get('repository_verified') or not result.get('lattice_semantics_verified')):
         raise OSError('repository worker publication receipt mismatch')
 
+
+
+def payload_binding(request):
+    from .canonical import canonical_bytes
+    from .snapshot_repository import sha
+    return {'repository_id': request['backend']['repository_id'], 'job_id': request['job_id'],
+            'request_sha256': sha(canonical_bytes(request))}
+
+
+def record_success(request, home, attempt_id):
+    """Commit worker acknowledgment before any payload becomes disposable."""
+    from . import backup_worker as worker
+    attempt = home / 'attempts' / attempt_id
+    receipt = worker._read(attempt / 'result.json')
+    verify_receipt(request, receipt)
+    validation = worker._read(attempt / 'independent-validation.json')
+    if (receipt.get('job_id') != request['job_id'] or validation.get('state') != 'complete'
+            or validation.get('conclusion') != receipt['independent_validation']
+            or receipt['independent_validation']['native_checkpoint_sha256'] != receipt['checkpoint_sha256']):
+        raise OSError('successful native worker qualification differs')
+    success = {'contract_version': 'NativeWorkerSuccess/1.0', 'outcome': 'success',
+        'binding': payload_binding(request), 'request_sha256': worker._digest(home / 'request.json'),
+        'receipt_sha256': worker._digest(attempt / 'result.json'), 'attempt_id': attempt_id,
+        'repository_id': request['backend']['repository_id'], 'snapshot': receipt['repository_snapshot'],
+        'checkpoint_sha256': receipt['checkpoint_sha256']}
+    worker._atomic(home / 'native-success.json', success)
+    return success
+
+
+def successful_receipt(request, home):
+    """Read-only completion authority independent of retired capture payload."""
+    from . import backup_worker as worker
+    path = home / 'native-success.json'
+    if not path.exists():
+        return None
+    success = worker._read(path)
+    attempt = success['attempt_id']
+    if not isinstance(attempt, str) or len(attempt) != 32 or any(c not in '0123456789abcdef' for c in attempt):
+        raise OSError('invalid successful worker attempt')
+    result = home / 'attempts' / attempt / 'result.json'
+    receipt = worker._read(result)
+    verify_receipt(request, receipt)
+    if (success['outcome'] != 'success' or success['binding'] != payload_binding(request)
+            or success['request_sha256'] != worker._digest(home / 'request.json')
+            or success['receipt_sha256'] != worker._digest(result)
+            or success['snapshot'] != receipt['repository_snapshot']
+            or success['checkpoint_sha256'] != receipt['checkpoint_sha256']
+            or success['repository_id'] != request['backend']['repository_id']):
+        raise OSError('durable successful worker receipt differs')
+    return success, receipt
+
+
+def retire_success(request, home, lease):
+    from . import backup_worker as worker
+    from .payload_scratch import PayloadScratch, drain
+    found = successful_receipt(request, home)
+    if found is None:
+        return None  # Awaiting worker acknowledgment; no disposal authority.
+    success, receipt = found
+    backend = request['backend']
+    with closing(PayloadScratch(backend['repository'], backend['control'],
+            'backup-' + request['job_id'], payload_binding(request), lease)) as scratch:
+        scratch.authorize(success)
+    drain(backend['repository'], backend['control'], lease)
+    with closing(PayloadScratch(backend['repository'], backend['control'],
+            'backup-' + request['job_id'], payload_binding(request), lease)) as scratch:
+        result = scratch.status()
+    worker._atomic(home / 'payload-retirement.json', result)
+    return result

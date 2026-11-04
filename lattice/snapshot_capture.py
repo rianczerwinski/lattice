@@ -176,7 +176,7 @@ class Capture:
         os.replace(temporary, target)
         self.payload_bytes += size - previous
 
-    def __init__(self, source, backup, resume, config, rows, reason, revision):
+    def __init__(self, source, backup, resume, config, rows, reason, revision, *, payload_scratch=None):
         self.source, self.backup = source, backup
         self.config, self.rows = config, rows
         self.started = time.monotonic()
@@ -201,7 +201,11 @@ class Capture:
             self.staging = backup / ('.lattice-online-' + token)
             self.work = backup / (self.staging.name + '.work')
             self.work.mkdir(mode=0o700)
+            if payload_scratch is not None:
+                payload_scratch.claim(self.staging, 'capture')
             self.staging.mkdir(mode=0o700)
+            if payload_scratch is not None:
+                payload_scratch.created(self.staging)
             sync_directory(backup)
             fresh = True
         else:

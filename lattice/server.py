@@ -363,6 +363,9 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from .payload_retirement import RetirementLoop
+        retirement = RetirementLoop(config.data_root, store.publication_owners, held=Maintenance(store).held)
+        _app.state.payload_retirement = retirement
         try:
             if await asyncio.to_thread(Maintenance(store).held):
                 recovery['state'] = 'held'
@@ -371,8 +374,10 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
                 supervisor._ensure_recovery_worker()
                 await supervisor.dispatch_pending()
             try:
+                retirement.start()
                 yield
             finally:
+                await retirement.stop()
                 await run_supervisor.shutdown_for_restart()
                 await supervisor.stop()
         finally:
@@ -405,7 +410,8 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     @app.get("/api/v1/maintenance")
     async def maintenance_status():
         result = await asyncio.to_thread(Maintenance(store).status)
-        return {**result, "local_blockers": maintenance_local_blockers(), "startup_recovery": dict(recovery), "store_open_validation": store.open_validation}
+        return {**result, "local_blockers": maintenance_local_blockers(), "startup_recovery": dict(recovery), "store_open_validation": store.open_validation,
+                "payload_retirement": dict(app.state.payload_retirement.status)}
 
     @app.post("/api/v1/maintenance")
     async def maintenance_transition(value: MaintenanceTransitionV1):

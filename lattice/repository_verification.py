@@ -6,6 +6,7 @@ conservatively, including checkpoints that may share native deduplicated packs.
 """
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 import sqlite3
 import time
 import uuid
@@ -275,7 +276,25 @@ class Scrubber:
                 'failed_batches':self.store.db.execute('SELECT count(*) FROM coverage WHERE error IS NOT NULL').fetchone()[0],
                 'basis':'enrolled logical batches; actual check/enrollment order; daily opportunity is not daily coverage'}
 
+    @contextmanager
+    def _payload_scope(self, intent):
+        from .payload_scratch import PayloadScratch
+        previous = getattr(self.repo, 'payload_scratch', None)
+        binding = {'repository_id': self.repo.repository_id, 'check_id': intent['check_id'],
+                   'intent_sha256': sha(canonical_bytes(intent))}
+        with closing(PayloadScratch(self.repo.path, self.repo.control, 'scrub-' + intent['check_id'],
+                binding, self.repo._operation)) as scratch:
+            self.repo.payload_scratch = scratch
+            try:
+                yield scratch
+            finally:
+                self.repo.payload_scratch = previous
+
     def _check(self, intent_native, intent):
+        with self._payload_scope(intent):
+            return self._check_payload(intent_native, intent)
+
+    def _check_payload(self, intent_native, intent):
         """Resolve one previously admitted intent, preserving result on ack loss."""
         native, size = intent['snapshot'], intent['byte_count']
         path = self.repo.control / ('scrub-resolution-'+intent['check_id']+'.json')
@@ -317,7 +336,60 @@ class Scrubber:
         self.store.db.execute('UPDATE coverage SET last_verified=?,checked_bytes=bytes,error=NULL WHERE snapshot=?',(record['verified_epoch'],native))
         self.store.db.commit()
         atomic(self.repo.control/'scrub-status.json',self.status())
+        self._retire_resolution(intent, record, receipt)
         return size
+
+    def _retire_resolution(self, intent, record, receipt, *, max_seconds=10):
+        if (record.get('outcome') != 'success' or record.get('intent_sha256') != sha(canonical_bytes(intent))
+                or receipt['repository_id'] != self.repo.repository_id
+                or receipt['files'] != {'scrub.json': {'sha256': sha(canonical_bytes(record)), 'byte_count': len(canonical_bytes(record))}}):
+            raise OSError('scrub disposal requires exact successful admitted resolution')
+        with self._payload_scope(intent) as scratch:
+            binding = {'repository_id': self.repo.repository_id, 'check_id': intent['check_id'],
+                       'intent_sha256': sha(canonical_bytes(intent))}
+            scratch.authorize({'outcome': 'success', 'binding': binding,
+                'repository_id': self.repo.repository_id, 'snapshot': intent['snapshot'],
+                'request_sha256': sha(canonical_bytes(intent)), 'checkpoint_sha256': sha(canonical_bytes(record)),
+                'receipt_sha256': sha(canonical_bytes(receipt))})
+            # Cleanup failure never rewrites a successful coverage observation.
+            try:
+                result = scratch.retire(max_seconds=max_seconds)
+            except Exception as error:
+                result = {'state': 'pending', 'error': {'type': type(error).__name__, 'message': str(error)}}
+            atomic(self.repo.control / ('scrub-retirement-' + intent['check_id'] + '.json'), result)
+
+    def retire_resolved(self, state=None):
+        """Reconcile acknowledgment/cleanup loss without another target read."""
+        from .payload_scratch import drain
+        deadline = time.monotonic() + 10
+        catalog = self.repo.control / 'payload-scratch.sqlite3'
+        if not catalog.exists():
+            return
+        with closing(sqlite3.connect(catalog)) as db:
+            unacknowledged = {row[0] for row in db.execute("SELECT id FROM scopes WHERE authority IS NULL AND id LIKE 'scrub-%'")}
+        if state is None:
+            # Already admitted local resolution receipts close the narrow crash
+            # gap before authority publication, without another native census.
+            state = {'intents': {}, 'resolved': {}}
+            for scope in unacknowledged:
+                check_id = scope.removeprefix('scrub-')
+                intent_path = self.repo.control / ('scrub-intent-' + check_id + '.json')
+                record_path = self.repo.control / ('scrub-resolution-' + check_id + '.json')
+                if intent_path.exists() and record_path.exists():
+                    intent, record = document(intent_path), document(record_path)
+                    native = record['intent_snapshot']
+                    state['intents'][native], state['resolved'][native] = intent, record
+        for native, record in state['resolved'].items():
+            intent = state['intents'][native]
+            if 'scrub-' + intent['check_id'] not in unacknowledged or record['outcome'] != 'success':
+                continue
+            path = self.repo.control / ('batch-scrubresult' + intent['check_id']) / 'receipt.json'
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if path.exists():
+                self._retire_resolution(intent, record, document(path), max_seconds=remaining)
+        return drain(self.repo.path, self.repo.control, self.repo._operation, max_seconds=max(0, deadline-time.monotonic()))
 
     def recover(self, check_id, *, max_bytes, max_seconds, operation_lease=None):
         """Explicit bounded resolution; ordinary backup never clears pending work.
@@ -339,6 +411,7 @@ class Scrubber:
             self.enroll(max_batches=256,deadline=started+max_seconds)
             resolved = state['resolved'].get(native)
             if resolved is not None:
+                self.retire_resolved(state)
                 # Native result already exists: do not mint another observation
                 # epoch or repeat a target read after acknowledgement loss.
                 return {**self.status(),'recovered_check_id':check_id,'resolution':resolved}
@@ -359,6 +432,7 @@ class Scrubber:
         with self.repo.operation(operation_lease), self.repo.locked():
             started, consumed, complete = time.monotonic(), 0, 0
             health(self.store)
+            self.retire_resolved()
             self.enroll(max_batches=max_enroll_batches, deadline=started+max_seconds)
             frontier = self.store.db.execute('''SELECT snapshot,bytes FROM coverage
                 ORDER BY CASE WHEN last_verified=0 THEN enrolled ELSE last_verified END,snapshot''')
@@ -371,8 +445,9 @@ class Scrubber:
                 path = self.repo.control / ('scrub-intent-'+intent['check_id']+'.json')
                 atomic(path,intent)
                 try:
-                    receipt = self.repo.admit('scrubintent'+intent['check_id'], {'scrub-intent.json':(path,*identity(path))},purpose='scrub-intent', operation_lease=self.repo._operation)
-                    consumed += self._check(receipt['snapshot'],intent)
+                    with self._payload_scope(intent):
+                        receipt = self.repo.admit('scrubintent'+intent['check_id'], {'scrub-intent.json':(path,*identity(path))},purpose='scrub-intent', operation_lease=self.repo._operation)
+                        consumed += self._check(receipt['snapshot'],intent)
                 except (OSError, SnapshotCancelled, SnapshotResourceRefusal) as error:
                     atomic(self.repo.control/'scrub-status.json', {**self.status(),
                            'outcome':'corrupt' if isinstance(error, RepositoryIntegrityError) else 'unavailable',
@@ -382,4 +457,4 @@ class Scrubber:
                 complete += 1
             return {**self.status(),'completed_batches_this_step':complete,'read_bytes_this_step':consumed,
                     'elapsed_seconds':time.monotonic()-started,
-                    'time_bound_basis':'checked between metadata/verification/receipt units; native commands retain configured deadlines'}
+                    'time_bound_basis':'checked between metadata/verification/receipt units; native commands retain configured deadlines; retirement opportunities are cooperatively bounded to ten seconds'}

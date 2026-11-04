@@ -165,6 +165,7 @@ def run(config, *, lease_fds=()):
                     # The last resolution survived an operator acknowledgment
                     # loss. Import its receipt, without issuing another check.
                     health(store)
+                    scrub.retire_resolved(state)
                     scrub.enroll(max_batches=budget['max_enroll_batches'], deadline=started+budget['max_seconds'])
                     result, remaining = scrub.status(), []
                 else:
