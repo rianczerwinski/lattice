@@ -223,8 +223,10 @@ class RecordedRepository(Repository):
         out=self.control/('dump-'+uuid.uuid4().hex);out.write_bytes(self.native[snapshot][1][relative]);return out
 
 
-def test_admission_keeps_independent_readback_and_exact_resume(sandbox):
+def test_admission_keeps_independent_readback_and_exact_resume(sandbox,monkeypatch):
     environment(sandbox);repo=RecordedRepository(sandbox)
+    calls=[];retire=payload.PayloadScratch.retire
+    monkeypatch.setattr(payload.PayloadScratch,'retire',lambda self,**kw:retire(self,**kw,dispose=lambda *v:calls.append(v)))
     source=sandbox/'source';source.write_bytes(b'planted canonical payload')
     expected=identity(source)
     with repo.operation() as lease, closing(scope(sandbox,lease)) as s:
@@ -233,8 +235,8 @@ def test_admission_keeps_independent_readback_and_exact_resume(sandbox):
         assert repo.uploads==1 and repo.reads==1
         assert s.db.execute('SELECT kind,ready FROM roots ORDER BY kind').fetchall()==[('readback',1),('stage',1)]
         # Simulate physical retirement by moving exact payload roots to retained evidence.
-        s.authorize(authority(s));calls=[]
-        s.retire(dispose=lambda *v:calls.append(v))
+        s.authorize(authority(s))
+        s.retire()
         stagepath=repo.control/'batch-unit'/'stage';stagepath.rename(sandbox/'retired-stage')
         source.rename(sandbox/'retired-source')
         assert repo.admit('unit',{'p':(source,*expected)},operation_lease=lease)==receipt

@@ -53,7 +53,7 @@ def advance(config, after=''):
                 # Round robin includes acknowledgment-loss backup scopes. Failed
                 # or awaiting-success scopes cannot starve another scope.
                 row = db.execute('''SELECT id,binding FROM scopes WHERE
-                    (authority IS NOT NULL OR id LIKE 'backup-%') AND
+                    (authority IS NOT NULL OR id LIKE 'backup-%' OR id LIKE 'batch-%') AND
                     (EXISTS(SELECT 1 FROM roots WHERE scope=id AND ready=1 AND planned=0) OR
                      EXISTS(SELECT 1 FROM paths WHERE scope=id AND done=0))
                     ORDER BY CASE WHEN id>? THEN 0 ELSE 1 END,id LIMIT 1''', (after,)).fetchone()
@@ -78,6 +78,13 @@ def advance(config, after=''):
                             scratch.authorize(found[0])
                         elif scratch.status()['state'] != 'awaiting-success':
                             raise OSError('authorized payload lost its durable worker receipt')
+                    elif scope.startswith('batch-'):
+                        binding = strict_json_loads(raw)
+                        if binding['repository_id'] != backend['repository_id']:
+                            raise OSError('retirement admission repository differs')
+                        receipt = control / ('batch-'+binding['unit']) / 'receipt.json'
+                        if receipt.exists() or scratch.status()['state'] != 'awaiting-success':
+                            scratch.authorize_admission()
                     progress = scratch.status()
                     if progress['state'] != 'awaiting-success':
                         progress = scratch.retire(max_seconds=UNIT_SECONDS,

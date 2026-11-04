@@ -29,10 +29,52 @@ CREATE INDEX IF NOT EXISTS pending_scan ON scan(scope,root,expanded);
 '''
 
 
+ACTIVE_ADMISSION = "SELECT id,binding FROM scopes WHERE settlement_active=1 AND id GLOB 'batch-*' ORDER BY id LIMIT 1"
+
+
+def _settlement_column(db):
+    # ADD COLUMN with a constant default does not rewrite retained rows.
+    if 'settlement_active' not in {row[1] for row in db.execute('PRAGMA table_info(scopes)')}:
+        db.execute('ALTER TABLE scopes ADD COLUMN settlement_active INTEGER NOT NULL DEFAULT 1')
+
+
+def prepare_settlement_index(db, check=None):
+    """Upgrade in place; old rows get one bounded reconciliation, never deletion.
+
+    Index creation is a one-time SQLite operation. Its VM work cooperatively
+    observes the caller's budget; interrupted index construction is retried.
+    New scopes opt out until their producer is about to publish a receipt.
+    """
+    interrupted = []
+    def progress():
+        try:
+            check()
+        except Exception as error:
+            interrupted.append(error)
+            return 1
+        return 0
+    if check is not None:
+        check()
+        db.set_progress_handler(progress, 100)
+    try:
+        with db:
+            _settlement_column(db)
+            if check is not None:
+                check()
+            db.execute("CREATE INDEX IF NOT EXISTS active_admission_payloads ON scopes(id) WHERE settlement_active=1 AND id GLOB 'batch-*'")
+    except sqlite3.OperationalError:
+        if interrupted:
+            raise interrupted[0] from None
+        raise
+    finally:
+        if check is not None:
+            db.set_progress_handler(None, 0)
+
+
 class PayloadScratch:
     def __init__(self, repository, control, scope, binding, lease):
         lease.validate(repository)
-        if not re.fullmatch(r'(backup|scrub)-[a-zA-Z0-9]{1,64}', scope):
+        if not re.fullmatch(r'(backup|scrub|batch)-[a-zA-Z0-9]{1,64}', scope):
             raise ValueError('exact payload scope required')
         self.repository, self.control, self.scope, self.lease = Path(repository), Path(control).resolve(), scope, lease
         self.path = self.control / 'payload-scratch.sqlite3'
@@ -40,12 +82,13 @@ class PayloadScratch:
             raise OSError('redirected payload catalog')
         self.db = sqlite3.connect(self.path)
         self.db.executescript('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048;'+SCHEMA)
+        _settlement_column(self.db)
         raw = canonical_bytes(binding)
         found = self.db.execute('SELECT binding FROM scopes WHERE id=?',(scope,)).fetchone()
         if found and found[0] != raw:
             self.db.close()
             raise OSError('payload scope binding differs')
-        self.db.execute('INSERT OR IGNORE INTO scopes(id,binding) VALUES(?,?)',(scope,raw))
+        self.db.execute('INSERT OR IGNORE INTO scopes(id,binding,settlement_active) VALUES(?,?,0)',(scope,raw))
         self.db.commit()
         sync_directory(self.control)
 
@@ -83,6 +126,10 @@ class PayloadScratch:
         if self.db.execute('SELECT authority FROM scopes WHERE id=?',(self.scope,)).fetchone()[0] is not None:
             raise OSError('successful payload scope is closed to new allocation')
         relative = self.relative(path)
+        if self.scope.startswith('batch-'):
+            binding = strict_json_loads(self.db.execute('SELECT binding FROM scopes WHERE id=?', (self.scope,)).fetchone()[0])
+            if kind not in ('stage', 'readback') or (kind == 'stage' and relative != 'batch-'+binding['unit']+'/stage'):
+                raise OSError('admission authority covers only its stage/readback')
         patterns = {'capture':r'online-[a-zA-Z0-9]+/\.lattice-online-[0-9a-f]{32}',
                     'stage':r'batch-[a-zA-Z0-9_-]{1,128}/stage',
                     'readback':r'readback-[0-9a-f]{32}',
@@ -120,6 +167,8 @@ class PayloadScratch:
 
     def authorize(self, authority):
         """Caller supplies its independently qualified, durable success binding."""
+        if self.scope.startswith('batch-'):
+            raise OSError('batch scope requires durable admission receipt')
         binding, previous = self.db.execute('SELECT binding,authority FROM scopes WHERE id=?',(self.scope,)).fetchone()
         binding = strict_json_loads(binding)
         if authority.get('binding') != binding or authority.get('outcome') != 'success':
@@ -131,6 +180,64 @@ class PayloadScratch:
         if previous is not None and previous != raw:
             raise OSError('payload retirement authority changed')
         self.db.execute('UPDATE scopes SET authority=? WHERE id=?',(raw,self.scope))
+        self.db.commit()
+
+    def prepare_admission_receipt(self):
+        """Arm reconciliation before receipt fsync, under owner exclusion.
+
+        This is scheduling state, never disposal authority. An interrupted
+        pre-receipt attempt may be skipped; its producer rearms on retry.
+        """
+        self.lease.validate(self.repository)
+        if not self.scope.startswith('batch-'):
+            raise OSError('admission settlement requires batch scope')
+        self.db.execute('UPDATE scopes SET settlement_active=1 WHERE id=?', (self.scope,))
+        self.db.commit()
+
+    def authorize_admission(self):
+        """Read exact durable admission controls; never infer success from ready.
+
+        Native snapshots retain batch.json and payload independently of catalog
+        import. The admission producer fsyncs its receipt only after readback.
+        Existing unclassified roots and unsuccessful readbacks are not adopted.
+        """
+        from .snapshot_repository import document, exact_id, sha
+        self.lease.validate(self.repository)
+        binding, previous = self.db.execute('SELECT binding,authority FROM scopes WHERE id=?', (self.scope,)).fetchone()
+        binding = strict_json_loads(binding)
+        if (self.scope != 'batch-'+binding.get('intent_sha256', '')
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', binding.get('unit', ''))):
+            raise OSError('admission scope identity differs')
+        work = self.control / ('batch-'+binding['unit'])
+        self.relative(work / 'receipt.json')
+        for name in ('intent.json', 'receipt.json'):
+            if (work/name).is_symlink():
+                raise OSError('redirected admission authority')
+        intent, receipt = document(work/'intent.json'), document(work/'receipt.json')
+        if (intent.get('contract_version') != 'LatticeRepositoryBatch/1.0'
+                or intent.get('unit') != binding['unit']
+                or intent.get('repository_id') != binding['repository_id']
+                or sha(canonical_bytes(intent)) != binding['intent_sha256']
+                or receipt.get('contract_version') != 'LatticeRepositoryAdmission/1.0'
+                or receipt.get('repository_id') != binding['repository_id']
+                or receipt.get('intent_sha256') != binding['intent_sha256']
+                or receipt.get('files') != intent.get('files')
+                or receipt.get('basis') != 'independent logical admission readback; native dedup never waives readback'
+                or type(receipt.get('verified_epoch')) not in (float, int)
+                or not 0 < receipt['verified_epoch'] < float('inf')):
+            raise OSError('durable admission receipt differs')
+        exact_id(receipt['snapshot'])
+        exact_id(binding['repository_id'])
+        invalid = self.db.execute("SELECT 1 FROM roots WHERE scope=? AND (kind NOT IN ('stage','readback') OR (kind='stage' AND path!=?))", (self.scope, 'batch-'+binding['unit']+'/stage')).fetchone()
+        if invalid:
+            raise OSError('admission authority includes unrelated payload')
+        authority = {'outcome':'success', 'binding':binding,
+                     'receipt_sha256':sha(canonical_bytes(receipt)), 'snapshot':receipt['snapshot']}
+        raw = canonical_bytes(authority)
+        if previous is not None and previous != raw:
+            raise OSError('admission retirement authority changed')
+        self.db.execute('UPDATE roots SET ready=1 WHERE scope=? AND kind=\'stage\' AND dev IS NOT NULL', (self.scope,))
+        self.db.execute('UPDATE scopes SET authority=? WHERE id=?', (raw,self.scope))
         self.db.commit()
 
     @contextmanager
@@ -243,6 +350,8 @@ class PayloadScratch:
         self.lease.validate(self.repository)
         if self.db.execute('SELECT authority FROM scopes WHERE id=?',(self.scope,)).fetchone()[0] is None:
             raise OSError('payload has no durable successful owner receipt')
+        if self.scope.startswith('batch-'):
+            self.authorize_admission()  # Revalidate durable authority on every restart.
         started, consumed = time.monotonic(), 0
         deadline = started + max_seconds
         budget = [max_plan_entries]
@@ -297,7 +406,7 @@ class PayloadScratch:
         error = self.db.execute('SELECT detail FROM failures WHERE scope=?',(self.scope,)).fetchone()
         return {'error':error[0] if error else None, 'state':'retired' if authorized and total == done and not unplanned else 'pending' if authorized else 'awaiting-success',
                 'planned_paths':total,'settled_paths':done,'unplanned_roots':unplanned,'retained_unqualified_roots':retained,
-                'regeneration':'Use the bound native root/checkpoint and ordinary verified restore; never replay the retired local capture.'}
+                'regeneration':('Read the exact admission snapshot and batch manifest; verify every member against its retained identity.' if self.scope.startswith('batch-') else 'Use the bound native root/checkpoint and ordinary verified restore; never replay the retired local capture.')}
 
 
 def drain(repository, control, lease, *, max_seconds=10):

@@ -6,7 +6,7 @@ The recovery kit is separate from both the repository and the rebuildable catalo
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 import fcntl
 import hashlib
@@ -353,7 +353,7 @@ class Repository:
                 raise RepositoryIntegrityError('invalid native batch member')
             exact_id(item['sha256'])
         target = self.control / ('readback-' + uuid.uuid4().hex)
-        payload = getattr(self, 'payload_scratch', None)
+        payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
         if payload is not None:
             payload.claim(target, 'readback')
         target.mkdir(mode=0o700)
@@ -405,6 +405,90 @@ class Repository:
                 raise OSError('admission intent changed; no automatic retry')
         else:
             atomic(intent_path, intent)
+        # Batch scratch has a narrower authority than source/capture payload.
+        # Legacy/unclassified copies remain governed by their original scope.
+        if getattr(self, 'payload_scratch', None) is None:
+            return self._admit_prepared(unit, files, intent, work, purpose)
+        from .payload_scratch import PayloadScratch
+        self._settle_admission_payloads()
+        binding = {'repository_id':self.repository_id, 'unit':unit,
+                   'intent_sha256':sha(canonical_bytes(intent))}
+        with closing(PayloadScratch(self.path, self.control,
+                'batch-'+binding['intent_sha256'], binding, self._operation)) as scratch:
+            self.admission_scratch = scratch
+            try:
+                receipt = self._admit_prepared(unit, files, intent, work, purpose)
+                scratch.authorize_admission()
+                self._settle_admission_payloads()
+                return receipt
+            finally:
+                self.admission_scratch = None
+
+    def _settle_admission_payloads(self):
+        """Settle verified copies before allocating another batch, or pause.
+
+        Existing bounded retirement units keep durable planning/disposal cursors.
+        A command-sized opportunity limits waiting; cancellation leaves exact
+        progress. No new payload is allocated while eligible copies are pending.
+        Failed/unverified evidence is deliberately outside this space bound.
+        """
+        import sqlite3
+        from .payload_scratch import ACTIVE_ADMISSION, PayloadScratch, prepare_settlement_index
+        deadline = time.monotonic() + self.limits.command_seconds
+        def check():
+            if self.cancel is not None and self.cancel():
+                raise SnapshotCancelled('admission payload retirement cancelled; progress retained')
+            if time.monotonic() >= deadline:
+                raise SnapshotResourceRefusal('admission payload retirement pending; resume before new allocation')
+        check()
+        path = self.control / 'payload-scratch.sqlite3'
+        if path.is_symlink():
+            raise OSError('redirected payload catalog')
+        if not path.exists():
+            return
+        check()
+        with closing(sqlite3.connect(path)) as db:
+            prepare_settlement_index(db, check)
+            while True:
+                check()  # Includes empty selections and no-receipt histories.
+                row = db.execute(ACTIVE_ADMISSION).fetchone()
+                if row is None:
+                    return
+                scope, raw = row
+                check()  # Do not initialize another scope after budget/cancel.
+                binding = strict_json_loads(raw)
+                with closing(PayloadScratch(self.path,self.control,scope,binding,self._operation)) as scratch:
+                    try:
+                        check()
+                        if binding['repository_id'] != self.repository_id:
+                            raise OSError('admission payload repository differs')
+                        if scratch.status()['state'] == 'awaiting-success' and not (self.control/('batch-'+binding['unit'])/'receipt.json').exists():
+                            check()  # Retain failure evidence, stop polling it.
+                            scratch.db.execute('UPDATE scopes SET settlement_active=0 WHERE id=?', (scope,))
+                            scratch.db.commit()
+                            continue
+                        check()
+                        scratch.authorize_admission()
+                        while scratch.status()['state'] != 'retired':
+                            check()
+                            remaining = deadline-time.monotonic()
+                            status = scratch.retire(max_seconds=min(1,remaining), max_paths=4096, max_plan_entries=4096)
+                            atomic(self.control/'admission-retirement.json', {'scope':scope, **status})
+                        check()
+                        scratch.db.execute('UPDATE failures SET detail=NULL WHERE scope=?', (scope,))
+                        scratch.db.commit()
+                        atomic(self.control/'admission-retirement.json', {'scope':scope, **scratch.status()})
+                        # Keep reconciliation active across final status/ack loss.
+                        scratch.db.execute('UPDATE scopes SET settlement_active=0 WHERE id=?', (scope,))
+                        scratch.db.commit()
+                    except Exception as error:
+                        scratch.db.execute('INSERT OR REPLACE INTO failures VALUES(?,?)', (scope,type(error).__name__+': '+str(error)))
+                        scratch.db.commit()
+                        atomic(self.control/'admission-retirement.json', {'scope':scope, **scratch.status()})
+                        raise
+
+    def _admit_prepared(self, unit, files, intent, work, purpose):
+        expected = intent['files']
         tag = 'lattice-unit:' + sha(canonical_bytes(intent))
         matches = self.snapshots(tag)
         if len(matches) > 1:
@@ -412,8 +496,10 @@ class Repository:
         if matches:
             snapshot = exact_id(matches[0]['id'])
         else:
+            if (work / 'receipt.json').exists():
+                raise OSError('admitted native snapshot missing; retained receipt forbids recopy')
             stage = work / 'stage'
-            payload = getattr(self, 'payload_scratch', None)
+            payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
             if payload is not None:
                 payload.claim(stage, 'stage')
             stage.mkdir(mode=0o700, exist_ok=True)
@@ -457,7 +543,7 @@ class Repository:
             receipt = document(receipt_path)
             if receipt['snapshot'] != snapshot or receipt['intent_sha256'] != sha(canonical_bytes(intent)):
                 raise OSError('admission receipt binding differs')
-            payload = getattr(self, 'payload_scratch', None)
+            payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
             if payload is not None:
                 payload.ready(work / 'stage')
             return receipt
@@ -468,8 +554,10 @@ class Repository:
         receipt = {'contract_version': 'LatticeRepositoryAdmission/1.0', 'repository_id': self.repository_id,
                    'snapshot': snapshot, 'intent_sha256': sha(canonical_bytes(intent)), 'files': expected,
                    'verified_epoch': time.time(), 'basis': 'independent logical admission readback; native dedup never waives readback'}
+        if getattr(self, 'admission_scratch', None) is not None:
+            self.admission_scratch.prepare_admission_receipt()
         atomic(receipt_path, receipt)
-        payload = getattr(self, 'payload_scratch', None)
+        payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
         if payload is not None:
             payload.ready(work / 'stage')
         self.metrics['admitted_files'] += len(expected)
