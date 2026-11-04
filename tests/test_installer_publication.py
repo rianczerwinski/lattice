@@ -35,6 +35,8 @@ class Endpoint(LocalClient):
 
 
 def publication_seams(monkeypatch, target, *, loaded=True):
+    from installer_publication_fixture import bind_publication_paths
+    bind_publication_paths(install, target.parent / 'publication', monkeypatch=monkeypatch)
     prior = install.PublicationState(target.parent/'prior' if loaded else None, None,
         install.FileState(b'exact prior shim', 0o700), None, None, loaded, loaded)
     state = [prior]
@@ -211,7 +213,8 @@ from ops import install
 root,target=map(Path,sys.argv[1:3])
 install.DEFAULT_DATA_ROOT=root
 install.AXISVI_ROOT=root.parent/'axis'
-install.CURRENT_LINK=root.parent/'not-installed'
+import runpy
+runpy.run_path(str(install.SOURCE_ROOT/'tests/installer_publication_fixture.py'))['bind_publication_paths'](install,root.parent/'publication')
 original_run=install.run
 def isolated_run(command,**kwargs):
  if Path(command[0]).resolve() != (target/'.venv/bin/python').resolve():

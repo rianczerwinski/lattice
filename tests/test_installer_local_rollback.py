@@ -150,6 +150,8 @@ from pathlib import Path
 from ops import install
 from ops import installer_local_rollback as local
 install.DEFAULT_DATA_ROOT=Path(sys.argv[1])
+import runpy
+runpy.run_path(str(install.SOURCE_ROOT/'tests/installer_publication_fixture.py'))['bind_publication_paths'](install,install.DEFAULT_DATA_ROOT.parent/'publication')
 target=Path(sys.argv[2]);home=Path(sys.argv[3])
 prior=install.PublicationState(None,None,None,None,None,False,False)
 with install.maintenance_lock(), install.upgrade_quiescence():
@@ -185,6 +187,8 @@ from pathlib import Path
 from ops import install
 from ops import installer_local_rollback as local
 install.DEFAULT_DATA_ROOT=Path(sys.argv[1]);home=Path(sys.argv[2]);boundary=sys.argv[3]
+import runpy
+runpy.run_path(str(install.SOURCE_ROOT/'tests/installer_publication_fixture.py'))['bind_publication_paths'](install,install.DEFAULT_DATA_ROOT.parent/'publication')
 replace=os.replace
 def kill(source,destination):
     replace(source,destination)
@@ -437,6 +441,8 @@ from ops import install
 from ops import installer_local_rollback as local
 root,target,stage=Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3]
 install.DEFAULT_DATA_ROOT=root
+import runpy
+runpy.run_path(str(install.SOURCE_ROOT/'tests/installer_publication_fixture.py'))['bind_publication_paths'](install,install.DEFAULT_DATA_ROOT.parent/'publication')
 install.AXISVI_ROOT=root/'axis'
 install.installed_runtime_version=lambda _:'0.3.1'
 prior=install.PublicationState(None,None,install.FileState(b'exact prior shim',0o700),None,None,False,False)
@@ -528,6 +534,8 @@ from ops import install
 from ops import installer_local_rollback as local
 root,home,target=map(Path,sys.argv[1:4]);boundary=sys.argv[4]
 install.DEFAULT_DATA_ROOT=root
+import runpy
+runpy.run_path(str(install.SOURCE_ROOT/'tests/installer_publication_fixture.py'))['bind_publication_paths'](install,install.DEFAULT_DATA_ROOT.parent/'publication')
 prior=install.PublicationState(None,None,install.FileState(b'exact prior shim',0o700),None,None,False,False)
 install.write_maintenance_record(phase='restoring',prior=prior,snapshot=home,target=target,target_version='0.3.1',extra={'local_rollback':str(home)})
 replace=os.replace
@@ -566,6 +574,8 @@ from ops import install
 from ops import installer_local_rollback as local
 root,target,mode=Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3]
 install.DEFAULT_DATA_ROOT=root
+import runpy
+runpy.run_path(str(install.SOURCE_ROOT/'tests/installer_publication_fixture.py'))['bind_publication_paths'](install,install.DEFAULT_DATA_ROOT.parent/'publication')
 install.AXISVI_ROOT=root.parent/'axis'
 install.installed_runtime_version=lambda _:'0.3.1'
 prior=install.PublicationState(None,None,install.FileState(b'exact prior shim',0o700),None,None,False,False)
