@@ -13,13 +13,21 @@ from pathlib import Path
 import storage
 
 
-def estimate(data_root, files, roots, *, deadline=None):
+def estimate(data_root, files, roots, *, deadline=None, progress=None):
     database = data_root / files[0]
     if not database.is_file() or database.is_symlink():
         raise OSError('canonical Lattice database is absent or redirected')
     items = []
-    # Consistent SQLite image, compressed representation, independent restore.
+    # Historical admission estimate, not a hard native allocation bound.
+    # Native staging/readback, metadata and concurrent growth need separate
+    # aggregate accounting before a smaller incremental estimate is safe.
     total = 3 * (database.stat().st_size + sum(p.stat().st_size for p in (Path(str(database)+'-wal'),) if p.exists()))
+    measured_files = 0
+    def observed(path, logical=0, count=0):
+        if progress is not None:
+            progress({'currentSource': str(path), 'estimatedBytesSoFar': total + logical,
+                      'censusFiles': measured_files + count, 'estimationComplete': False})
+    observed(database)
     for name in (*files[1:], *roots):
         path = data_root / name
         if path.is_symlink():
@@ -27,21 +35,27 @@ def estimate(data_root, files, roots, *, deadline=None):
         if path.exists():
             # Directory iterators retain one entry at a time. The old storage
             # census queued every sibling in Python before reservation admission.
-            item = _measure(path, deadline=deadline)
+            item = _measure(path, deadline=deadline, progress=lambda size, count: observed(path, size, count))
             total += item['logicalBytes']
+            measured_files += item['files']
             items.append({'path': str(path), **item})
         else:
             items.append({'path': str(path), 'absentOptionalContent': True})
     return total, items
 
 
-def _measure(path, *, deadline):
+def _measure(path, *, deadline, progress=None):
     logical = allocated = files = 0
     pending = path
     stack = []
+    last_progress = time.monotonic()
     try:
         while pending is not None or stack:
-            if deadline is not None and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if progress is not None and now - last_progress >= 0.5:
+                progress(logical, files)
+                last_progress = now
+            if deadline is not None and now >= deadline:
                 raise TimeoutError('backup reservation estimate deadline exceeded')
             if pending is None:
                 entry = next(stack[-1], None)
@@ -66,19 +80,51 @@ def _measure(path, *, deadline):
     finally:
         for iterator in stack:
             iterator.close()
+        if progress is not None:
+            progress(logical, files)
     return {'logicalBytes': logical, 'reportedAllocatedBytes': allocated, 'files': files,
             'physicalReclaimableBytes': None, 'allocationLimit': 'logical conservative estimate; clone sharing and concurrent growth unknown'}
 
 
-def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=None, estimate_seconds=30, control_context=None, result_out=None, extra_bytes=0):
+def predecessor_preflight(controller):
+    """Refuse a conclusive predecessor before census, without granting admission.
+
+    Borrow the worker's existing control lock only for this observation. Submit
+    must still repeat its authoritative check after volume/repository admission.
+    """
+    from lattice import backup_worker as worker
+    lease = worker._control_lock(controller.root / 'worker.lock')
+    try:
+        pointer = controller.root / 'active.json'
+        if pointer.exists():
+            prior_id = worker._read(pointer)['job_id']
+            prior = controller.status(prior_id, _owns_lease=True)
+            if prior['state'] not in worker.TERMINAL:
+                raise RuntimeError('previous job needs inspection/exact-generation resume: ' + prior_id)
+            if prior['state'] not in {'complete', 'abandoned'}:
+                raise worker.BackupJobActive('scheduled predecessor requires explicit resume/reconciliation or abandonment; no automatic successor: ' + prior_id)
+    finally:
+        os.close(lease)
+
+
+def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=None, estimate_seconds=30, control_context=None, result_out=None, extra_bytes=0, preflight=None):
     status_path = state / 'lattice-backup.json'
-    status = {'started': time.time(), 'checked_at': time.time(), 'dataRoot': str(data_root), 'phase': 'estimating', 'severity': 'warn', 'headline': 'estimating installed Lattice backup'}
+    status = {'started': time.time(), 'checked_at': time.time(), 'dataRoot': str(data_root), 'phase': 'preflight', 'severity': 'warn', 'headline': 'checking backup admission'}
     status.update(control_context or {})
     storage.atomic_json(status_path, status)
     try:
-        total, items = estimate(data_root, files, roots, deadline=time.monotonic() + estimate_seconds)
+        if preflight is not None:
+            preflight()
+        started = time.monotonic()
+        def progress(observation):
+            status.update(observation, phase='estimating', checked_at=time.time(),
+                          estimationElapsedSeconds=time.monotonic()-started,
+                          estimationBasis='current source metadata; concurrent growth and native aggregate peak are not bounded by this estimate',
+                          headline='estimating installed Lattice backup')
+            storage.atomic_json(status_path, status)
+        total, items = estimate(data_root, files, roots, deadline=started + estimate_seconds, progress=progress)
         total += extra_bytes
-        status.update(plannedBytes=total, sources=items)
+        status.update(plannedBytes=total, sources=items, estimationComplete=True)
         gate = reserve or storage.reservation
         with gate(data_root, total, owner='lattice-backup', state=state) as fd:
             status.update(phase='running', checked_at=time.time(), headline='installed Lattice backup running under disk reservation')
@@ -108,6 +154,8 @@ def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=Non
     except Exception as error:
         status.update(phase='failed', reason=str(error), ended=time.time(), checked_at=time.time(), severity='alert', headline=str(error))
         storage.atomic_json(status_path, status)
+        if result_out is not None:
+            result_out.update(status)
         raise
 
 
@@ -224,6 +272,7 @@ def main(*, result_out=None):
     return execute(args.data_root, SNAPSHOT_CONTENT_FILES, SNAPSHOT_CONTENT_ROOTS, invoke,
                    state=storage.STATE, estimate_seconds=config['worker_limits']['wall_seconds'],
                    extra_bytes=integrity_reservation(config),
+                   preflight=None if args.resume_job else lambda: predecessor_preflight(controller),
                    control_context={**context, 'control_root': str(controller.root), 'operator_configuration': str(config_path.resolve())}, result_out=result_out)
 
 
