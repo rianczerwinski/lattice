@@ -755,10 +755,11 @@ class LatticeStore:
                         and not migration_permit.rehearsal_authorized):
                     raise maintenance.MaintenanceDeferred(current, 'migration identity mismatch')
             if restricted:
-                from .restricted_upgrade import migrate
-                migrate(self, conn)
+                from .restricted_upgrade import migrate, reopen
+                same_schema = self._has_current_schema(conn)
+                reopen(self, conn) if same_schema else migrate(self, conn)
                 conn.commit()
-                self.open_validation = {'mode': 'restricted-16-to-17', 'current_rows_verified': True}
+                self.open_validation = {'mode': 'restricted-17-to-17' if same_schema else 'restricted-16-to-17', 'current_rows_verified': True}
                 return
             # complete_statement understands trigger bodies containing semicolons;
             # executescript would implicitly COMMIT and lose the hold exclusion.

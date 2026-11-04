@@ -41,13 +41,30 @@ def selected(i):
     store.config = LatticeConfig(data_root=i.DEFAULT_DATA_ROOT, axisvi_root=None)
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as db:
         versions = [r[0] for r in db.execute('SELECT version FROM schema_migrations ORDER BY version')]
-        if versions != list(range(1,17)):
+        if versions not in (list(range(1,17)), list(range(1,18))):
             return False
         try:
-            admitted_reference(store, _schema(db))
+            admitted_reference(store, _schema(db), version=versions[-1])
         except OSError:
+            if versions[-1] == 17:
+                raise  # Unsupported current layouts must not silently initialize.
             return False
         return True
+
+
+def check_candidate_profiles(i, target):
+    """Refuse profile additions/drift online, before holding admissions.
+
+    Candidate checks repeat under the eventual writer grant. This read-only
+    preflight neither qualifies database rows nor authorizes initialization.
+    """
+    catalog = i.candidate_provider_profile_catalog(target)
+    with closing(sqlite3.connect((i.DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        for key, expected in catalog.items():
+            actual = db.execute('SELECT * FROM provider_profiles WHERE profile_id=?', (key,)).fetchone()
+            if actual is None or any(actual[name] != value for name, value in expected.items()):
+                raise OSError('restricted publication candidate profile not admitted or differs: '+key)
 
 
 def _candidate(i, home, kind, name):
@@ -133,7 +150,11 @@ def capture(i, home, target):
         i.sync_file(stream.fileno())
     i.sync_directory(candidate.parent)
     digest = i.exact_sha256(candidate)
-    value = dict(contract_version=CONTRACT, schema_version=16, source=str(i.DEFAULT_DATA_ROOT.resolve()),
+    with closing(sqlite3.connect(candidate.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
+        versions = [r[0] for r in db.execute('SELECT version FROM schema_migrations ORDER BY version')]
+        if versions not in (list(range(1,17)), list(range(1,18))):
+            raise i.MaintenanceRecoveryRefused('local rollback image migration history differs')
+    value = dict(contract_version=CONTRACT, schema_version=versions[-1], source=str(i.DEFAULT_DATA_ROOT.resolve()),
         image_sha256=digest, candidate_manifest_sha256=i.exact_sha256(target/'runtime.json'),
         generated_object=dict(contract_version=1, role='canonical', kind='local-upgrade-rollback',
             schema=dict(name='local-upgrade-rollback',version=1), artifact_id='artifact:'+str(uuid.uuid4()),
@@ -180,7 +201,7 @@ def _stage_restore(i, home, staged, digest):
 def verify(i, home):
     value = json.loads((home/'snapshot.json').read_bytes())
     if (value.get('contract_version') != CONTRACT or value.get('source') != str(i.DEFAULT_DATA_ROOT.resolve())
-            or value.get('schema_version') != 16 or i.exact_sha256(home/'lattice.sqlite3') != value.get('image_sha256')):
+            or value.get('schema_version') not in (16, 17) or i.exact_sha256(home/'lattice.sqlite3') != value.get('image_sha256')):
         raise i.MaintenanceRecoveryRefused('local rollback image binding differs')
     return value
 
@@ -189,7 +210,9 @@ def compare(i, home, *, migrated):
     """Independent exact old-row oracle; no external file tree or history counts."""
     from lattice import LatticeConfig, LatticeStore
     from lattice.restricted_upgrade import _schema, admitted_reference, transition_reference
-    verify(i, home)
+    value = verify(i, home)
+    version = value['schema_version']
+    same_schema = version == 17
     from lattice.migration_permit import current_preparation_limits
     deadline=time.monotonic()+current_preparation_limits().seconds
     access = object.__new__(LatticeStore)
@@ -199,10 +222,15 @@ def compare(i, home, *, migrated):
         for db in (old,new):
             db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
         new.execute('BEGIN')
-        predecessor = admitted_reference(access, _schema(old))
-        expected = transition_reference(access, predecessor)[0] if migrated else predecessor
+        predecessor = admitted_reference(access, _schema(old), version=version)
+        if [r[0] for r in old.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1, version+1)):
+            raise i.RollbackSnapshotStale('local rollback image migration history differs')
+        expected = transition_reference(access, predecessor)[0] if migrated and not same_schema else predecessor
         if _schema(new) != expected:
             raise i.RollbackSnapshotStale('restricted outcome schema differs')
+        if same_schema and list(old.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name')) != list(new.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name')):
+            # Compare original declarations, not their supported-admission tokens.
+            raise i.RollbackSnapshotStale('restricted publication changed stored declarations')
         examined=0
         for (table,) in old.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name!='sqlite_sequence'"):
             status(i,home,'checking-current-rows', table=table, tables_complete=examined)
@@ -216,7 +244,7 @@ def compare(i, home, *, migrated):
             original = old.execute(query)
             actual = new.execute(query)
             # These three append-only relations gain precisely one checked row.
-            if migrated and table in ('events','append_integrity','schema_migrations'):
+            if migrated and table in (('events','append_integrity') if same_schema else ('events','append_integrity','schema_migrations')):
                 head = old.execute('SELECT max("'+columns[0]+'") FROM "'+table+'"').fetchone()[0]
                 actual = new.execute('SELECT * FROM "'+table+'" WHERE "'+columns[0]+'"<=? ORDER BY '+order,(head,))
                 if new.execute('SELECT count(*) FROM "'+table+'" WHERE "'+columns[0]+'">?',(head,)).fetchone()[0] != 1:
@@ -228,6 +256,15 @@ def compare(i, home, *, migrated):
         if migrated:
             if [r[0] for r in new.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1,18)):
                 raise i.RollbackSnapshotStale('restricted outcome missing migration')
+            if same_schema:
+                head = old.execute('SELECT coalesce(max(seq),0) FROM events').fetchone()[0]
+                event = new.execute('SELECT * FROM events WHERE seq>?', (head,)).fetchone()
+                if (event is None or event['project_id'] is not None
+                        or (event['event_type'],event['subject_type'],event['subject_id']) !=
+                           ('store.open-contract','store-schema','ordinary-open')
+                        or json.loads(event['payload_json']) != dict(schema_version=17,
+                            code_sha256=access._open_code_digest(), schema_sha256=access._schema_digest(new))):
+                    raise i.RollbackSnapshotStale('restricted publication unexpected open event')
         sequences = dict(old.execute('SELECT name,seq FROM sqlite_sequence'))
         if migrated:
             for table in ('events', 'append_integrity'):
@@ -310,7 +347,7 @@ class Permit:
         obj=object.__new__(RestrictedPermit)
         obj.target,obj.snapshot,obj.home=target,home,home
         obj.identity,obj.inputs,obj.limits=identity,inputs,limits
-        obj.source_schema=16
+        obj.source_schema=verify(i, home)['schema_version']
         obj.source_root_identity=(i.DEFAULT_DATA_ROOT.stat().st_dev,i.DEFAULT_DATA_ROOT.stat().st_ino)
         obj.module=Path(json.loads((target/'runtime.json').read_bytes())['module_locations']['lattice']).resolve().parent/'store.py'
         obj.snapshot_digest=i.exact_sha256(home/'snapshot.json')

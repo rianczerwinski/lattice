@@ -264,3 +264,33 @@ def migrate(store, conn):
         _migrate(store, conn, guard)
     finally:
         conn.set_authorizer(None)
+
+
+def reopen(store, conn):
+    """Checked 17→17 publication, with no DDL/backfill/profile authority.
+
+    The inherited grant is consumed by Store under its writer reservation.
+    This fresh connection has prepared no writes; the unchanged authorizer
+    permits only reads and the explicitly scoped ordinary-open event insert.
+    Parent-side exact image comparison independently verifies the result.
+    """
+    guard = _Writes()
+    conn.set_authorizer(guard)
+    try:
+        if not conn.in_transaction:
+            raise RuntimeError('restricted publication needs the retained writer transaction')
+        if conn.execute('SELECT name FROM temp.sqlite_schema LIMIT 1').fetchone() is not None:
+            raise OSError('restricted publication requires an empty temporary schema')
+        if [r[0] for r in conn.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1, 18)):
+            raise OSError('restricted publication requires completed migrations 1 through 17')
+        admitted_reference(store, _schema(conn), version=17)
+        store._register_provider_profiles(conn, admit=False)
+        store._validate_integrity(conn)
+        if conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+            raise OSError('restricted publication database integrity failure')
+        if conn.execute('PRAGMA foreign_key_check').fetchone() is not None:
+            raise OSError('restricted publication foreign-key failure')
+        guard.phase = 'receipt'
+        store._record_open_contract(conn, migration_authorized=True)
+    finally:
+        conn.set_authorizer(None)

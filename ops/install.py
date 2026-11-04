@@ -1902,7 +1902,7 @@ def read_maintenance_record() -> dict | None:
     return record
 
 
-def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: Path | None, target: Path, target_version: str, extra: dict | None = None) -> dict:
+def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: Path | None, target: Path, target_version: str, extra: dict | None = None, preparation_limits=None) -> dict:
     """Operational state for recovery; fsync+rename so it survives SIGKILL/power loss.
 
     Phases: stopped (writers stopped, database untouched), migrating (candidate
@@ -1925,7 +1925,7 @@ def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: P
             if key in retained:
                 record[key] = retained[key]
     from lattice.migration_permit import current_preparation_limits, preparation_deadline
-    accepted = current_preparation_limits().identity()
+    accepted = (preparation_limits if preparation_limits is not None else current_preparation_limits()).identity()
     if "preparation" in record and record["preparation"] != accepted:
         raise MaintenanceRecoveryRefused("preparation limits differ from retained maintenance input")
     record["preparation"] = accepted
@@ -2283,9 +2283,10 @@ def release_unchanged_local_preparation(record, identity):
             with closing(job_connect(identity.database.resolve().as_uri()+'?mode=ro', uri=True)) as db:
                 db.row_factory = sqlite3.Row
                 db.execute('BEGIN')
-                admitted_reference(access, _schema(db))
-                if [row[0] for row in db.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1, 17)):
+                versions = [row[0] for row in db.execute('SELECT version FROM schema_migrations ORDER BY version')]
+                if versions not in (list(range(1, 17)), list(range(1, 18))):
                     raise MaintenanceRecoveryRefused('local preparation source migration history differs')
+                admitted_reference(access, _schema(db), version=versions[-1])
                 if [tuple(row) for row in db.execute('PRAGMA integrity_check')] != [('ok',)]:
                     raise MaintenanceRecoveryRefused('local preparation source integrity failure')
                 if db.execute('PRAGMA foreign_key_check').fetchone() is not None:
@@ -2332,6 +2333,10 @@ def migrate_database_for_publication(target: Path, snapshot: Path | None, *, mig
 
 
 def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: PublicationState | None = None, record: bool = False, migration_permit=None, finish_preparation: Callable[[], None] | None = None) -> None:
+    from lattice.migration_permit import current_preparation_limits
+    # Resource ownership ends before startup; the exact selected configuration
+    # remains publication/recovery input after that dynamic scope is closed.
+    publication_limits = current_preparation_limits()
     prior = prior or capture_publication_state()
     started = False
     baseline_heads: dict | None = None
@@ -2352,7 +2357,7 @@ def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: Public
         if finish_preparation is not None:
             finish_preparation()
         if record:
-            write_maintenance_record(phase="launching", prior=prior, snapshot=snapshot, target=target, target_version=version, extra={"post_migration_heads": baseline_heads})
+            write_maintenance_record(phase="launching", prior=prior, snapshot=snapshot, target=target, target_version=version, extra={"post_migration_heads": baseline_heads}, preparation_limits=publication_limits)
         install_links(target)
         started = True
         install_launchd(target)
@@ -3123,7 +3128,12 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
             raise MaintenanceRecoveryRefused('local preparation target/prior differ; retained image preserved')
         home = Path(retained['local_rollback'])
     else:
-        home = DEFAULT_DATA_ROOT/'acceptance'/'local-upgrades'/uuid.uuid4().hex
+        with closing(sqlite3.connect((DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
+            current_schema = db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0]
+        # Keep existing schema16 recovery homes readable/in place. New current-
+        # schema images live outside capture membership to avoid recursive copies.
+        parent = 'backups' if current_schema == 17 else 'acceptance'
+        home = DEFAULT_DATA_ROOT/parent/'local-upgrades'/uuid.uuid4().hex
         home.mkdir(parents=True,mode=0o700)
     inputs = QualifiedInputs(limits=limits,home=home/('inputs-'+uuid.uuid4().hex))
     identity = None
@@ -3140,6 +3150,7 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
         if installed_tree_inventories(manifest['module_locations']) != manifest['source_trees']:
             raise RollbackSnapshotStale('candidate package bytes differ before restricted upgrade')
         verify_candidate_workflow_packs(target)
+        local.check_candidate_profiles(i,target)
         if historical_snapshot is not None:
             # Implementation evidence only: no claim that historical input is current.
             verify_candidate_backup(target,historical_snapshot)
