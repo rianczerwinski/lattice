@@ -1131,7 +1131,7 @@ def _materialize_native_rollback(response: dict | None, home: Path) -> Path:
     check_resources()
     repo = Repository(backend['repository'], backend['kit'], backend['control'],
         limits=RepositoryLimits(**backend['limits']), cancel=lambda: (check_resources() or False))
-    with repo.operation(), closing(Checkpoints(repo, catalog_bytes=current_preparation_limits().spool_bytes)) as store:
+    with repo.operation(), closing(Checkpoints(repo, catalog_bytes=min(repo.limits.catalog_bytes, current_preparation_limits().spool_bytes))) as store:
         body = verified_repository_baseline(store, snapshot, limits=limits)
         semantic = body['semantic_qualification']['source_conclusion']
         independent = publication.get('independent_validation', {})

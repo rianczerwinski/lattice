@@ -144,8 +144,12 @@ class _SpooledMembership:
 
 
 class Checkpoints:
-    def __init__(self, repository, *, catalog_bytes=1024 * 1024 * 1024, scrub_metadata_records=4096):
+    def __init__(self, repository, *, catalog_bytes=None, scrub_metadata_records=4096):
         self.repo = repository
+        ceiling = repository.limits.catalog_bytes
+        catalog_bytes = ceiling if catalog_bytes is None else catalog_bytes
+        if type(catalog_bytes) is not int or not 4096 <= catalog_bytes <= ceiling:
+            raise ValueError('catalog byte bound must fit selected repository ceiling')
         self.catalog_bytes = catalog_bytes
         if type(scrub_metadata_records) is not int or scrub_metadata_records <= 0:
             raise ValueError('positive scrub metadata record bound required')

@@ -130,7 +130,7 @@ def test_recovery_entrypoint_passes_selected_or_default_limits(tmp_path, monkeyp
     def repository(*args, limits):
         observed.append(limits)
         paths[2].mkdir()
-        return SimpleNamespace(control=paths[2])
+        return SimpleNamespace(control=paths[2], limits=limits)
     monkeypatch.setattr(repository_module, 'Repository', repository)
     operator = {'backend': {'kind': 'restic-online-v1', 'limits': {'batch_files': 2048}}} if selected else None
     with backup_recovery.repository_store(source=tmp_path / 'unavailable-source', operator=operator,

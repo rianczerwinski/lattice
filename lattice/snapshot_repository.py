@@ -128,13 +128,18 @@ class RepositoryLimits:
     command_seconds: float = 120.0
     command_output_bytes: int = 8 * 1024 * 1024
     min_free_bytes: int = 64 * 1024 * 1024
+    # SQLite disk ceiling, not allocation or an in-memory cache budget.
+    catalog_bytes: int = 1024 * 1024 * 1024
 
     def __post_init__(self):
         for name, value in asdict(self).items():
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0 or not value < float('inf'):
                 raise ValueError('positive finite repository limit required: ' + name)
-        if any(type(getattr(self, key)) is not int for key in ('batch_bytes', 'large_file_bytes', 'batch_files', 'command_output_bytes', 'min_free_bytes')):
+        if any(type(getattr(self, key)) is not int for key in ('batch_bytes', 'large_file_bytes', 'batch_files', 'command_output_bytes', 'min_free_bytes', 'catalog_bytes')):
             raise ValueError('repository byte/count limits must be integers')
+        # SQLite's maximum page count is 2**32 - 2; catalogs use 4096-byte pages.
+        if not 4096 <= self.catalog_bytes <= (2**32 - 2) * 4096:
+            raise ValueError('repository catalog exceeds supported SQLite byte bounds')
 
 
 class Repository:

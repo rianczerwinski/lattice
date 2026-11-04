@@ -31,8 +31,9 @@ def validate(value, backend):
         if (type(number) not in (int, float) or not math.isfinite(number) or number <= 0
                 or name != 'max_seconds' and type(number) is not int):
             raise ValueError('positive finite integrity bound required: ' + name)
-    if value['catalog_bytes'] < 4096:
-        raise ValueError('integrity catalog must allow at least one SQLite page')
+    ceiling = RepositoryLimits(**backend.get('limits', {})).catalog_bytes
+    if not 4096 <= value['catalog_bytes'] <= ceiling:
+        raise ValueError('integrity catalog must fit selected repository ceiling')
     if value['reservation_bytes'] < value['max_bytes'] + value['catalog_bytes']:
         raise ValueError('integrity reservation must cover readback and catalog budgets')
     return value
