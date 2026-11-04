@@ -129,6 +129,13 @@ def _identity(info):
     return [str(value) for value in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)]
 
 
+def _replaceable_projection(path):
+    # execution.checkpoint publishes these derived views with os.replace().
+    # The admitted initial checkpoint is recovered separately from sealed CAS.
+    parts = path.split('/')
+    return len(parts) == 3 and parts[0] == 'model-runs' and parts[2] in {'checkpoint.json', 'continuation.json'}
+
+
 class Capture:
     @contextmanager
     def working_file(self, path, *, sqlite=False):
@@ -228,7 +235,7 @@ class Capture:
                 self.db.executescript('''
                     CREATE TABLE meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
                     CREATE TABLE files(path TEXT PRIMARY KEY,kind TEXT NOT NULL,identity BLOB,observed_at TEXT NOT NULL,
-                                       sha256 TEXT,byte_count INTEGER,completed_at TEXT,source_path TEXT);
+                                       sha256 TEXT,byte_count INTEGER,completed_at TEXT,source_path TEXT,copy_observation BLOB);
                     CREATE TABLE refs(digest TEXT PRIMARY KEY);
                     CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT NOT NULL,phase TEXT NOT NULL,detail BLOB);
                 ''')
@@ -583,7 +590,17 @@ class Capture:
             self.check()
             temporary = self.work / ('extent-' + uuid.uuid4().hex)
             with self.working_file(temporary):
-                digest, size = copy_extent(source, temporary, expected, self.check, expected_sha=expected_address, durable=False)
+                options = {}
+                if _replaceable_projection(relative):
+                    def observe(identity):
+                        # Preserve the original census identity. This records a
+                        # new interval observation, never recovery of lost bytes.
+                        self.db.execute('UPDATE files SET copy_observation=? WHERE path=?',
+                                        (canonical_bytes({'semantics': 'opened-replaceable-projection',
+                                                          'source_identity': identity, 'observed_at': stamp(),
+                                                          'census_version_claimed': False}), relative))
+                    options['observe'] = observe
+                digest, size = copy_extent(source, temporary, expected, self.check, expected_sha=expected_address, durable=False, **options)
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if target.exists() and target.is_symlink():
                     raise OSError(f'retained target is redirected: {relative}')
@@ -601,10 +618,15 @@ class Capture:
 
     def streams(self):
         recovery = ({'sha256': digest} for (digest,) in self.db.execute('SELECT digest FROM refs ORDER BY digest'))
-        retained = ({'path': path, 'kind': kind, 'source_identity': strict_json_loads(identity), 'sha256': digest,
-                     'byte_count': size, 'observed_at': observed, 'completed_at': complete,
-                     'role': 'diagnostic-interval'}
-                    for path, kind, identity, digest, size, observed, complete in self.db.execute('SELECT path,kind,identity,sha256,byte_count,observed_at,completed_at FROM files ORDER BY path'))
+        def retained_rows():
+            for path, kind, identity, digest, size, observed, complete, observation in self.db.execute('SELECT path,kind,identity,sha256,byte_count,observed_at,completed_at,copy_observation FROM files ORDER BY path'):
+                row = {'path': path, 'kind': kind, 'source_identity': strict_json_loads(identity), 'sha256': digest,
+                       'byte_count': size, 'observed_at': observed, 'completed_at': complete,
+                       'role': 'diagnostic-interval'}
+                if observation is not None:
+                    row['copy_observation'] = strict_json_loads(observation)
+                yield row
+        retained = retained_rows()
         descriptors = {}
         for name, items in ((RECOVERY, recovery), (RETAINED, retained)):
             descriptors[name] = write_stream(self, name, items)
@@ -701,17 +723,24 @@ def _try_clone_extent(descriptor, target):
     raise OSError(error, os.strerror(error), target)
 
 
-def copy_extent(source, target, expected, check, *, expected_sha=None, durable=True):
+def copy_extent(source, target, expected, check, *, expected_sha=None, durable=True, observe=None):
     """Copy the opened finite extent; appended bytes are outside this observation.
 
     Raw files remain diagnostic even if metadata looks stable: in-place writers
     cannot be proven atomic by a stat check. CAS bytes must match their address.
+    An explicit observer selects the opened version of a replaceable diagnostic
+    projection. It cannot relax a content-addressed extent's identity.
     """
+    if observe is not None and expected_sha is not None:
+        raise ValueError('content-addressed extents cannot be reobserved')
     expected = [int(value) for value in expected]
     descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         before = os.fstat(descriptor)
         actual = [int(value) for value in _identity(before)]
+        if observe is not None and stat.S_ISREG(before.st_mode):
+            expected = actual
+            observe(_identity(before))
         if not stat.S_ISREG(before.st_mode) or actual[:2] != expected[:2] or actual[2] < expected[2]:
             raise OSError(f'uncopied historical extent disappeared/replaced/truncated: {source}')
         # Same-length changes or shrink/regrowth before opening invalidate the planned version.
@@ -923,6 +952,16 @@ def _verify_online_snapshot(root, manifest=None, *, limits=DEFAULT_LIMITS, check
                 if row['kind'] == 'directory' and (not (root / path).is_dir() or (root / path).is_symlink()):
                     raise OSError('retained directory missing/redirected')
                 if row['kind'] == 'file':
+                    observation = row.get('copy_observation')
+                    if observation is not None:
+                        identity = observation.get('source_identity') if isinstance(observation, dict) else None
+                        if (not isinstance(observation, dict) or not _replaceable_projection(path) or observation.get('semantics') != 'opened-replaceable-projection'
+                                or observation.get('census_version_claimed') is not False
+                                or not isinstance(observation.get('observed_at'), str)
+                                or not isinstance(identity, list) or len(identity) != 5
+                                or any(not isinstance(value, str) or not value.isdecimal() for value in identity)
+                                or int(identity[2]) != row['byte_count']):
+                            raise OSError('invalid replaceable projection observation')
                     actual = db.execute('SELECT sha256,byte_count FROM actual WHERE path=?', (path,)).fetchone()
                     if actual != (row['sha256'], row['byte_count']):
                         raise OSError('retained interval identity differs')
