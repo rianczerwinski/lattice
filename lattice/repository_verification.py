@@ -12,6 +12,7 @@ import time
 import uuid
 
 from .canonical import canonical_bytes, strict_json_loads
+from .repository_listing import snapshot_rows
 from .snapshot_repository import RepositoryIntegrityError, atomic, document, exact_id, identity, sha
 from .snapshot_index import checked_path, DEFAULT_LIMITS, SnapshotCancelled, SnapshotResourceRefusal
 
@@ -120,33 +121,44 @@ def verify_namespace(store, body, *, expected=None, recovery=False):
     if body['repository_id'] != store.repo.repository_id:
         raise OSError('wrong checkpoint repository')
     integrity = health(store, recovery=recovery)
-    native = {item['id'] for item in store.repo.snapshots('lattice-purpose:data')}
-    required_native = {receipt['snapshot'] for receipt in body['batches']}
-    parent = body['parent']
-    ancestors = set()
-    immediate_parent = True
-    while parent is not None:
-        if parent in ancestors or parent not in native:
-            raise OSError('checkpoint ancestor missing/cyclic')
-        ancestors.add(parent)
-        old = store.load(parent)
-        if immediate_parent and sha(canonical_bytes(old)) != body['parent_sha256']:
-            raise OSError('checkpoint parent binding differs')
-        immediate_parent = False
-        required_native.update(receipt['snapshot'] for receipt in old['batches'])
-        parent = old['parent']
-    if not required_native <= native:
-        raise OSError('checkpoint batch dependency missing')
-    with sqlite3.connect(store.repo.control / ('verification-'+uuid.uuid4().hex+'.sqlite3')) as seen:
-        # Path checking is independently implemented below. The temporary set is
-        # bounded by the catalog's explicit page limit and spills to SQLite.
+    with closing(sqlite3.connect(store.repo.control / ('verification-'+uuid.uuid4().hex+'.sqlite3'))) as seen, seen:
+        # Disk-backed sets share the existing explicit catalog bound. Native
+        # existence is always freshly observed, never inferred from this cache.
         seen.execute('PRAGMA temp_store=FILE')
         seen.execute('PRAGMA cache_size=-2048')
+        seen.execute('PRAGMA mmap_size=0')
         seen.execute('PRAGMA max_page_count='+str(max(1, store.catalog_bytes//4096)))
-        seen.executescript('CREATE TABLE nodes(id TEXT PRIMARY KEY); CREATE TABLE paths(path TEXT PRIMARY KEY,digest TEXT,size INTEGER); CREATE TABLE parents(path TEXT PRIMARY KEY);')
+        seen.executescript('CREATE TABLE native(id TEXT PRIMARY KEY); CREATE TABLE required(id TEXT PRIMARY KEY); CREATE TABLE ancestors(id TEXT PRIMARY KEY); CREATE TABLE nodes(id TEXT PRIMARY KEY); CREATE TABLE paths(path TEXT PRIMARY KEY,digest TEXT,size INTEGER); CREATE TABLE parents(path TEXT PRIMARY KEY);')
+        with closing(snapshot_rows(store.repo, 'lattice-purpose:data', max_bytes=store.catalog_bytes)) as listing:
+            for item in listing:
+                try:
+                    seen.execute('INSERT INTO native VALUES(?)', (item['id'],))
+                except sqlite3.IntegrityError as error:
+                    raise OSError('duplicate native snapshot identity') from error
+        def require(receipts):
+            seen.executemany('INSERT OR IGNORE INTO required VALUES(?)',
+                             ((exact_id(receipt['snapshot']),) for receipt in receipts))
+        require(body['batches'])
+        parent = body['parent']
+        immediate_parent = True
+        while parent is not None:
+            store.repo.check()
+            exact_id(parent)
+            if seen.execute('SELECT 1 FROM ancestors WHERE id=?', (parent,)).fetchone() or not seen.execute('SELECT 1 FROM native WHERE id=?', (parent,)).fetchone():
+                raise OSError('checkpoint ancestor missing/cyclic')
+            seen.execute('INSERT INTO ancestors VALUES(?)', (parent,))
+            old = store.load(parent)
+            if immediate_parent and sha(canonical_bytes(old)) != body['parent_sha256']:
+                raise OSError('checkpoint parent binding differs')
+            immediate_parent = False
+            require(old['batches'])
+            parent = old['parent']
+        if seen.execute('SELECT id FROM required EXCEPT SELECT id FROM native LIMIT 1').fetchone():
+            raise OSError('checkpoint batch dependency missing')
         stack = [(body['namespace'], '')] if body['namespace'] is not None else []
         count, total, oldest = 0, 0, None
         while stack:
+            store.repo.check()
             digest, prefix = stack.pop()
             exact_id(digest)
             try:
@@ -157,7 +169,7 @@ def verify_namespace(store, body, *, expected=None, recovery=False):
             if row is None or sha(row[0]) != digest:
                 raise OSError('namespace node missing/corrupt')
             locations = store.db.execute('SELECT snapshot FROM locations WHERE digest=? AND member=?', (digest, 'n_'+digest))
-            if not any(native[0] in required_native for native in locations):
+            if not any(seen.execute('SELECT 1 FROM required WHERE id=?', (native[0],)).fetchone() for native in locations):
                 raise OSError('namespace node batch dependency missing')
             value = strict_json_loads(row[0])
             if canonical_bytes(value) != row[0]:
@@ -179,7 +191,7 @@ def verify_namespace(store, body, *, expected=None, recovery=False):
             if not sha(entry['path'].encode()).startswith(prefix):
                 raise OSError('namespace leaf routed to wrong branch')
             digest, size = exact_id(entry['sha256']), entry['byte_count']
-            if type(size) is not int or size < 0 or entry['snapshot'] not in required_native:
+            if type(size) is not int or size < 0 or not seen.execute('SELECT 1 FROM required WHERE id=?', (entry['snapshot'],)).fetchone():
                 raise OSError('namespace object dependency missing')
             stored = store.db.execute('SELECT digest,size,verified FROM locations WHERE snapshot=? AND member=?', (entry['snapshot'],entry['member'])).fetchone()
             if stored != (digest,size,entry['verified_epoch']):
@@ -226,7 +238,7 @@ class Scrubber:
         # Native listing is output-bounded. Manifest import is separately bounded
         # so a fresh operator cannot turn one scrub opportunity into a full read.
         imported, complete = 0, True
-        for snapshot in self.repo.snapshots('lattice-purpose:data'):
+        for snapshot in snapshot_rows(self.repo, 'lattice-purpose:data', max_bytes=self.store.catalog_bytes):
             native = exact_id(snapshot['id'])
             if self.store.db.execute('SELECT 1 FROM coverage WHERE snapshot=?',(native,)).fetchone():
                 continue

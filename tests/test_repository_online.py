@@ -212,7 +212,7 @@ def test_native_baseline_authority_rejects_catalog_and_intent_forgeries(tmp_path
         native = second['snapshot']
         body = store.load(native)
         leaf = store.lookup(body['namespace'],'opaque')
-        real_dump,real_snapshots = repo.dump,repo.snapshots
+        real_dump,real_run = repo.dump,repo.run
         def metadata_only(snapshot,member,**kwargs):
             assert member != leaf['member'], 'authority check read old opaque payload'
             return real_dump(snapshot,member,**kwargs)
@@ -242,10 +242,17 @@ def test_native_baseline_authority_rejects_catalog_and_intent_forgeries(tmp_path
         with pytest.raises(OSError,match='native batch intent differs'):
             snapshot_verification.verified_repository_baseline(store,native)
         monkeypatch.setattr(repo,'dump',metadata_only)
-        monkeypatch.setattr(repo,'snapshots',lambda tag:[r for r in real_snapshots(tag) if r['id'] != first['snapshot']])
+        def missing_ancestor(arguments, **kwargs):
+            result = real_run(arguments, **kwargs)
+            if arguments == ['snapshots', '--json', '--tag', 'lattice-purpose:data']:
+                missing = tmp_path/'native-listing-missing-ancestor.json'
+                missing.write_text(json.dumps([r for r in json.loads(result.read_bytes()) if r['id'] != first['snapshot']]))
+                return missing
+            return result
+        monkeypatch.setattr(repo,'run',missing_ancestor)
         with pytest.raises(OSError,match='ancestor missing'):
             snapshot_verification.verified_repository_baseline(store,native)
-        monkeypatch.setattr(repo,'snapshots',real_snapshots)
+        monkeypatch.setattr(repo,'run',real_run)
         # A native root can carry a stale/misbound semantic claim. Native
         # storage alone cannot turn it into valid sparse reuse authority.
         bad = store.publish('badqualification',[],baseline=native,
