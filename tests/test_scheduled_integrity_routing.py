@@ -146,6 +146,7 @@ def test_operator_ack_loss_consumes_resolution_without_new_step(tmp_path,monkeyp
         state['intents']['a'*64]={'check_id':'b'*32}
         raise OSError('planted operator acknowledgment loss after native resolution')
     monkeypatch.setattr(integrity,'Scrubber',lambda *a:SimpleNamespace(step=step,
+        retire_resolved=lambda state:calls.append('retire-resolved'),
         enroll=lambda **k:calls.append('import-receipt'),status=lambda:{'oldest_verified_epoch':1234}))
     monkeypatch.setattr(integrity,'health',lambda *a:calls.append('health'))
     with reservation(tmp_path) as fd:
@@ -153,7 +154,7 @@ def test_operator_ack_loss_consumes_resolution_without_new_step(tmp_path,monkeyp
             integrity.run(setting,lease_fds=(fd,))
         result=integrity.run(setting,lease_fds=(fd,))
     assert result['state']=='complete'
-    assert calls==['step','health','import-receipt'], 'completed native resolution was replayed or health bypassed'
+    assert calls==['step','health','retire-resolved','import-receipt'], 'completed native resolution was replayed or health/retirement bypassed'
     assert result['coverage']['oldest_verified_epoch']==1234
 
 
