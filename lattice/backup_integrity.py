@@ -4,6 +4,7 @@ The native intents/resolutions own work identity and completed coverage. This
 adapter retains only invocation bindings and observations, never another queue.
 """
 from contextlib import closing
+from dataclasses import replace
 import math
 from pathlib import Path
 import sys
@@ -84,7 +85,13 @@ def run(config, *, lease_fds=()):
     attempt_id = uuid.uuid4().hex
     control = Path(config['backend']['control'])
     cancel_path = control / 'scheduled-integrity-cancel.json'
+    from .backup_pressure import PhasePressure
+    limits = RepositoryLimits(**config['backend'].get('limits', {}))
+    limits = replace(limits, min_free_bytes=max(limits.min_free_bytes,
+        worker.CaptureLimits(**config['capture_limits']).min_free_bytes))
+    pressure = PhasePressure(control, growth_bytes=budget['reservation_bytes'], min_free_bytes=limits.min_free_bytes)
     def stopped():
+        pressure.check()
         if cancel_path.exists() and document(cancel_path)['attempt_id'] == attempt_id:
             raise SnapshotCancelled('scheduled integrity cancelled; native units retained')
         if time.monotonic() - started >= budget['max_seconds']:
@@ -125,13 +132,13 @@ def run(config, *, lease_fds=()):
         observation = {'state': 'running', 'invocation': home.name, 'attempt_id': attempt_id, 'started_epoch': epoch,
                        'observed_epoch': epoch, 'resumed': resume, 'coverage': (previous or {}).get('coverage')}
         def observe(**values):
-            observation.update(values, observed_epoch=time.time(), elapsed_seconds=time.monotonic()-started)
+            observation.update(values, observed_epoch=time.time(), elapsed_seconds=time.monotonic()-started,
+                               phase_pressure=pressure.observation)
             atomic(home / 'status.json', observation)
             atomic(pointer, observation)
         observe()
         try:
             stopped()
-            limits = RepositoryLimits(**backend['limits'])
             repo = Repository(backend['repository'], backend['kit'], backend['control'],
                 limits=limits, cancel=stopped, inherited_fds=(*descriptors, lease.fd))
             with repo.operation(lease), closing(Checkpoints(repo, catalog_bytes=budget['catalog_bytes'],
@@ -168,6 +175,7 @@ def run(config, *, lease_fds=()):
                                 reason='no batch fits this opportunity; coverage remains pending, increase explicit byte/time budgets if persistent')
                         return dict(observation)
                     remaining = []
+                pressure.check(force=True)
                 observe(state='paused' if remaining else 'complete', coverage=result,
                         remaining_intents=remaining, time_bound_basis='cooperative deadline; native sampling up to one second and settlement up to four seconds; metadata work separately bounded')
                 return dict(observation)

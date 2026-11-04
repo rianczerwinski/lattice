@@ -6,7 +6,7 @@ including constructor probes. Unsupported assemblies refuse before dispatch.
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import inspect
 from pathlib import Path
 import sqlite3
@@ -122,14 +122,24 @@ def capture(request, attempt, *, inherited_fds):
     from . import backup_worker as worker
     from .repository_checkpoint import Checkpoints
     backend = request['backend']
+    from .backup_pressure import PhasePressure
+    limits = RepositoryLimits(**backend['limits'])
+    limits = replace(limits, min_free_bytes=max(limits.min_free_bytes, request['capture_limits']['min_free_bytes']))
+    pressure = PhasePressure(backend['control'],
+        growth_bytes=request['limits'].get('max_volume_growth_bytes'), min_free_bytes=limits.min_free_bytes)
+    def stopped():
+        pressure.check()
+        return (attempt / 'cancel.json').exists()
     repo = Repository(backend['repository'], backend['kit'], backend['control'],
-        limits=RepositoryLimits(**backend['limits']),
-        cancel=lambda: (attempt / 'cancel.json').exists(), inherited_fds=inherited_fds)
+        limits=limits, cancel=stopped, inherited_fds=inherited_fds)
     lease = OperationLease.inherited(repo.path, worker._read(attempt / 'launch.json')['operation_fd'])
     store = Checkpoints(repo)
     try:
         with repo.operation(lease):
-            return _capture_owned(request, attempt, repo, store, lease)
+            result = _capture_owned(request, attempt, repo, store, lease)
+            pressure.check(force=True)
+            result['native_phase_pressure'] = pressure.observation
+            return result
     finally:
         store.close()
 

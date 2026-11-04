@@ -107,7 +107,7 @@ def predecessor_preflight(controller):
         os.close(lease)
 
 
-def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=None, estimate_seconds=30, control_context=None, result_out=None, extra_bytes=0, preflight=None):
+def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=None, estimate_seconds=30, control_context=None, result_out=None, extra_bytes=0, preflight=None, admission=None):
     status_path = state / 'lattice-backup.json'
     status = {'started': time.time(), 'checked_at': time.time(), 'dataRoot': str(data_root), 'phase': 'preflight', 'severity': 'warn', 'headline': 'checking backup admission'}
     status.update(control_context or {})
@@ -122,7 +122,13 @@ def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=Non
                           estimationBasis='current source metadata; concurrent growth and native aggregate peak are not bounded by this estimate',
                           headline='estimating installed Lattice backup')
             storage.atomic_json(status_path, status)
-        total, items = estimate(data_root, files, roots, deadline=started + estimate_seconds, progress=progress)
+        if admission is None:
+            total, items = estimate(data_root, files, roots, deadline=started + estimate_seconds, progress=progress)
+        else:
+            status.update(phase='admitting-native', estimationBasis='configured phase growth budgets; sampled enforcement, not a hard allocation cap',
+                          headline='admitting bounded native phases without a source-size walk')
+            storage.atomic_json(status_path, status)
+            total, items = admission()
         total += extra_bytes
         status.update(plannedBytes=total, sources=items, estimationComplete=True)
         gate = reserve or storage.reservation
@@ -222,21 +228,55 @@ def main(*, result_out=None):
             raise ValueError('resume reason differs from retained job')
         if retained.get('consumer', {}).get('configuration') != config:
             raise ValueError('resume configuration differs from retained job')
-    def invoke(fd):
-        integrity = None
+    # A finite selected worker growth threshold permits constant-time admission.
+    # Unbounded/legacy configurations retain their existing census route.
+    growth = config['worker_limits'].get('max_volume_growth_bytes')
+    from lattice.snapshot_capture import CaptureLimits
+    from lattice.snapshot_repository import RepositoryLimits
+    floor = max(CaptureLimits(**config['capture_limits']).min_free_bytes,
+                RepositoryLimits(**config.get('backend', {}).get('limits', {})).min_free_bytes)
+    fast_native = (config.get('backend', {}).get('kind') == 'restic-online-v1'
+                   and type(growth) is int and growth > 0 and floor >= storage.OPERATING_RESERVE)
+    integrity = None
+    def integrity_opportunity(fd):
         if config.get('integrity') is not None:
             from lattice.backup_integrity import run as integrity_run
             from lattice.snapshot_index import SnapshotResourceRefusal
             try:
-                integrity = integrity_run(config, lease_fds=(fd,))
+                result = integrity_run(config, lease_fds=(fd,))
             except (BlockingIOError, SnapshotResourceRefusal) as error:
                 # A bounded maintenance opportunity is not a prerequisite for
                 # capture. The worker's owner health gate still refuses known
                 # corruption or unresolved native intent under its own lease.
-                integrity = {'state': 'deferred', 'cause': type(error).__name__, 'message': str(error),
+                result = {'state': 'deferred', 'cause': type(error).__name__, 'message': str(error),
                              'basis': 'capture remains subject to independent repository health admission'}
-            if integrity['state'] not in {'complete', 'deferred'}:
-                raise RuntimeError('native integrity recovery requires continuation: ' + integrity['state'])
+            if result['state'] not in {'complete', 'deferred'}:
+                raise RuntimeError('native integrity recovery requires continuation: ' + result['state'])
+            return result
+        return None
+    def native_admission():
+        nonlocal integrity
+        # Integrity outputs remain on disk. Re-admission after its lease closes
+        # charges them through current free space; never subtract retained bytes
+        # from the next phase's capacity or promise their eventual deletion.
+        # Give optional maintenance only headroom beyond the next capture's
+        # budget. Contention can still change it; capture rechecks under lock.
+        if config.get('integrity') is not None:
+            try:
+                with storage.reservation(args.data_root, integrity_reservation(config),
+                        owner='lattice-backup-integrity', state=storage.STATE, reserve_bytes=floor + growth) as fd:
+                    integrity = integrity_opportunity(fd)
+            except storage.InsufficientSpace as error:
+                integrity = {'state': 'deferred', 'cause': type(error).__name__, 'message': str(error)}
+        return growth, [{'phase': 'backup', 'growthBudgetBytes': growth,
+            'operatingReserveBytes': floor, 'integrityOpportunity': integrity,
+            'basis': 'separate serial phase leases; existing retained bytes remain charged through current free space'}]
+    def native_reservation(path, planned, **kwargs):
+        return storage.reservation(path, planned, **kwargs, reserve_bytes=floor)
+    def invoke(fd):
+        nonlocal integrity
+        if not fast_native:
+            integrity = integrity_opportunity(fd)
         # Popen.pass_fds transfers the actual locked open description twice:
         # wrapper -> detached supervisor -> capture/independent verifier child.
         if args.resume_job:
@@ -271,7 +311,9 @@ def main(*, result_out=None):
             time.sleep(config['worker_limits'].get('poll_seconds', 0.5))
     return execute(args.data_root, SNAPSHOT_CONTENT_FILES, SNAPSHOT_CONTENT_ROOTS, invoke,
                    state=storage.STATE, estimate_seconds=config['worker_limits']['wall_seconds'],
-                   extra_bytes=integrity_reservation(config),
+                   extra_bytes=0 if fast_native else integrity_reservation(config),
+                   admission=native_admission if fast_native else None,
+                   reserve=native_reservation if fast_native else None,
                    preflight=None if args.resume_job else lambda: predecessor_preflight(controller),
                    control_context={**context, 'control_root': str(controller.root), 'operator_configuration': str(config_path.resolve())}, result_out=result_out)
 
