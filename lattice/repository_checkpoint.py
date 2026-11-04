@@ -280,6 +280,64 @@ class Checkpoints:
             else:
                 stack.extend(node['children'].values())
 
+    def merge_edits(self, job, root, edits):
+        """Merge hash-ordered disk-spooled edits into the persistent radix trie.
+
+        Two lookahead rows and at most 64 radix frames are live in Python.
+        Each changed branch is written only after its final children are known;
+        no intermediate root enters the catalog or native admission stream.
+        Untouched subtrees, including their verification epochs, stay shared.
+        Edits are (path hash, canonical leaf bytes or None for exact removal).
+        The caller validates removals and collision-free paths before dispatch.
+        """
+        edits = iter(edits)
+        first, second = next(edits, None), next(edits, None)
+
+        def consume():
+            nonlocal first, second
+            current = first
+            first, second = second, next(edits, None)
+            return current
+
+        def merge(current, prefix):
+            self.repo.check()
+            if first is None or not first[0].startswith(prefix):
+                return current
+            value = self.node(current) if current else None
+            leaf = value['leaf'] if value is not None and 'leaf' in value else None
+            old_key = path_key(leaf['path']) if leaf is not None else None
+            single = second is None or not second[0].startswith(prefix)
+            if single and (current is None or old_key == first[0]):
+                key, raw = consume()
+                if raw is None:
+                    if leaf is None:
+                        raise OSError('namespace removal target missing')
+                    return self.remove(job, current, leaf['path'], len(prefix))
+                entry = strict_json_loads(raw)
+                if leaf is not None and leaf['path'] != entry['path']:
+                    raise OSError('path hash collision; refuse ambiguous namespace')
+                return self.put_node(job, {'leaf': entry})
+            if len(prefix) >= 64:
+                raise OSError('path hash collision; refuse ambiguous namespace')
+            children = {}
+            for branch in '0123456789abcdef':
+                previous = (current if old_key[len(prefix)] == branch else None) if leaf is not None else (
+                    value['children'].get(branch) if value is not None else None)
+                child = merge(previous, prefix + branch)
+                if child is not None:
+                    children[branch] = child
+            if not children:
+                return None
+            # A formerly absent/leaf subtree need not gain a redundant branch
+            # after a removal. Existing internal depths must remain unchanged.
+            if (value is None or leaf is not None) and len(children) == 1:
+                child = next(iter(children.values()))
+                if 'leaf' in self.node(child):
+                    return child
+            return self.put_node(job, {'children': children})
+
+        return merge(root, '')
+
     def remove(self, job, root, name, depth=0):
         """Remove one checked leaf without changing surviving branch depths.
 
@@ -417,8 +475,9 @@ class Checkpoints:
                     health(self)
                     return document(done)
                 raise OSError('selected checkpoint changed; refuse displacing another root')
+            state.execute('CREATE TEMP TABLE edits(key TEXT PRIMARY KEY,raw BLOB)')
             for name, _ in state.execute('SELECT * FROM deletions ORDER BY path'):
-                root = self.remove(job, root, name)
+                state.execute('INSERT INTO edits VALUES(?,NULL)', (path_key(name),))
             receipts = []
             metrics_before = dict(self.repo.metrics)
             batch, batch_bytes, sequence = {}, 0, 0
@@ -452,11 +511,14 @@ class Checkpoints:
                     continue
                 location = self.db.execute("SELECT snapshot,member,verified FROM locations WHERE digest=? AND member=? ORDER BY verified DESC LIMIT 1", (digest, 'o_'+digest)).fetchone()
                 entry = {'path': name, 'sha256': digest, 'byte_count': size, 'snapshot': location[0], 'member': location[1], 'verified_epoch': location[2]}
-                root = self.replace(job, root, entry)
+                try:
+                    state.execute('INSERT INTO edits VALUES(?,?)', (path_key(name), canonical_bytes(entry)))
+                except sqlite3.IntegrityError as error:
+                    raise OSError('path hash collision; refuse ambiguous namespace') from error
+            root = self.merge_edits(job, root, state.execute('SELECT key,raw FROM edits ORDER BY key'))
             self.db.commit()
-            # Every pending node is bounded and admitted; unchanged nodes are not
-            # exported again. Obsolete intermediate nodes are harmless retained
-            # metadata, not a reason to prune another checkpoint's dependencies.
+            # Only final changed nodes were built; unchanged nodes stay shared.
+            # Exact retry rebuilds the same graph and native batch intents.
             pending = self.db.execute('SELECT nodes.digest,nodes.raw FROM pending JOIN nodes USING(digest) WHERE job=? ORDER BY digest', (job,))
             group, raw_nodes, count_bytes, sequence = {}, {}, 0, 0
             def nodes_batch():
