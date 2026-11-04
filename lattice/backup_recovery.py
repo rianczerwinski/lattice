@@ -145,7 +145,8 @@ def native_candidates(store, *, source, operator):
     # metadata to distinguish roots; native upload order is not recovery order.
     from .snapshot_repository import document, exact_id
     found = []
-    for item in store.repo.snapshots('lattice-purpose:data'):
+    from .repository_listing import snapshot_rows
+    for item in snapshot_rows(store.repo, 'lattice-purpose:data', max_bytes=store.catalog_bytes):
         snapshot = exact_id(item['id'])
         batch = document(store.repo.dump(snapshot, 'batch.json'))
         if (batch.get('contract_version') != 'LatticeRepositoryBatch/1.0'

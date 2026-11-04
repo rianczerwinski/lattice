@@ -122,7 +122,9 @@ def exact_id(value):
 class RepositoryLimits:
     batch_bytes: int = 64 * 1024 * 1024
     large_file_bytes: int = 16 * 1024 * 1024 * 1024
-    batch_files: int = 256
+    # Calibrated native count; shared by publication, kit recovery and scrub.
+    # Explicit smaller operator caps remain authoritative.
+    batch_files: int = 2048
     command_seconds: float = 120.0
     command_output_bytes: int = 8 * 1024 * 1024
     min_free_bytes: int = 64 * 1024 * 1024
