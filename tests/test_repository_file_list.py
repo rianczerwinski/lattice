@@ -99,8 +99,8 @@ def test_restart_reuses_exact_unit_and_list(tmp_path, monkeypatch, boundary):
     assert set(receipt['files'])==set(data)
 
 
-def test_default_cap_unchanged_and_explicit_cap_enforced(tmp_path):
-    assert sr.RepositoryLimits().batch_files==2048
+def test_operational_default_and_explicit_cap_enforced(tmp_path):
+    assert sr.RepositoryLimits().batch_files==8192
     assert sr.RepositoryLimits().batch_bytes==67108864
     repo,native=repository(tmp_path,batch_files=2)
     with pytest.raises(sr.SnapshotResourceRefusal):repo.admit('limit',inputs(tmp_path,3))

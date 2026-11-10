@@ -46,7 +46,7 @@ def reader(tmp_path, count, *, limits=None, defect=None, nodes=False):
     return repo, manifest, restored
 
 
-@pytest.mark.parametrize('count', [256, 2048])
+@pytest.mark.parametrize('count', [256, 2048, 8192])
 def test_default_reader_accepts_legacy_and_selected_batches(tmp_path, count):
     repo, expected, calls = reader(tmp_path, count)
     target, manifest = repo.read_batch('b' * 64)
@@ -61,13 +61,13 @@ def test_default_reader_accepts_legacy_and_selected_batches(tmp_path, count):
     ('oversize', SnapshotResourceRefusal, 'batch bounds'),
 ])
 def test_selected_batch_keeps_membership_hash_and_byte_guards(tmp_path, defect, exception, message):
-    repo, _, calls = reader(tmp_path, 2048, defect=defect)
+    repo, _, calls = reader(tmp_path, 8192, defect=defect)
     with pytest.raises(exception, match=message):
         repo.read_batch('b' * 64)
     assert len(calls) == (0 if defect == 'oversize' else 1)
 
 
-@pytest.mark.parametrize('count,limit', [(2049, None), (257, 256)])
+@pytest.mark.parametrize('count,limit', [(8193, None), (2049, 2048), (257, 256)])
 def test_count_cap_refuses_before_restore(tmp_path, count, limit):
     limits = RepositoryLimits() if limit is None else RepositoryLimits(batch_files=limit)
     repo, _, calls = reader(tmp_path, count, limits=limits)
@@ -76,7 +76,7 @@ def test_count_cap_refuses_before_restore(tmp_path, count, limit):
     assert calls == []
 
 
-@pytest.mark.parametrize('count', [256, 2048])
+@pytest.mark.parametrize('count', [256, 2048, 8192])
 def test_catalog_free_node_reconstruction_keeps_epoch(tmp_path, count):
     repo, manifest, calls = reader(tmp_path, count, nodes=True)
     receipt = {'repository_id': repo.repository_id, 'snapshot': 'b' * 64,
@@ -92,7 +92,7 @@ def test_catalog_free_node_reconstruction_keeps_epoch(tmp_path, count):
         store.close()
 
 
-@pytest.mark.parametrize('count', [256, 2048])
+@pytest.mark.parametrize('count', [256, 2048, 8192])
 def test_scrub_readback_accepts_both_counts(tmp_path, count, monkeypatch):
     repo, manifest, calls = reader(tmp_path, count)
     store = Checkpoints(repo)
@@ -132,10 +132,10 @@ def test_recovery_entrypoint_passes_selected_or_default_limits(tmp_path, monkeyp
         paths[2].mkdir()
         return SimpleNamespace(control=paths[2], limits=limits)
     monkeypatch.setattr(repository_module, 'Repository', repository)
-    operator = {'backend': {'kind': 'restic-online-v1', 'limits': {'batch_files': 2048}}} if selected else None
+    operator = {'backend': {'kind': 'restic-online-v1', 'limits': {'batch_files': 8192}}} if selected else None
     with backup_recovery.repository_store(source=tmp_path / 'unavailable-source', operator=operator,
             repository=paths[0], kit=paths[1], control=paths[2]):
-        assert observed[0].batch_files == 2048
+        assert observed[0].batch_files == 8192
 
 
 @pytest.mark.parametrize('truncated', [False, True])
