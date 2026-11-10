@@ -79,6 +79,45 @@ class BatchManifest:
         return value
 
 
+def admission_file_list(work, intent, staging, check):
+    """Bind bounded native transport to the existing immutable batch intent.
+
+    Restic --files-from-raw is literal and NUL-delimited (including the final
+    NUL). Admission names are restricted to flat ASCII before reaching here.
+    Controls stay outside stage, so neither they nor abandoned staging files
+    enter the snapshot. Existing named controls must match; never repair drift.
+    The caller synchronizes this group before any native backup dispatch.
+    """
+    raw = b''.join(name.encode('ascii') + b'\0'
+                   for name in [*sorted(intent['files']), 'batch.json'])
+    path = work / 'files.raw'
+    binding = canonical_bytes({
+        'contract_version': 'LatticeAdmissionFileList/1.0',
+        'intent_sha256': sha(canonical_bytes(intent)),
+        'transport': '--files-from-raw', 'path': path.name,
+        'sha256': sha(raw), 'byte_count': len(raw),
+        'member_count': len(intent['files']) + 1,
+    })
+    record = work / 'file-list.json'
+    if record.exists() and not path.exists():
+        raise OSError('admission file list missing; retained binding forbids regeneration')
+    for target, content in ((path, raw), (record, binding)):
+        expected = (sha(content), len(content))
+        check()
+        if target.exists() or target.is_symlink():
+            descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, 'rb') as incoming:
+                if (not stat.S_ISREG(os.fstat(incoming.fileno()).st_mode)
+                        or incoming.read(len(content) + 1) != content):
+                    raise OSError('admission file list differs; no automatic retry')
+            staging.files.append(target)
+            staging.directories.add(target.parent)
+        else:
+            staging.stage(target, expected, lambda out, content=content: out.write(content),
+                          check=check)
+    return path
+
+
 def stage_verified(path, expected, write, *, check, checkpoint=None):
     """Only complete, verified bytes reach a reusable member name.
 
@@ -445,7 +484,7 @@ class Repository:
             raise SnapshotResourceRefusal('immutable batch exceeds declared bound')
         expected = {}
         for name, (_, digest, size) in sorted(files.items()):
-            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', name) or name in ('.', '..') or type(size) is not int or size < 0:
+            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', name) or name in ('.', '..', 'batch.json', '.staging-candidates') or type(size) is not int or size < 0:
                 raise ValueError('invalid logical admission')
             expected[name] = {'sha256': exact_id(digest), 'byte_count': size}
         intent = {'contract_version': 'LatticeRepositoryBatch/1.0', 'repository_id': self.repository_id, 'unit': unit, 'purpose':purpose, 'files': expected}
@@ -542,10 +581,13 @@ class Repository:
     def _admit_prepared(self, unit, files, intent, work, purpose, *, on_verified=None):
         expected = intent['files']
         tag = 'lattice-unit:' + sha(canonical_bytes(intent))
+        staging = StagingBatch(work)
+        file_list = admission_file_list(work, intent, staging, self.check)
         matches = self.snapshots(tag)
         if len(matches) > 1:
             raise OSError('ambiguous native admission identity')
         if matches:
+            staging.sync()
             snapshot = exact_id(matches[0]['id'])
         else:
             if (work / 'receipt.json').exists():
@@ -557,7 +599,6 @@ class Repository:
             stage.mkdir(mode=0o700, exist_ok=True)
             if payload is not None:
                 payload.created(stage)
-            staging = StagingBatch(work)
             for name, (source, digest, size) in files.items():
                 target = stage / name
                 def write(outgoing):
@@ -583,7 +624,8 @@ class Repository:
             staging.sync()
             # Relative entries yield a repository tree independent of staging path.
             result = self.run(['backup', '--json', '--no-scan', '--force', '--parent', '', '--read-concurrency', '1',
-                               '--tag', tag, '--tag', 'lattice-purpose:'+purpose, '--', *sorted(expected), 'batch.json'], cwd=stage)
+                               '--tag', tag, '--tag', 'lattice-purpose:'+purpose,
+                               '--files-from-raw', str(file_list.absolute())], cwd=stage)
             summaries = [strict_json_loads(row) for row in result.read_bytes().splitlines()]
             snapshot = exact_id(next(row['snapshot_id'] for row in summaries if row.get('message_type') == 'summary'))
             if self.fault:

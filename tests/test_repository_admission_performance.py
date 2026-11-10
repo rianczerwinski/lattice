@@ -23,7 +23,9 @@ class Transport:
         self.calls.append(tuple(args))
         output = self.root / ('output-' + str(len(self.calls)))
         if args[0] == 'backup':
-            names = args[args.index('--') + 1:]
+            raw = Path(args[args.index('--files-from-raw') + 1]).read_bytes()
+            assert raw.endswith(b'\0')
+            names = raw[:-1].decode('ascii').split('\0')
             payload = {name: (cwd / name).read_bytes() for name in names}
             snapshot = sr.sha(canonical_bytes([len(self.snapshots), sorted(payload)]))
             tags = [args[i+1] for i, v in enumerate(args) if v == '--tag']
@@ -89,7 +91,8 @@ def test_group_orders_data_before_backup_restore_before_receipt(tmp_path, monkey
     original_atomic = sr.atomic
     original_run = repo.run
     def sync(root, paths, directories):
-        assert set(paths) == {repo.control/'batch-first'/'stage'/name for name in [*files, 'batch.json']}
+        assert set(paths) == ({repo.control/'batch-first'/'stage'/name for name in [*files, 'batch.json']}
+                              | {repo.control/'batch-first'/n for n in ('files.raw', 'file-list.json')})
         assert all(p.exists() for p in directories)
         assert all(sr.identity(repo.control/'batch-first'/'stage'/n) == v[1:] for n,v in files.items())
         events.append('durable')
@@ -164,7 +167,7 @@ def test_barrier_failure_retains_reusable_stage_without_receipt(tmp_path, monkey
     barriers=[]
     monkeypatch.setattr(sr, 'sync_checkpoint', lambda root,files,dirs: barriers.append(list(files)))
     receipt=second.admit('retry',broken)
-    assert len(barriers)==1 and len(barriers[0])==len(data)+1
+    assert len(barriers)==1 and len(barriers[0])==len(data)+3
     assert {n:(stage/n).stat().st_ino for n in data} == inodes
     assert receipt['snapshot'] in native.snapshots
 
