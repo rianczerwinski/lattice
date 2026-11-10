@@ -101,7 +101,7 @@ class ExecutionSupervisor:
         self._recovery_stop = threading.Event()
         self._recovery_queue = queue.Queue(maxsize=32)
         self._legacy_steps = {}
-        self._recovery_pending = set()
+        self._recovery_pending = {}
         self._recovery_lock = threading.Lock()
         self._recovery_scan = False
         self._recovery_running = False
@@ -109,13 +109,46 @@ class ExecutionSupervisor:
         self._recovery_loop = None
         self._recovery_work: asyncio.Future | None = None
         self._startup_recovery_failures = deque(maxlen=32)
+        self._startup_recovery_lock = threading.Lock()
+        # Fixed component summaries retain current errors independently of the
+        # bounded diagnostic window. A retry clears only its own full pass.
+        self._startup_recovery_status = {
+            component: {'state':'pending', 'failure':None}
+            for component in ('batch', 'conversations', 'observations')
+        }
         self._observation_progress = {'quanta':0,'failures':0,'queue_highwater':0,'active':None,'discovered':0}
 
     @property
     def startup_recovery_failures(self) -> list[dict[str, str]]:
-        # FastAPI's typed health serializer requires a JSON list. Keep only a
-        # bounded diagnostic window internally; per-attempt receipts persist.
-        return list(self._startup_recovery_failures)
+        with self._startup_recovery_lock:
+            return [dict(item['failure']) for item in self._startup_recovery_status.values()
+                    if item['failure'] is not None]
+
+    @property
+    def startup_recovery_history(self) -> list[dict[str, str]]:
+        # Per-attempt ledger receipts remain durable beyond this boot's window.
+        with self._startup_recovery_lock:
+            return [dict(item) for item in self._startup_recovery_failures]
+
+    @property
+    def startup_recovery_status(self) -> dict:
+        with self._startup_recovery_lock:
+            return {key: {'state':item['state'], 'error':(item['failure'] or {}).get('error')}
+                    for key, item in self._startup_recovery_status.items()}
+
+    def _set_startup_recovery_state(self, component, state, failure=None):
+        with self._startup_recovery_lock:
+            current = self._startup_recovery_status[component]
+            current['state'] = state
+            if state == 'ready':
+                current['failure'] = None
+            elif failure is not None:
+                current['failure'] = failure
+
+    def _startup_failed(self, component, failure):
+        with self._startup_recovery_lock:
+            self._startup_recovery_status[component] = {'state':'failed', 'failure':failure}
+            self._startup_recovery_failures.append(failure)
 
     async def start(self, *, recovering: bool = False) -> int:
         if not recovering and await asyncio.to_thread(Maintenance(self.store).held):
@@ -137,29 +170,40 @@ class ExecutionSupervisor:
     async def dispatch_pending(self) -> int:
         if await asyncio.to_thread(Maintenance(self.store).held):
             return 0
-        from .historical_restore import is_historical
-        pages = self.store._startup_pages('invocation_batch_members', "SELECT m.rowid AS _cursor,b.batch_id,b.project_id,m.spec_id,m.invocation_id FROM invocation_batches b JOIN invocation_batch_members m USING(batch_id) JOIN invocations i USING(invocation_id) WHERE i.state='sealed' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.invocation_id=m.invocation_id)", cursor_column='m.rowid')
-        dispatched = 0
-        async for member in self._startup_items(pages):
-            if await asyncio.to_thread(is_historical, self.store, 'invocations', member['invocation_id']):
-                continue
-            try:
-                await self.execute(
-                    member["invocation_id"],
-                    ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}"),
-                )
-                dispatched += 1
-            except MaintenanceDeferred:
-                break
-            except Exception as error:
-                failure = {"batch_id": member["batch_id"], "spec_id": member["spec_id"], "invocation_id": member["invocation_id"], "error": f"{type(error).__name__}: {error}"}
-                self._startup_recovery_failures.append(failure)
-                from .conversation_service import ConversationService
-                await asyncio.to_thread(ConversationService(self.store).dispatch_failed, member['invocation_id'],error)
+        self._set_startup_recovery_state('batch', 'running')
+        try:
+            from .historical_restore import is_historical
+            pages = self.store._startup_pages('invocation_batch_members', "SELECT m.rowid AS _cursor,b.batch_id,b.project_id,m.spec_id,m.invocation_id FROM invocation_batches b JOIN invocation_batch_members m USING(batch_id) JOIN invocations i USING(invocation_id) WHERE i.state='sealed' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.invocation_id=m.invocation_id)", cursor_column='m.rowid')
+            dispatched = 0
+            complete = True
+            async for member in self._startup_items(pages):
+                if await asyncio.to_thread(is_historical, self.store, 'invocations', member['invocation_id']):
+                    continue
                 try:
-                    await asyncio.to_thread(self.store.record_event, project_id=member["project_id"], event_type="invocation-batch.recovery-failed", subject_type="invocation", subject_id=member["invocation_id"], payload=failure)
-                except Exception as receipt_error:
-                    failure["receipt_error"] = f"{type(receipt_error).__name__}: {receipt_error}"
+                    await self.execute(
+                        member["invocation_id"],
+                        ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}"),
+                    )
+                    dispatched += 1
+                except MaintenanceDeferred:
+                    self._set_startup_recovery_state('batch', 'pending')
+                    complete = False
+                    break
+                except Exception as error:
+                    failure = {"batch_id": member["batch_id"], "spec_id": member["spec_id"], "invocation_id": member["invocation_id"], "error": f"{type(error).__name__}: {error}"}
+                    self._startup_failed('batch', failure)
+                    complete = False
+                    from .conversation_service import ConversationService
+                    await asyncio.to_thread(ConversationService(self.store).dispatch_failed, member['invocation_id'],error)
+                    try:
+                        await asyncio.to_thread(self.store.record_event, project_id=member["project_id"], event_type="invocation-batch.recovery-failed", subject_type="invocation", subject_id=member["invocation_id"], payload=failure)
+                    except Exception as receipt_error:
+                        failure["receipt_error"] = f"{type(receipt_error).__name__}: {receipt_error}"
+            if complete:
+                self._set_startup_recovery_state('batch', 'ready')
+        except Exception as error:
+            self._startup_failed('batch', {'error':f'{type(error).__name__}: {error}'})
+            raise
         await self._dispatch_queued_conversations()
         return dispatched
 
@@ -185,9 +229,8 @@ class ExecutionSupervisor:
         def finished(completed):
             self._conversation_dispatch_tasks.discard(completed)
             if not completed.cancelled():
-                error = completed.exception()
-                if error is not None:
-                    self._startup_recovery_failures.append({'error': f'{type(error).__name__}: {error}'})
+                # The dispatch boundary records the failure before this callback.
+                completed.exception()
             if self._conversation_kick_pending and not self._stopping:
                 self.kick_conversations()
         task.add_done_callback(finished)
@@ -197,19 +240,27 @@ class ExecutionSupervisor:
         async with self._conversation_dispatch_lock:
             if await asyncio.to_thread(Maintenance(self.store).held):
                 return
-            pages = self.store._startup_pages('conversation_rounds', "SELECT rowid AS _cursor,conversation_id,round_id FROM conversation_rounds WHERE state='queued'")
-            async for row in self._startup_items(pages):
-                from .historical_restore import is_historical
-                if await asyncio.to_thread(is_historical, self.store, 'conversation_rounds', row['round_id']):
-                    continue
-                if self._stopping:
-                    return
-                try:
-                    await ConversationService(self.store,self).dispatch(row['conversation_id'])
-                except MaintenanceDeferred:
-                    return
-                except Exception as error:
-                    await asyncio.to_thread(self._queued_dispatch_failed, row, error)
+            self._set_startup_recovery_state('conversations', 'running')
+            try:
+                pages = self.store._startup_pages('conversation_rounds', "SELECT rowid AS _cursor,conversation_id,round_id FROM conversation_rounds WHERE state='queued'")
+                async for row in self._startup_items(pages):
+                    from .historical_restore import is_historical
+                    if await asyncio.to_thread(is_historical, self.store, 'conversation_rounds', row['round_id']):
+                        continue
+                    if self._stopping:
+                        self._set_startup_recovery_state('conversations', 'pending')
+                        return
+                    try:
+                        await ConversationService(self.store,self).dispatch(row['conversation_id'])
+                    except MaintenanceDeferred:
+                        self._set_startup_recovery_state('conversations', 'pending')
+                        return
+                    except Exception as error:
+                        await asyncio.to_thread(self._queued_dispatch_failed, row, error)
+                self._set_startup_recovery_state('conversations', 'ready')
+            except Exception as error:
+                self._startup_failed('conversations', {'error':f'{type(error).__name__}: {error}'})
+                raise
 
     def _queued_dispatch_failed(self, row, error):
         from .conversations import current, bump
@@ -222,15 +273,20 @@ class ExecutionSupervisor:
                 conversation=current(self.store,conn,row['conversation_id'])
                 self.store._event(conn,project_id=conversation['project_id'],event_type='conversation.dispatch-failed',subject_type='conversation',subject_id=row['conversation_id'],payload={'round_id':row['round_id'],'detail':f'{type(error).__name__}: {error}'})
 
-    def _schedule_observation(self, attempt_id: str) -> None:
+    def _schedule_observation(self, attempt_id: str, *, continuation: bool = False) -> None:
         # Notifications are hints, never custody. Overflow requests a paged
         # ledger sweep; admitted raw data remains authoritative on disk.
         with self._recovery_lock:
-            if self._stopping or attempt_id in self._recovery_pending:
+            if self._stopping:
+                return
+            if attempt_id in self._recovery_pending:
+                # A fresh request upgrades a queued continuation. Coalescing
+                # must not discard the request to revalidate failed recovery.
+                self._recovery_pending[attempt_id] &= continuation
                 return
             try:
-                self._recovery_queue.put_nowait((attempt_id, False))
-                self._recovery_pending.add(attempt_id)
+                self._recovery_queue.put_nowait(attempt_id)
+                self._recovery_pending[attempt_id] = continuation
                 self._observation_progress['queue_highwater'] = max(self._observation_progress['queue_highwater'], self._recovery_queue.qsize())
             except queue.Full:
                 self._recovery_scan = True
@@ -243,18 +299,24 @@ class ExecutionSupervisor:
 
     def _ensure_recovery_worker(self) -> None:
         self._recovery_loop = asyncio.get_running_loop()
+        retrying_failure = self.startup_recovery_status['observations']['error'] is not None
         with self._recovery_lock:
             self._recovery_notified = False
             if self._stopping or self._recovery_running:
                 return
             self._recovery_running = True
+            if retrying_failure:
+                self._recovery_scan = True
+        self._set_startup_recovery_state('observations', 'running')
         self._recovery_work = self.store.publication_owners.start('observation-recovery',
             lambda: self._recovery_loop.run_in_executor(None, self._reconcile_observations))
         self._recovery_work.add_done_callback(self._recovery_finished)
 
     def _recovery_finished(self, future) -> None:
+        if future.cancelled():
+            self._set_startup_recovery_state('observations', 'pending')
         if not future.cancelled() and future.exception() is not None:
-            self._startup_recovery_failures.append({'error':str(future.exception())})
+            self._startup_failed('observations', {'error':str(future.exception())})
         with self._recovery_lock:
             self._recovery_running = False
             pending = self._recovery_scan or not self._recovery_queue.empty()
@@ -320,6 +382,9 @@ class ExecutionSupervisor:
         observations.reindex(attempt_id, 'stdout', max_lines=INDEX_QUANTUM_LINES,
                              max_bytes=INDEX_QUANTUM_BYTES, cancel_event=self._recovery_stop)
         after = observations.index_status(attempt_id)
+        if after['state'] == 'failed':
+            self._set_startup_recovery_state('observations', 'failed',
+                {'attempt_id':attempt_id, 'error':after.get('error', 'observation recovery remains failed')})
         return after['state'] not in ('complete', 'not-indexed') and after['indexed_bytes'] > before['indexed_bytes']
 
     def _reconcile_observations(self) -> None:
@@ -329,15 +394,23 @@ class ExecutionSupervisor:
         cursor = 0
         scanning = False
         page = deque()
+        failed = False
         def quantum(attempt_id):
             self._observation_progress['active'] = attempt_id
+            # Preserve the current error while distinguishing this quantum's
+            # outcome from a failure reported by an earlier attempt.
+            self._set_startup_recovery_state('observations', 'running')
+            quantum_failed = False
             try:
                 if self._index_terminal_attempt(attempt_id):
-                    self._schedule_observation(attempt_id)
+                    self._schedule_observation(attempt_id, continuation=True)
+                if self.startup_recovery_status['observations']['state'] == 'failed':
+                    quantum_failed = True
             except Exception as error:
                 self._observation_progress['failures'] += 1
                 failure = {'attempt_id':attempt_id, 'error':f'{type(error).__name__}: {error}'}
-                self._startup_recovery_failures.append(failure)
+                self._startup_failed('observations', failure)
+                quantum_failed = True
                 try:
                     ObservationStore(self.store).index_failed(attempt_id, 'stdout', error)
                 except Exception as receipt_error:
@@ -348,17 +421,25 @@ class ExecutionSupervisor:
             # Deliberate foreground opportunity between bounded publications;
             # neither this interval nor Python scheduling bounds OS I/O latency.
             self._recovery_stop.wait(.01)
+            return quantum_failed
         while not self._recovery_stop.is_set():
             did_work = False
             try:
-                attempt_id, _ = self._recovery_queue.get_nowait()
+                attempt_id = self._recovery_queue.get_nowait()
             except queue.Empty:
                 pass
             else:
                 with self._recovery_lock:
-                    self._recovery_pending.discard(attempt_id)
+                    continuation = self._recovery_pending.pop(attempt_id)
                 try:
-                    quantum(attempt_id)
+                    failed = quantum(attempt_id) or failed
+                    # A fresh request may repair an already visited row, so
+                    # revalidate the census before clearing its current error.
+                    # Internal continuations belong to that finite pass: their
+                    # failure must settle it, never renew it indefinitely.
+                    if not continuation and self.startup_recovery_status['observations']['error'] is not None:
+                        with self._recovery_lock:
+                            self._recovery_scan = True
                 finally:
                     self._recovery_queue.task_done()
                 did_work = True
@@ -367,6 +448,7 @@ class ExecutionSupervisor:
                     self._recovery_scan = False
                     scanning = True
                     cursor = 0
+                    failed = False
                     with self.store._connect() as conn:
                         highwater = conn.execute('SELECT COALESCE(MAX(rowid),0) FROM attempts').fetchone()[0]
             if scanning:
@@ -376,12 +458,20 @@ class ExecutionSupervisor:
                     row = page.popleft()
                     cursor = row['cursor']
                     self._observation_progress['discovered'] += 1
-                    quantum(row['attempt_id'])
+                    failed = quantum(row['attempt_id']) or failed
                     did_work = True
                 else:
                     scanning = False
             if not did_work and not scanning:
+                with self._recovery_lock:
+                    if self._recovery_scan:
+                        continue
+                if not failed:
+                    self._set_startup_recovery_state('observations', 'ready')
+                else:
+                    self._set_startup_recovery_state('observations', 'failed')
                 return
+        self._set_startup_recovery_state('observations', 'pending')
 
     async def stop(self) -> None:
         self._stopping = True

@@ -420,8 +420,14 @@ class ObservationStore:
             conn.execute('BEGIN')
             chunk_event = self._latest_event(conn, attempt_id, 'attempt.chunk', channel)
             chunk = chunk_event['payload'] if chunk_event else None
-            observation = self._latest(conn, attempt_id, 'attempt.observation', channel)
-            state = self._latest(conn, attempt_id, 'attempt.index-state', channel)
+            observation_event = self._latest_event(conn, attempt_id, 'attempt.observation', channel)
+            observation = observation_event['payload'] if observation_event else None
+            state_event = self._latest_event(conn, attempt_id, 'attempt.index-state', channel)
+            state = state_event['payload'] if state_event else None
+            # Only committed progress on this channel can supersede an error.
+            # A no-op retry and another channel's progress leave it current.
+            failed = bool(state and state.get('state') == 'failed'
+                          and (observation_event is None or state_event['seq'] > observation_event['seq']))
             membership = self._latest(conn, attempt_id, 'attempt.journal')
             declaration = membership.get('channels', {}).get(channel) if membership and membership.get('evidence_contract') else None
             indexable = (declaration is not None and declaration['role']=='provider-output' and declaration['parser']=='provider-jsonl') if membership and membership.get('evidence_contract') else channel=='stdout'
@@ -438,9 +444,9 @@ class ObservationStore:
             indexed = observation['end_offset'] if observation else 0
         recovery = self.legacy_recovery_status(attempt_id)
         return {**({'raw_recovery':recovery} if recovery['state']!='not-required' else {}),
-                'state':recovery['state'] if recovery['state'] in ('pending','failed') else 'not-indexed' if not indexable else 'complete' if indexed == admitted else 'failed' if state and state.get('state')=='failed' else 'pending',
+                'state':recovery['state'] if recovery['state'] in ('pending','failed') else 'not-indexed' if not indexable else 'complete' if indexed == admitted else 'failed' if failed else 'pending',
                 'channel':channel, 'indexed_bytes':indexed, 'admitted_bytes':admitted,
-                **({'error':state['error']} if state and state.get('error') and indexed != admitted else {})}
+                **({'error':state['error']} if failed and state.get('error') and indexed != admitted else {})}
 
     def index_failed(self, attempt_id: str, channel: str, error: Exception) -> None:
         attempt = self.store.get_attempt(attempt_id)
@@ -450,7 +456,10 @@ class ObservationStore:
             with self.store._connect() as conn:
                 conn.execute('BEGIN')
                 version = self._version(conn, attempt_id, 'attempt.index-state')
-                if self._latest(conn, attempt_id, 'attempt.index-state', channel) == payload:
+                state = self._latest_event(conn, attempt_id, 'attempt.index-state', channel)
+                progress = self._latest_event(conn, attempt_id, 'attempt.observation', channel)
+                if (state and state['payload'] == payload
+                        and (progress is None or state['seq'] > progress['seq'])):
                     return
             with self.store.transaction() as conn:
                 if self._version(conn, attempt_id, 'attempt.index-state') != version:

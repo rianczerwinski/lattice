@@ -1782,6 +1782,8 @@ async def test_final_partial_message_production_and_index_rates(lattice_env,tmp_
     fixture=Path(__file__).resolve().parent/'fixtures/provider-partial-messages.jsonl'
     raw=fixture.read_bytes();line_count=raw.count(b'\n')
     assert line_count==1024
+    assert len(raw)==137216
+    assert __import__('hashlib').sha256(raw).hexdigest()=='9250e495833467d795afcbbdd632a92c8bdca6b877f5c133f93903efea44f21d'
     draft=store.create_draft(DraftCreate(project_id=lattice_env['project']['project_id'],actor_binding={'kind':'direct'},prompt='partial stream sample',route=lattice_env['route']))
     invocation=lattice_env['lattice'].seal(draft['draft_id'])
     timing=tmp_path/'production.json';quanta=[];transport=[]
@@ -2073,12 +2075,18 @@ def test_round20_public_continuation_defers_unsettled_import(lattice_env,tmp_pat
         raise AssertionError('unsettled continuation must never dispatch')
     monkeypatch.setattr('lattice.supervisor.invoke_subscription',provider)
     app=create_app(lattice_env['config']);token=ensure_cli_token(lattice_env['config'].operator_token)
+    async def settled():
+        try:
+            await asyncio.wait_for(app.state.supervisor.wait_observation_idle(),timeout=10)
+        except TimeoutError:
+            # A scheduling regression must fail rather than leave TestClient
+            # teardown waiting forever on its executor worker.
+            app.state.supervisor._recovery_stop.set()
+            raise
     with TestClient(app,base_url='http://127.0.0.1:9010',headers={'Authorization':f'Bearer {token}'}) as client:
         try:
             assert entered.wait(10)
             if mode=='failed':
-                async def settled():
-                    await app.state.supervisor.wait_observation_idle()
                 client.portal.call(settled)
             url=f'/api/v1/conversations/{identity}'
             preview=client.post(url+'/recovery-preview',json={}).json()
@@ -2103,9 +2111,7 @@ def test_round20_public_continuation_defers_unsettled_import(lattice_env,tmp_pat
         finally:
             release.set()
             if mode=='held':
-                async def finish_released_import():
-                    await app.state.supervisor.wait_observation_idle()
-                client.portal.call(finish_released_import)
+                client.portal.call(settled)
     if mode=='failed':
         assert obs.legacy_recovery_status(attempt)['state']=='failed'
         # Retry the same failed receipt in another interpreter with no injected
