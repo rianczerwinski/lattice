@@ -1,6 +1,6 @@
 # Lattice operations
 
-The installed runtime remains `0.3.1-4aea75faf143-ecdca2e239e5`. These instructions describe the source interfaces for the candidate runtime. Live cutover and production resource calibration have not been performed for this candidate; source validation does not establish installed behavior.
+The installed service runtime is `0.3.1-6197f51c1a59-2d7eb2f7fe9d`. These instructions describe the source interfaces, including repairs awaiting final paired deployment. The scheduled backup retains its prior pinned components; full-size backup, restore and resource qualification remain separate from service readiness.
 
 ## Install or upgrade
 
@@ -17,6 +17,8 @@ After an installation has a valid committed scheduled-backup generation, ordinar
 ```
 
 To replace those settings, supply all three flags together. A partial replacement refuses. An older installation without the committed settings needs the explicit first-setup inputs; it cannot infer them from development files. The wrapper, storage helper and configuration are explicit deployment inputs; later upgrades reuse the installed copies, rather than selecting replacements from the checkout.
+
+`--publication-mode service-only-preserve-backup` updates an existing service while preserving the exact backup components, plist and loaded state. It requires the supported same-schema-17 route and a recoverable prior installation; ordinary paired delivery remains the default. Startup first establishes the exact held endpoint, releases the owned maintenance hold, then requires full readiness. Failed publication restores and independently reconciles the local database identity before releasing recovery. The maintenance record retains the exact native `--recover` command and control-module hashes; keep that checkout and interpreter available until the operation finishes, or reconstruct the recorded revision before recovery. Older readers refuse this mode's record rather than interpreting it as paired publication.
 
 `--preparation-limits PATH` accepts a JSON object with finite positive limits. Omitted fields keep the source defaults. `seconds` is the cooperative preparation deadline; `spool_bytes` limits temporary evidence storage; `row_bytes` limits a serialized row or bounded evidence document; `files` and `qualified_entries` limit file and qualification-entry counts. `watch_files` remains a compatibility field, not a per-file watch allocation. These installer controls are separate from scheduled backup limits. Recovery uses retained preparation settings and refuses a conflicting explicit replacement. They do not establish a hard total process-memory or disk limit, or interrupt every blocking OS call; source defaults are not production budgets.
 
