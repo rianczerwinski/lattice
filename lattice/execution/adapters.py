@@ -199,17 +199,21 @@ DEFAULT_ADAPTERS = (
         "antigravity",
         "agy",
         "gemini-3.8-flash-high",
-        "antigravity_json_envelope",
+        "antigravity_stream_json",
         (
             "temporary-home",
             "subscription-state-copied-owner-only",
             "settings-replaced",
-            "filesystem-command-mcp-browser-denied",
+            "filesystem-command-mcp-execute-url-deny-configured",
             "telemetry-disabled",
             "g1-credit-fallback-disabled",
-            "sandboxed-plan-mode",
+            "terminal-sandbox-requested",
         ),
-        ("provider-managed system context and macOS keychain behavior are not byte-disclosed",),
+        (
+            "provider-managed system context and macOS keychain behavior are not byte-disclosed",
+            "configured permissions and requested sandbox are distinct from exercised enforcement; declared tools do not prove execution",
+            "plan-mode enforcement is not claimed; observed CLI ignores plan with slash expansion disabled",
+        ),
         ("compiled-fresh", "research-fresh"),
         supported_models=(
             "gemini-3.8-flash-high",
@@ -225,8 +229,8 @@ DEFAULT_ADAPTERS = (
             "gemini-3.1-pro-low",
         ),
         supported_efforts=("low", "medium", "high"),
-        capability_compiler="antigravity-isolation/1",
-        parser_revision="antigravity-json-envelope/1",
+        capability_compiler="antigravity-isolation/2",
+        parser_revision="antigravity-stream-json/2",
     ),
     ProviderProfile(
         "moonshot",
@@ -1244,6 +1248,8 @@ def invoke_subscription(
                 timeout=timeout,
                 log_path=journal.root / "driver.log",
             )
+            transcript_capture = antigravity.TranscriptCapture(isolated / "native-state", journal.root)
+            observed_files.update(transcript_capture.sidecars())
         elif adapter.provider_code == "xai":
             allow_web = effective_policy["execution_profile"] == "research-fresh"
             qualified, detail = grok.capability_probe(binary, model=adapter.model_code, effort=effort, allow_web=allow_web)
@@ -1401,7 +1407,10 @@ def invoke_subscription(
                 if streaming_input.protocol_error:
                     raise SubscriptionInvocationFailed("malformed_output", streaming_input.protocol_error)
             if adapter.provider_code == "google":
-                payload = antigravity.parse_output(result.stdout)
+                try:
+                    payload = antigravity.parse_stream_output(journal.stdout.read_bytes())
+                except OSError as error:
+                    raise SubscriptionInvocationFailed("harness_failure", f"cannot read retained Antigravity stream: {error}") from error
                 validation_error = next(_schema_validator(schema).iter_errors(payload), None)
                 if validation_error is not None:
                     raise SubscriptionInvocationFailed("malformed_output", f"structured response failed its Draft 2020-12 contract: {validation_error.message[:500]}")

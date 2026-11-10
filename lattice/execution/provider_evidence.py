@@ -22,14 +22,14 @@ def channel_declarations(root: Path, provider: str, sidecars: dict, *, has_input
         return {"stream_id": f"{root.name}:{channel}", "role": role, "parser": parser, **extra}
 
     channels = {
-        "stdout": declare("stdout", "provider-output", "provider-jsonl" if provider in {"anthropic", "openai"} else "opaque"),
+        "stdout": declare("stdout", "provider-output", "provider-jsonl" if provider in {"anthropic", "openai", "google"} else "opaque"),
         "stderr": declare("stderr", "diagnostic", "opaque"),
     }
     if has_input:
         channels["stdin"] = declare("stdin", "transport-input", "opaque", delivery="unresolved", replay="never")
     for name, path in sidecars.items():
         channel = f"sidecar:{name}"
-        channels[channel] = declare(channel, "provider-output", "opaque", source_path=str(path), continuity="observed-prefix")
+        channels[channel] = declare(channel, "provider-output", "opaque", source_path=str(path), continuity="observed-prefix", **getattr(path, "evidence_metadata", {}))
     return channels
 
 

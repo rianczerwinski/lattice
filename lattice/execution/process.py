@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Mapping
+from typing import BinaryIO, Mapping, Protocol
 
 from .checkpoint import observe_chunk, observe_sidecar
 from .journal import write_all, write_new_file
@@ -24,6 +24,12 @@ from .provider_evidence import append_input
 
 MAX_MODEL_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_PROCESS_INPUT_BYTES = 64 * 1024 * 1024
+
+
+class ObservedFile(Protocol):
+    """A fixed sidecar's read boundary; providers may bind its path at init."""
+
+    def open(self, mode: str = "rb") -> BinaryIO: ...
 # Batch transport reads only. Callbacks, protocol reactions and projections see
 # a batch after its raw sync and durable admission, never its pending bytes.
 OUTPUT_BATCH_BYTES = 65536
@@ -68,6 +74,15 @@ class ProcessOutputLimit(RuntimeError):
         self.stdout = stdout
         self.stderr = stderr
         self.max_output_bytes = max_output_bytes
+
+
+class SidecarOutputLimit(RuntimeError):
+    """A budget-aware sidecar refused staging before allocating its transport."""
+
+    def __init__(self, requested: int, available: int):
+        super().__init__(f"sidecar needs {requested} bytes; shared output credit is {available}")
+        self.requested = requested
+        self.available = available
 
 
 class ProcessInputLimit(RuntimeError):
@@ -203,7 +218,7 @@ def run_bounded(
     env: Mapping[str, str] | None = None,
     stdout_journal: Path | None = None,
     stderr_journal: Path | None = None,
-    observed_files: Mapping[str, Path] | None = None,
+    observed_files: Mapping[str, ObservedFile] | None = None,
     cancel_event: threading.Event | None = None,
     owner_stop_event: threading.Event | None = None,
     on_chunk: Callable[[str, bytes], None] | None = None,
@@ -279,6 +294,17 @@ def run_bounded(
                 if len(chunk) > available:
                     output_limit_hit.set()
                 return admitted
+
+        def reserve_sidecar(size: int) -> None:
+            # Provider snapshots stage only after this atomic shared reservation.
+            # Reserved bytes are charged once, not again during sidecar draining.
+            nonlocal observed_output_bytes
+            with output_lock:
+                available = max(0, max_output_bytes - observed_output_bytes)
+                if size > available:
+                    output_limit_hit.set()
+                    raise SidecarOutputLimit(size, available)
+                observed_output_bytes += size
 
         def drain(channel: str, stream, chunks: list[bytes], journal_path: Path | None) -> None:
             descriptor: int | None = None
@@ -447,9 +473,12 @@ def run_bounded(
                     return
                 if not final and time.monotonic() < next_sidecar_scan[name]:
                     continue
+                # Budget-aware openers reserve the exact new transport extent
+                # before staging. Ordinary fixed paths retain chunk admission.
+                budgeted_open = getattr(path, 'open_budgeted', None)
                 try:
-                    handle = path.open('rb')
-                except FileNotFoundError:
+                    handle = budgeted_open(reserve_sidecar) if budgeted_open is not None else path.open('rb')
+                except (FileNotFoundError, SidecarOutputLimit):
                     continue
                 with handle:
                     stat = os.fstat(handle.fileno())
@@ -477,14 +506,14 @@ def run_bounded(
                     # Fix a finite observed extent; a noisy writer cannot hold
                     # the supervisor in this loop forever by appending faster.
                     remaining = stat.st_size - offsets[name]
-                    while remaining and not output_limit_hit.is_set():
+                    while remaining and (budgeted_open is not None or not output_limit_hit.is_set()):
                         if evidence_failed.is_set() or (not final and cancel_event is not None and cancel_event.is_set()):
                             return
                         chunk = handle.read(min(OUTPUT_BATCH_BYTES, remaining))
                         if not chunk:
                             raise OSError(f'provider sidecar truncated during observation: {name}')
                         remaining -= len(chunk)
-                        admitted = admit_output(chunk)
+                        admitted = chunk if budgeted_open is not None else admit_output(chunk)
                         if admitted:
                             # Raw diagnostic copy precedes admission because the
                             # provider-owned source may disappear on teardown.
