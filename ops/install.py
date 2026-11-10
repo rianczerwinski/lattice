@@ -2721,7 +2721,8 @@ class QualifiedInputs:
                 CREATE TABLE anchors(path TEXT PRIMARY KEY,dev INTEGER,ino INTEGER);
                 CREATE TABLE baseline(root INTEGER,path TEXT,kind TEXT,dev INTEGER,ino INTEGER,size INTEGER,sha TEXT,mode INTEGER,PRIMARY KEY(root,path));
                 CREATE TABLE observed(root INTEGER,path TEXT,kind TEXT,dev INTEGER,ino INTEGER,size INTEGER,sha TEXT,mode INTEGER,PRIMARY KEY(root,path));
-                CREATE TABLE queue(id INTEGER PRIMARY KEY,path TEXT);""")
+                CREATE TABLE queue(id INTEGER PRIMARY KEY,path TEXT);
+                CREATE TABLE caches(path TEXT PRIMARY KEY);""")
             self.db.set_progress_handler(self._progress, 100)
         except BaseException as error:
             from lattice.migration_permit import preparation_error
@@ -2824,6 +2825,7 @@ class QualifiedInputs:
     def _scan(self, identifier, root, kind, table):
         recording = table == 'baseline'
         self.db.execute('DELETE FROM queue')
+        self.db.execute('DELETE FROM caches')
         self.db.execute("INSERT INTO queue(path) VALUES ('')")
         count, queued = 0, 1
         while row := self.db.execute('SELECT id,path FROM queue ORDER BY id LIMIT 1').fetchone():
@@ -2844,11 +2846,11 @@ class QualifiedInputs:
                             self.tick()
                             mode = child.stat(follow_symlinks=False).st_mode
                             if stat.S_ISDIR(mode) and child.name == '__pycache__':
+                                self.db.execute('INSERT INTO caches VALUES(?)', (str(Path(relative)/child.name),))
                                 continue
                             if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                                 raise RollbackSnapshotStale('qualified input contains symlink/unsupported object')
-                            if stat.S_ISREG(mode) and child.name.endswith('.pyc'):
-                                continue
+
                             childpath = str(Path(relative)/child.name)
                             self.db.execute('INSERT INTO queue(path) VALUES(?)',(childpath,))
                             queued += 1
@@ -2863,6 +2865,11 @@ class QualifiedInputs:
                 self.tick()
                 self.db.commit()
                 self.tick()
+        # Sources must be fully bound before validating disposable caches.
+        # New cache files never change the baseline or authorize new source.
+        from ops.installer_cache import validate_directory
+        for (relative,) in self.db.execute('SELECT path FROM caches ORDER BY path'):
+            validate_directory(self, identifier, root, Path(relative), recording=recording)
         if recording:
             self.count += count
         self.tick()
