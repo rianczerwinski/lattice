@@ -25,7 +25,7 @@ import uuid
 from .canonical import canonical_bytes, generated_object, stamp, strict_json_loads, validate_generated_object_envelope
 from .durability import sync_checkpoint, sync_directory
 from .snapshot_index import checked_path, DEFAULT_LIMITS, SnapshotResourceRefusal
-from .snapshot_repository import atomic, document, exact_id, identity, sha, stage_verified
+from .snapshot_repository import atomic, document, exact_id, identity, sha, stage_verified, StagingBatch
 
 
 def connect(path, limit):
@@ -167,23 +167,29 @@ class Checkpoints:
     def close(self):
         self.db.close()
 
-    def add_batch(self, receipt, *, local_nodes=None):
+    def add_batch(self, receipt, *, local_nodes=None, manifest=None):
         if receipt['repository_id'] != self.repo.repository_id:
             raise OSError('batch belongs to another repository')
         snapshot = exact_id(receipt['snapshot'])
         cached = self.db.execute('SELECT raw FROM imported WHERE snapshot=?', (snapshot,)).fetchone()
-        if cached:
+        if manifest is not None:
+            intent = manifest.for_snapshot(snapshot)
+        elif cached:
             intent = strict_json_loads(cached[0])
         else:
-            intent = document(self.repo.dump(snapshot, 'batch.json'))
+            from .snapshot_repository import BatchManifest
+            manifest = BatchManifest(snapshot, self.repo.dump(snapshot, 'batch.json').read_bytes())
+            intent = manifest.for_snapshot(snapshot)
         if sha(canonical_bytes(intent)) != receipt['intent_sha256'] or intent['repository_id'] != self.repo.repository_id:
             raise OSError('repository batch identity differs')
         if cached:
+            if cached[0] != canonical_bytes(intent):
+                raise OSError('cached repository batch differs')
             return
         node_names = [name for name in intent['files'] if name.startswith('n_')]
         restored = None
         if node_names and local_nodes is None:
-            restored, _ = self.repo.read_batch(snapshot)
+            restored, _ = self.repo.read_batch(snapshot, manifest=manifest)
         for name, item in intent['files'].items():
             self.db.execute('INSERT OR IGNORE INTO locations VALUES(?,?,?,?,?)',
                             (item['sha256'], snapshot, name, item['byte_count'], receipt['verified_epoch']))
@@ -489,8 +495,8 @@ class Checkpoints:
                 nonlocal batch, batch_bytes, sequence
                 if not batch:
                     return
-                receipt = self.repo.admit(job + '-objects-' + str(sequence), batch, operation_lease=self.repo._operation)
-                self.add_batch(receipt)
+                receipt = self.repo.admit(job + '-objects-' + str(sequence), batch, operation_lease=self.repo._operation,
+                    on_verified=lambda receipt, manifest: self.add_batch(receipt, manifest=manifest))
                 receipts.append(batch_reference(receipt))
                 sequence += 1
                 batch, batch_bytes = {}, 0
@@ -525,20 +531,23 @@ class Checkpoints:
             # Exact retry rebuilds the same graph and native batch intents.
             pending = self.db.execute('SELECT nodes.digest,nodes.raw FROM pending JOIN nodes USING(digest) WHERE job=? ORDER BY digest', (job,))
             group, raw_nodes, count_bytes, sequence = {}, {}, 0, 0
+            staging = StagingBatch(home)
             def nodes_batch():
-                nonlocal group, raw_nodes, count_bytes, sequence
+                nonlocal group, raw_nodes, count_bytes, sequence, staging
                 if group:
-                    receipt = self.repo.admit(job + '-nodes-' + str(sequence), group, operation_lease=self.repo._operation)
-                    self.add_batch(receipt, local_nodes=raw_nodes)
+                    staging.sync()
+                    receipt = self.repo.admit(job + '-nodes-' + str(sequence), group, operation_lease=self.repo._operation,
+                        on_verified=lambda receipt, manifest: self.add_batch(receipt, local_nodes=raw_nodes, manifest=manifest))
                     receipts.append(batch_reference(receipt))
                     group, raw_nodes, count_bytes = {}, {}, 0
+                    staging = StagingBatch(home)
                     sequence += 1
             for digest, raw in pending:
                 if group and (len(group) >= self.repo.limits.batch_files or count_bytes+len(raw) > self.repo.limits.batch_bytes):
                     nodes_batch()
                 name = 'n_' + digest
                 target = home / name
-                stage_verified(target, (digest, len(raw)), lambda output: output.write(raw), check=self.repo.check)
+                staging.stage(target, (digest, len(raw)), lambda output: output.write(raw), check=self.repo.check)
                 group[name] = (target, digest, len(raw))
                 raw_nodes[name] = raw
                 count_bytes += len(raw)

@@ -23,7 +23,7 @@ import uuid
 
 from .repository_operation import operation
 from .canonical import canonical_bytes, strict_json_loads
-from .durability import sync_directory, sync_file
+from .durability import sync_checkpoint, sync_directory, sync_file
 from .snapshot_index import SnapshotCancelled, SnapshotResourceRefusal
 
 
@@ -41,8 +41,49 @@ class NativeCommandFailure(OSError):
         super().__init__(f'native restic {operation} exited {returncode}; logs: {home}')
 
 
-def stage_verified(path, expected, write, *, check):
-    """Only complete, verified, synchronized bytes reach a reusable member name.
+class StagingBatch:
+    """Bounded caller-owned staging group; sync before admitting its receipt.
+
+    Uses ADR004's waited volume barrier or grouped hardware-flush fallback.
+    A partially written group is unacknowledged; retry rehashes every member,
+    including existing names, and synchronizes the complete group again.
+    """
+    def __init__(self, root):
+        self.root = root
+        self.files = []
+        self.directories = {root, root.parent}
+
+    def stage(self, path, expected, write, *, check):
+        stage_verified(path, expected, write, check=check, checkpoint=self)
+
+    def sync(self):
+        sync_checkpoint(self.root, self.files, self.directories)
+
+
+@dataclass(frozen=True)
+class BatchManifest:
+    """One exact native fetch carried to readback and catalog consumption.
+
+    Immutable bytes and the full snapshot identity travel together. This is
+    a call-local value, not a cache or a substitute for independent readback.
+    """
+    snapshot: str
+    raw: bytes
+
+    def for_snapshot(self, snapshot):
+        if exact_id(snapshot) != self.snapshot:
+            raise OSError('batch manifest snapshot differs')
+        value = strict_json_loads(self.raw)
+        if canonical_bytes(value) != self.raw:
+            raise OSError('noncanonical repository control')
+        return value
+
+
+def stage_verified(path, expected, write, *, check, checkpoint=None):
+    """Only complete, verified bytes reach a reusable member name.
+
+    Default callers synchronize immediately. Bounded StagingBatch callers
+    defer durability until their explicit group barrier, before native upload.
 
     Candidates are outside the explicit native member list. Interruption leaves
     them intact; retry reconstructs only the active member. Predecessor partial
@@ -51,22 +92,31 @@ def stage_verified(path, expected, write, *, check):
     candidates = path.parent / '.staging-candidates'
     if path.exists():
         if identity(path, check) == expected:
+            if checkpoint is not None:
+                checkpoint.files.append(path)
+                checkpoint.directories.add(path.parent)
             return
         candidates.mkdir(mode=0o700, exist_ok=True)
         os.rename(path, candidates / (path.name + '.' + uuid.uuid4().hex + '.incomplete'))
-        sync_directory(candidates)
-        sync_directory(path.parent)
+        if checkpoint is None:
+            sync_directory(candidates)
+            sync_directory(path.parent)
     candidates.mkdir(mode=0o700, exist_ok=True)
     candidate = candidates / (path.name + '.' + uuid.uuid4().hex + '.tmp')
     with candidate.open('xb') as outgoing:
         os.chmod(candidate, 0o600)
         write(outgoing)
         outgoing.flush()
-        sync_file(outgoing.fileno())
+        if checkpoint is None:
+            sync_file(outgoing.fileno())
     if identity(candidate, check) != expected:
         raise OSError('logical admission source differs')
     os.replace(candidate, path)
-    sync_directory(path.parent)
+    if checkpoint is None:
+        sync_directory(path.parent)
+    else:
+        checkpoint.files.append(path)
+        checkpoint.directories.update((path.parent, candidates))
 
 
 def sha(raw):
@@ -321,7 +371,7 @@ class Repository:
             raise OSError('invalid repository member path')
         return self.run(['dump', snapshot, '/' + relative], output_limit=max_bytes)
 
-    def read_batch(self, snapshot):
+    def read_batch(self, snapshot, *, manifest=None):
         """Read one bounded native unit; callers independently hash its members.
 
         Only snapshots carrying our pre-dispatch batch contract are accepted.
@@ -329,7 +379,7 @@ class Repository:
         source paths and never overwrites a previous readback.
         """
         try:
-            return self._read_batch(snapshot)
+            return self._read_batch(snapshot, manifest=manifest)
         except NativeCommandFailure as error:
             # This exact native authentication diagnostic is evidenced by the
             # pinned Restic binary. Exit status alone, I/O and access failures
@@ -340,8 +390,10 @@ class Repository:
                 raise RepositoryIntegrityError(str(error) + '; native ciphertext authentication failed') from error
             raise
 
-    def _read_batch(self, snapshot):
-        manifest = document(self.dump(snapshot, 'batch.json'))
+    def _read_batch(self, snapshot, *, manifest=None):
+        if manifest is None:
+            manifest = BatchManifest(exact_id(snapshot), self.dump(snapshot, 'batch.json').read_bytes())
+        manifest = manifest.for_snapshot(snapshot)
         members = manifest['files']
         if manifest.get('contract_version') != 'LatticeRepositoryBatch/1.0' or manifest.get('repository_id') != self.repository_id:
             raise RepositoryIntegrityError('batch repository/contract differs')
@@ -371,13 +423,13 @@ class Repository:
             payload.ready(target)
         return target, manifest
 
-    def admit(self, unit, files, *, purpose='data', operation_lease=None):
+    def admit(self, unit, files, *, purpose='data', operation_lease=None, on_verified=None):
         # Public low-level admission also joins owner exclusion. Internal calls
         # explicitly borrow the enclosing publication/scrub operation.
         with self.operation(operation_lease):
-            return self._admit(unit, files, purpose=purpose)
+            return self._admit(unit, files, purpose=purpose, on_verified=on_verified)
 
-    def _admit(self, unit, files, *, purpose='data'):
+    def _admit(self, unit, files, *, purpose='data', on_verified=None):
         """Admit an independently identified logical batch, even if deduplicated.
 
         `files` is name -> (source path, expected SHA-256, expected byte count).
@@ -408,7 +460,7 @@ class Repository:
         # Batch scratch has a narrower authority than source/capture payload.
         # Legacy/unclassified copies remain governed by their original scope.
         if getattr(self, 'payload_scratch', None) is None:
-            return self._admit_prepared(unit, files, intent, work, purpose)
+            return self._admit_prepared(unit, files, intent, work, purpose, on_verified=on_verified)
         from .payload_scratch import PayloadScratch
         self._settle_admission_payloads()
         binding = {'repository_id':self.repository_id, 'unit':unit,
@@ -417,7 +469,7 @@ class Repository:
                 'batch-'+binding['intent_sha256'], binding, self._operation)) as scratch:
             self.admission_scratch = scratch
             try:
-                receipt = self._admit_prepared(unit, files, intent, work, purpose)
+                receipt = self._admit_prepared(unit, files, intent, work, purpose, on_verified=on_verified)
                 scratch.authorize_admission()
                 self._settle_admission_payloads()
                 return receipt
@@ -487,7 +539,7 @@ class Repository:
                         atomic(self.control/'admission-retirement.json', {'scope':scope, **scratch.status()})
                         raise
 
-    def _admit_prepared(self, unit, files, intent, work, purpose):
+    def _admit_prepared(self, unit, files, intent, work, purpose, *, on_verified=None):
         expected = intent['files']
         tag = 'lattice-unit:' + sha(canonical_bytes(intent))
         matches = self.snapshots(tag)
@@ -505,6 +557,7 @@ class Repository:
             stage.mkdir(mode=0o700, exist_ok=True)
             if payload is not None:
                 payload.created(stage)
+            staging = StagingBatch(work)
             for name, (source, digest, size) in files.items():
                 target = stage / name
                 def write(outgoing):
@@ -523,9 +576,11 @@ class Repository:
                             outgoing.write(raw)
                         if incoming.read(1):
                             raise OSError('logical admission source grew')
-                stage_verified(target, (digest, size), write, check=self.check)
-            atomic(stage / 'batch.json', intent)
-            sync_directory(stage)
+                staging.stage(target, (digest, size), write, check=self.check)
+            raw_intent = canonical_bytes(intent)
+            staging.stage(stage / 'batch.json', (sha(raw_intent), len(raw_intent)),
+                          lambda output: output.write(raw_intent), check=self.check)
+            staging.sync()
             # Relative entries yield a repository tree independent of staging path.
             result = self.run(['backup', '--json', '--no-scan', '--force', '--parent', '', '--read-concurrency', '1',
                                '--tag', tag, '--tag', 'lattice-purpose:'+purpose, '--', *sorted(expected), 'batch.json'], cwd=stage)
@@ -535,7 +590,8 @@ class Repository:
                 self.fault('native-ack', unit)
         # Native success is never the application oracle. Compare logical bytes
         # from the exact snapshot to the separately persisted expected identities.
-        observed = document(self.dump(snapshot, 'batch.json'))
+        manifest = BatchManifest(snapshot, self.dump(snapshot, 'batch.json').read_bytes())
+        observed = manifest.for_snapshot(snapshot)
         if observed != intent:
             raise OSError('native admission manifest differs')
         receipt_path = work / 'receipt.json'
@@ -546,8 +602,10 @@ class Repository:
             payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
             if payload is not None:
                 payload.ready(work / 'stage')
+            if on_verified is not None:
+                on_verified(receipt, manifest)
             return receipt
-        _, read_manifest = self.read_batch(snapshot)
+        _, read_manifest = self.read_batch(snapshot, manifest=manifest)
         if read_manifest != intent:
             raise OSError('readback intent differs')
         self.metrics['readback_bytes'] += sum(v['byte_count'] for v in expected.values())
@@ -562,4 +620,6 @@ class Repository:
             payload.ready(work / 'stage')
         self.metrics['admitted_files'] += len(expected)
         self.metrics['admitted_bytes'] += sum(v['byte_count'] for v in expected.values())
+        if on_verified is not None:
+            on_verified(receipt, manifest)
         return receipt
