@@ -707,6 +707,8 @@ class LatticeStore:
         self.blobs = BlobStore(config.blobs)
         self._write_lock = threading.RLock()
         self.publication_owners = maintenance.PublicationOwners()
+        from .conversation_preparation import ConversationPreparation
+        self.conversation_preparation = ConversationPreparation(self.publication_owners)
         if migration_permit is None and self.config.database.exists():
             with closing(sqlite3.connect(self.config.database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
                 conn.row_factory = sqlite3.Row

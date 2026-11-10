@@ -251,7 +251,7 @@ class ExecutionSupervisor:
                         self._set_startup_recovery_state('conversations', 'pending')
                         return
                     try:
-                        await ConversationService(self.store,self).dispatch(row['conversation_id'])
+                        await ConversationService(self.store,self).dispatch(row['conversation_id'], wait_for_preparation=True)
                     except MaintenanceDeferred:
                         self._set_startup_recovery_state('conversations', 'pending')
                         return

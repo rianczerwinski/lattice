@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .maintenance import MaintenanceDeferred
 
+import asyncio
 import base64
 import json
 import uuid
@@ -384,14 +385,30 @@ class ConversationService:
         return {'conversation_id':conversation_id,'round_id':preview['round_id'],'invocation_id':receipt['invocation_ids'][0],
                 'batch_id':receipt['batch_id'],'revision':preview['revision']+1,'event_cursor':self.store.latest_event_seq()}
 
-    async def dispatch(self, conversation_id: str, *, continuation: ConversationContinue | None = None):
-        if self.supervisor is None:
-            raise RuntimeError('conversation dispatch requires the daemon supervisor')
-        result = self.seal(conversation_id,continuation=continuation)
+    async def preview_async(self, conversation_id: str, **options):
+        return await self.store.conversation_preparation.run(self.preview, conversation_id, **options)
+
+    def _prepare_dispatch(self, conversation_id, continuation):
+        result = self.seal(conversation_id, continuation=continuation)
         invocation_id = result['invocation_id']
         with self.store._connect() as conn:
-            member = conn.execute('SELECT batch_id,spec_id FROM invocation_batch_members WHERE invocation_id=?', (invocation_id,)).fetchone()
-        invocation = self.store.get_invocation(invocation_id)
+            member = dict(conn.execute('SELECT batch_id,spec_id FROM invocation_batch_members WHERE invocation_id=?', (invocation_id,)).fetchone())
+        return result, member, self.store.get_invocation(invocation_id)
+
+    async def dispatch(self, conversation_id: str, *, continuation: ConversationContinue | None = None,
+                       wait_for_preparation: bool = False):
+        from .conversation_preparation import join_owned
+        # A cancelled caller must not strand a newly sealed invocation before
+        # execution admission. Preserve the admitted operation through settlement.
+        return await join_owned(asyncio.create_task(self._dispatch(
+            conversation_id, continuation=continuation, wait_for_preparation=wait_for_preparation)))
+
+    async def _dispatch(self, conversation_id, *, continuation, wait_for_preparation):
+        if self.supervisor is None:
+            raise RuntimeError('conversation dispatch requires the daemon supervisor')
+        result, member, invocation = await self.store.conversation_preparation.run(
+            self._prepare_dispatch, conversation_id, continuation, wait=wait_for_preparation)
+        invocation_id = result['invocation_id']
         if invocation['state'] in ('failed','interrupted') and not invocation['attempts']:
             return result  # Replay the admitted receipt, never retry a failed dispatch.
         try:

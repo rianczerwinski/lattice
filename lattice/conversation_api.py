@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Literal
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import Field
 from .contracts import StrictModel
 from .conversation_contracts import (ConversationCreate, ConversationSend, ConversationSteer,
@@ -11,6 +11,7 @@ from .conversation_contracts import (ConversationCreate, ConversationSend, Conve
 from .contracts import ProviderRoute
 from .conversations import ConversationStore
 from .conversation_service import ConversationService
+from .conversation_preparation import PreparationBusy
 
 
 class RecoveryPreview(StrictModel):
@@ -64,14 +65,20 @@ def conversation_router(store, supervisor):
 
     @router.post('/conversations/{conversation_id}/recovery-preview')
     async def preview(conversation_id: str, value: RecoveryPreview):
-        return service.preview(conversation_id,**value.model_dump(mode='json'))
+        try:
+            return await service.preview_async(conversation_id,**value.model_dump(mode='json'))
+        except PreparationBusy as error:
+            raise HTTPException(503, detail={'code':'conversation_preparation_busy','message':str(error)}) from error
 
     @router.post('/conversations/{conversation_id}/continue')
     async def continue_conversation(conversation_id: str, value: ConversationContinue):
         task=asyncio.create_task(service.dispatch(conversation_id,continuation=value),name=f'continue-{conversation_id}')
         supervisor._conversation_dispatch_tasks.add(task)
         task.add_done_callback(supervisor._conversation_dispatch_tasks.discard)
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except PreparationBusy as error:
+            raise HTTPException(503, detail={'code':'conversation_preparation_busy','message':str(error)}) from error
 
     @router.post('/conversations/{conversation_id}/withdraw')
     async def withdraw(conversation_id: str, value: ConversationMutation):
