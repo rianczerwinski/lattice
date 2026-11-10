@@ -8,6 +8,7 @@ from itertools import zip_longest
 import json
 import os
 import resource
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -52,19 +53,25 @@ def selected(i):
         return True
 
 
-def check_candidate_profiles(i, target):
-    """Refuse profile additions/drift online, before holding admissions.
+def check_candidate_profiles(i, target, *, allow_additions=False):
+    """Bind absent candidate profiles before holding admissions; refuse drift.
 
-    Candidate checks repeat under the eventual writer grant. This read-only
-    preflight neither qualifies database rows nor authorizes initialization.
+    Only the recognized schema-17 local route can admit additions. The child
+    rechecks this exact delta under the one-use writer grant; this read grants
+    no initialization authority and never substitutes for current-row checks.
     """
     catalog = i.candidate_provider_profile_catalog(target)
     with closing(sqlite3.connect((i.DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
+        versions = [r[0] for r in db.execute('SELECT version FROM schema_migrations ORDER BY version')]
+        additions = {}
         for key, expected in catalog.items():
             actual = db.execute('SELECT * FROM provider_profiles WHERE profile_id=?', (key,)).fetchone()
-            if actual is None or any(actual[name] != value for name, value in expected.items()):
+            if actual is None and allow_additions and versions == list(range(1,18)):
+                additions[key] = expected
+            elif actual is None or any(actual[name] != value for name, value in expected.items()):
                 raise OSError('restricted publication candidate profile not admitted or differs: '+key)
+        return additions
 
 
 def _candidate(i, home, kind, name):
@@ -206,7 +213,7 @@ def verify(i, home):
     return value
 
 
-def compare(i, home, *, migrated):
+def compare(i, home, *, migrated, profile_additions=None):
     """Independent exact old-row oracle; no external file tree or history counts."""
     from lattice import LatticeConfig, LatticeStore
     from lattice.restricted_upgrade import _schema, admitted_reference, transition_reference
@@ -231,6 +238,38 @@ def compare(i, home, *, migrated):
         if same_schema and list(old.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name')) != list(new.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name')):
             # Compare original declarations, not their supported-admission tokens.
             raise i.RollbackSnapshotStale('restricted publication changed stored declarations')
+        additions = profile_additions or {}
+        if additions and (not migrated or not same_schema):
+            raise i.RollbackSnapshotStale('profile additions require migrated schema 17')
+        # The producer is not the oracle: demand every exact new row, no old
+        # identity reuse and no qualification transfer, then compare all originals.
+        for key, expected_profile in additions.items():
+            if old.execute('SELECT 1 FROM provider_profiles WHERE profile_id=?', (key,)).fetchone():
+                raise i.RollbackSnapshotStale('profile addition reuses an original identity')
+            row = new.execute('SELECT * FROM provider_profiles WHERE profile_id=?', (key,)).fetchone()
+            if row is None:
+                raise i.RollbackSnapshotStale('profile addition missing: '+key)
+            profile = dict(row)
+            created = profile.pop('created_at', None)
+            if (profile != expected_profile or not isinstance(created, str)
+                    or re.fullmatch(r'[0-9]{8}T[0-9]{6}', created) is None):
+                raise i.RollbackSnapshotStale('profile addition differs: '+key)
+        if additions:
+            head = old.execute('SELECT coalesce(max(seq),0) FROM ledger_changes').fetchone()[0]
+            seen = set()
+            for row in new.execute('SELECT * FROM ledger_changes WHERE seq>? ORDER BY seq', (head,)):
+                key = json.loads(row['primary_key_json'])
+                profile_id = key.get('profile_id') if isinstance(key, dict) else None
+                if (row['table_name'] != 'provider_profiles' or row['operation'] != 'insert'
+                        or key != {'profile_id': profile_id} or profile_id not in additions
+                        or profile_id in seen):
+                    raise i.RollbackSnapshotStale('profile addition unexpected change ledger entry')
+                actual_profile = dict(new.execute('SELECT * FROM provider_profiles WHERE profile_id=?', (profile_id,)).fetchone())
+                if json.loads(row['row_json']) != actual_profile:
+                    raise i.RollbackSnapshotStale('profile addition change ledger image differs')
+                seen.add(profile_id)
+            if seen != set(additions):
+                raise i.RollbackSnapshotStale('profile addition change ledger coverage differs')
         examined=0
         for (table,) in old.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name!='sqlite_sequence'"):
             status(i,home,'checking-current-rows', table=table, tables_complete=examined)
@@ -243,11 +282,19 @@ def compare(i, home, *, migrated):
             query = 'SELECT * FROM "'+table+'" ORDER BY '+order
             original = old.execute(query)
             actual = new.execute(query)
-            # These three append-only relations gain precisely one checked row.
-            if migrated and table in (('events','append_integrity') if same_schema else ('events','append_integrity','schema_migrations')):
-                head = old.execute('SELECT max("'+columns[0]+'") FROM "'+table+'"').fetchone()[0]
+            if table == 'provider_profiles' and additions:
+                actual = (row for row in actual if row['profile_id'] not in additions)
+            # Exact suffix sizes include only the normal open receipt and the
+            # specifically checked profile-insert ledger/integrity entries.
+            growth = {'events': 1, 'append_integrity': 1+len(additions)}
+            if not same_schema:
+                growth['schema_migrations'] = 1
+            if additions:
+                growth['ledger_changes'] = len(additions)
+            if migrated and table in growth:
+                head = old.execute('SELECT coalesce(max("'+columns[0]+'"),0) FROM "'+table+'"').fetchone()[0]
                 actual = new.execute('SELECT * FROM "'+table+'" WHERE "'+columns[0]+'"<=? ORDER BY '+order,(head,))
-                if new.execute('SELECT count(*) FROM "'+table+'" WHERE "'+columns[0]+'">?',(head,)).fetchone()[0] != 1:
+                if new.execute('SELECT count(*) FROM "'+table+'" WHERE "'+columns[0]+'">?',(head,)).fetchone()[0] != growth[table]:
                     raise i.RollbackSnapshotStale('restricted outcome unexpected additions: '+table)
             missing = object()
             for left,right in zip_longest(original,actual,fillvalue=missing):
@@ -267,8 +314,9 @@ def compare(i, home, *, migrated):
                     raise i.RollbackSnapshotStale('restricted publication unexpected open event')
         sequences = dict(old.execute('SELECT name,seq FROM sqlite_sequence'))
         if migrated:
-            for table in ('events', 'append_integrity'):
-                sequences[table] = sequences.get(table, 0)+1
+            for table, count in {'events': 1, 'append_integrity': 1+len(additions),
+                                 **({'ledger_changes': len(additions)} if additions else {})}.items():
+                sequences[table] = sequences.get(table, 0)+count
         if dict(new.execute('SELECT name,seq FROM sqlite_sequence')) != sequences:
             raise i.RollbackSnapshotStale('restricted outcome sequence state differs')
         access._validate_integrity(new)
@@ -328,7 +376,7 @@ def restore(i, home):
 
 class Permit:
     """Reuse existing one-use live parent/child protocol without file-tree capture."""
-    def __new__(cls, i, target, home, identity, inputs, limits):
+    def __new__(cls, i, target, home, identity, inputs, limits, *, profile_additions=None):
         class RestrictedPermit(i.PublicationPermit):
             def authorize(self, request, **kwargs):
                 result = super().authorize(request, **kwargs)
@@ -338,11 +386,13 @@ class Permit:
                 return result
             def run(self, writer_descriptor):
                 status(i, self.home, 'canonical-migration-active', completed=['copy'], remaining=['migration','startup'])
+                if profile_additions:
+                    return self._run(writer_descriptor, restricted=True, profile_additions=profile_additions)
                 return self._run(writer_descriptor, restricted=True)
             def verify_outcome(self):
                 self.verify_lease()
                 self.inputs.verify()
-                compare(i,self.home,migrated=True)
+                compare(i,self.home,migrated=True,profile_additions=profile_additions)
                 status(i,self.home,'migration-verified',completed=['copy','migration'],remaining=['startup'])
         obj=object.__new__(RestrictedPermit)
         obj.target,obj.snapshot,obj.home=target,home,home

@@ -681,7 +681,9 @@ class LatticeStore:
     NEIGHBORHOOD_MAX_NODES = 5000
     NEIGHBORHOOD_MAX_EDGES = 10000
 
-    def __init__(self, config: LatticeConfig, *, migration_permit=None, restricted_migration: bool = False) -> None:
+    def __init__(self, config: LatticeConfig, *, migration_permit=None, restricted_migration: bool = False, profile_additions: dict | None = None) -> None:
+        if profile_additions is not None and (not restricted_migration or migration_permit is None):
+            raise TypeError('profile additions require restricted migration and an inherited MigrationPermit')
         if restricted_migration and migration_permit is None:
             raise TypeError('restricted migration requires an inherited MigrationPermit')
         if migration_permit is not None:
@@ -716,7 +718,7 @@ class LatticeStore:
                     return
                 self._initialize_schema(conn)
             else:
-                self._initialize_schema(conn, migration_permit=migration_permit, restricted=restricted_migration)
+                self._initialize_schema(conn, migration_permit=migration_permit, restricted=restricted_migration, profile_additions=profile_additions)
 
     @staticmethod
     def _require_initialization_authority(conn: sqlite3.Connection) -> None:
@@ -728,7 +730,7 @@ class LatticeStore:
             if current['phase'] != 'serving':
                 raise maintenance.MaintenanceDeferred(current, 'schema initialization')
 
-    def _initialize_schema(self, conn: sqlite3.Connection, *, migration_permit=None, restricted=False) -> None:
+    def _initialize_schema(self, conn: sqlite3.Connection, *, migration_permit=None, restricted=False, profile_additions=None) -> None:
         # One writer reservation covers DDL, backfills, helper migrations and
         # qualification. A hold either precedes it and refuses all work, or
         # follows its commit. Legacy table reconstruction needs FK checks
@@ -757,7 +759,12 @@ class LatticeStore:
             if restricted:
                 from .restricted_upgrade import migrate, reopen
                 same_schema = self._has_current_schema(conn)
-                reopen(self, conn) if same_schema else migrate(self, conn)
+                if profile_additions is not None:
+                    if not same_schema:
+                        raise OSError('profile additions require completed schema 17')
+                    reopen(self, conn, profile_additions=profile_additions)
+                else:
+                    reopen(self, conn) if same_schema else migrate(self, conn)
                 conn.commit()
                 self.open_validation = {'mode': 'restricted-17-to-17' if same_schema else 'restricted-16-to-17', 'current_rows_verified': True}
                 return

@@ -2,8 +2,8 @@
 
 This is not a disaster-backup or publication authority. The caller retains the
 one-use parent handshake, child writer ownership and enclosing rollback. Unknown
-schemas and missing candidate profiles refuse; generic initialization remains a
-separate route. No historical rehearsal receipt substitutes for current rows.
+schemas refuse; absent profiles need the exact schema-17 delta grant. Generic
+initialization remains a separate route. No historical rehearsal receipt substitutes for current rows.
 """
 from contextlib import closing
 import json
@@ -179,10 +179,14 @@ class _Writes:
                 return ok  # SQLite DROP TABLE's implicit deletion; no tracking triggers remain.
             if action == sqlite3.SQLITE_INSERT:
                 allowed = {'copy': {'external_operations_v17'}, 'version': {'schema_migrations'},
-                           'receipt': {'events'}}.get(self.phase, set())
+                           'profiles': {'provider_profiles'}, 'receipt': {'events'}}.get(self.phase, set())
                 if first in allowed and source is None:
                     return ok
                 if self.phase == 'receipt' and first == 'append_integrity' and source == 'events_append_integrity':
+                    return ok
+                if self.phase == 'profiles' and (first, source) in {
+                        ('ledger_changes', 'ledger_provider_profiles_insert'),
+                        ('append_integrity', 'ledger_changes_append_integrity')}:
                     return ok
             return deny
         if self.phase == 'ddl':
@@ -266,12 +270,13 @@ def migrate(store, conn):
         conn.set_authorizer(None)
 
 
-def reopen(store, conn):
-    """Checked 17→17 publication, with no DDL/backfill/profile authority.
+def reopen(store, conn, *, profile_additions=None):
+    """Checked 17→17 publication; only a bound delta adds profile authority.
 
     The inherited grant is consumed by Store under its writer reservation.
-    This fresh connection has prepared no writes; the unchanged authorizer
-    permits only reads and the explicitly scoped ordinary-open event insert.
+    This fresh connection has prepared no writes. The authorizer permits only
+    reads, the ordinary-open receipt and (with an exact delta) profile inserts
+    plus their specific change-ledger/integrity triggers.
     Parent-side exact image comparison independently verifies the result.
     """
     guard = _Writes()
@@ -284,12 +289,35 @@ def reopen(store, conn):
         if [r[0] for r in conn.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1, 18)):
             raise OSError('restricted publication requires completed migrations 1 through 17')
         admitted_reference(store, _schema(conn), version=17)
-        store._register_provider_profiles(conn, admit=False)
+        if profile_additions is not None:
+            from .canonical import canonical_bytes, sha256_bytes
+            from .store import DEFAULT_ADAPTERS
+            expected = {}
+            for base in DEFAULT_ADAPTERS:
+                for model in base.supported_models or (base.model_code,):
+                    profile = base.select_model(model)
+                    encoded = canonical_bytes(profile.definition())
+                    actual = conn.execute('SELECT * FROM provider_profiles WHERE profile_id=?', (profile.profile_id,)).fetchone()
+                    declaration = dict(profile_id=profile.profile_id, provider_code=profile.provider_code,
+                        harness=profile.harness, model_code=profile.model_code,
+                        definition_json=encoded.decode(), definition_sha256=sha256_bytes(encoded))
+                    if actual is None:
+                        expected[profile.profile_id] = declaration
+                    elif any(actual[key] != value for key, value in declaration.items()):
+                        raise OSError('profile transition immutable definition drift: '+profile.profile_id)
+            if type(profile_additions) is not dict or expected != profile_additions:
+                raise OSError('profile transition differs from exact authorized candidate additions')
+        else:
+            store._register_provider_profiles(conn, admit=False)
         store._validate_integrity(conn)
         if conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
             raise OSError('restricted publication database integrity failure')
         if conn.execute('PRAGMA foreign_key_check').fetchone() is not None:
             raise OSError('restricted publication foreign-key failure')
+        if profile_additions:
+            guard.phase = 'profiles'
+            store._register_provider_profiles(conn)
+            guard.phase = 'read'
         guard.phase = 'receipt'
         store._record_open_contract(conn, migration_authorized=True)
     finally:

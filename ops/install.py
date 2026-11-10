@@ -3025,17 +3025,20 @@ class PublicationPermit:
     def run(self, writer_descriptor):
         return self._run(writer_descriptor)
 
-    def _run(self, writer_descriptor, *, restricted=False):
+    def _run(self, writer_descriptor, *, restricted=False, profile_additions=None):
         from lattice.canonical import canonical_bytes
         from lattice.migration_permit import remaining_seconds, receive_permit_message, preparation_deadline
         deadline = preparation_deadline(self.limits.seconds)
         if (self.home/'canonical-command.json').exists():
             raise MaintenanceRecoveryRefused('migration already dispatched; reconcile through maintenance recovery')
+        if profile_additions and not restricted:
+            raise RuntimeError('profile additions require the bounded local route')
+        profile_argument = f',profile_additions={profile_additions!r}' if profile_additions else ''
         parent,child = socket.socketpair()
         command = [*candidate_python(self.target, '-c'),
             'import sys; from pathlib import Path; from lattice import LatticeStore,LatticeConfig; '
             'from lattice.migration_permit import MigrationPermit; '
-            f'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])),migration_permit=MigrationPermit(int(sys.argv[3]),deadline=float(sys.argv[4])),restricted_migration={restricted!r})',
+            f'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=Path(sys.argv[2])),migration_permit=MigrationPermit(int(sys.argv[3]),deadline=float(sys.argv[4])),restricted_migration={restricted!r}{profile_argument})',
             str(DEFAULT_DATA_ROOT),str(AXISVI_ROOT),str(child.fileno()),str(deadline)]
         output = self.home/'canonical-migration.log'
         process = None
@@ -3305,12 +3308,13 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
         if installed_tree_inventories(manifest['module_locations']) != manifest['source_trees']:
             raise RollbackSnapshotStale('candidate package bytes differ before restricted upgrade')
         verify_candidate_workflow_packs(target)
-        local.check_candidate_profiles(i,target)
+        profile_additions = local.check_candidate_profiles(i,target,allow_additions=True)
         if historical_snapshot is not None:
             # Implementation evidence only: no claim that historical input is current.
             verify_candidate_backup(target,historical_snapshot)
             qualify_candidate_migration(target,historical_snapshot)
         binding = dict(candidate=exact_sha256(target/'runtime.json'), scheduled=exact_sha256(target/'scheduled-backup.json'),
+            profile_additions=profile_additions,
             publication_mode=prior.publication_mode, preserved_backup=prior.preserved_backup,
             limits=limits.identity(), source={str(path):exact_sha256(path) for path in
                 (Path(__file__),Path(local.__file__),Path(__file__).with_name('installer_local_adoption.py'),Path(__file__).with_name('installer_backup_preservation.py'),SOURCE_ROOT/'lattice/restricted_upgrade.py',SOURCE_ROOT/'lattice/store.py')})
@@ -3345,7 +3349,7 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
                 before_cutover()
                 if recapture_publication_state(prior)!=prior:
                     raise RollbackSnapshotStale('publication controls changed before restricted stop')
-                permit=local.Permit(i,target,home,identity,inputs,limits)
+                permit=local.Permit(i,target,home,identity,inputs,limits,profile_additions=profile_additions)
                 permit.bind_lease(lease)
                 write_maintenance_record(phase='stopped',prior=prior,snapshot=home,target=target,
                     target_version=installed_runtime_version(target),extra=dict(local_rollback=str(home),migration_evidence=str(home)))
