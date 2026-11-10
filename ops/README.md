@@ -50,6 +50,14 @@ Canonical migration receives a one-use permit from the still-running installer w
 
 Candidate workflow checks happen before shutdown. Publication checks core conversation and durable-run readiness, exact runtime identity and startup recovery. External workflow failures remain visible and block their own routes without making a working core service fail restoration. Installation does not establish every provider's availability or whole-release readiness.
 
+A deployment can declare required provider entrypoints separately from core readiness. After publication and hold release, use [`provider_availability.py`](provider_availability.py) under the service account with the exact plist bound to the launched service, retain its JSON report, and require exit zero with `state: available` before claiming those providers are available:
+
+```bash
+./.venv/bin/python -B -m ops.provider_availability --service-plist "$SERVICE_PLIST" --require-provider openai
+```
+
+Repeat `--require-provider` for each required provider. The helper uses only that plist’s explicit PATH; optional providers remain uninspected. Missing entrypoints and inspection failures remain distinct. An unavailable provider does not roll back or stop a working core service. This momentary executable-discovery check does not qualify subscription login, model execution or future filesystem state; an edited but unloaded plist does not establish the running environment.
+
 ## Online backup and status
 
 The ordinary command uses the installed runtime's committed scheduled-backup settings. Its wrapper acquires the volume reservation, starts a detached worker, waits for an independently verified publication and returns a receipt bound to this invocation. No inherited lease descriptor is needed in the ordinary operator flow.
