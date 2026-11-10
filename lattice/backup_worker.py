@@ -28,6 +28,7 @@ import time
 import uuid
 
 from .canonical import canonical_bytes, generated_object, stamp, strict_json_loads
+from .backup_observation import ObservationFlight, RSSFreshness, observe_process
 from .durability import sync_directory, sync_file
 from .snapshot_capture import CaptureLimits
 from .snapshot_index import (InventoryLimits, JobResources, SnapshotCancelled,
@@ -35,7 +36,6 @@ from .snapshot_index import (InventoryLimits, JobResources, SnapshotCancelled,
 
 
 TERMINAL = {'complete', 'failed', 'refused', 'cancelled', 'abandoned'}
-_PROCESS_OBSERVATION_DENIED = None
 
 
 class BackupJobActive(RuntimeError):
@@ -53,9 +53,12 @@ class WorkerLimits:
     observation_seconds: float = 2.0
     max_generation_entries: int = 256
     max_sqlite_heap_bytes: int | None = None
+    # Three default observation periods: two missed samples can recover. Bound
+    # elapsed time, not failure count; polling/retries must fit this budget.
+    rss_freshness_seconds: float = 6.0
 
     def __post_init__(self):
-        for key in ('wall_seconds', 'poll_seconds', 'terminate_seconds', 'observation_seconds'):
+        for key in ('wall_seconds', 'poll_seconds', 'terminate_seconds', 'observation_seconds', 'rss_freshness_seconds'):
             value = getattr(self, key)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f'invalid supervisor budget: {key}')
@@ -206,25 +209,11 @@ def _capture_status(home):
         return generation, None
 
 
-def _observe(pid, source, home):
-    """Bounded OS observations; unknown never aliases zero. No data-tree walk."""
-    global _PROCESS_OBSERVATION_DENIED
+def _observe(pid):
+    """Process observations run off the control loop; unknown never aliases zero."""
     result = {'rss_bytes': None, 'cpu_seconds': None, 'io_read_bytes': None, 'io_write_bytes': None,
               'errors': {}, 'sampled_at': stamp()}
-    try:
-        if _PROCESS_OBSERVATION_DENIED is not None:
-            raise PermissionError(_PROCESS_OBSERVATION_DENIED)
-        # POSIX ps observes the direct owned child; it never authorizes signalling.
-        fields = subprocess.run(['/bin/ps', '-o', 'rss=,time=', '-p', str(pid)],
-                                capture_output=True, text=True, timeout=0.25, check=True).stdout.split()
-        result['rss_bytes'] = int(fields[0]) * 1024
-        parts = fields[1].split(':')
-        result['cpu_seconds'] = sum(float(part) * 60 ** index for index, part in enumerate(reversed(parts)))
-    except PermissionError as error:
-        _PROCESS_OBSERVATION_DENIED = str(error)
-        result['errors']['process'] = str(error)
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
-        result['errors']['process'] = str(error)
+    result.update(observe_process(pid, os.getpid()))
     # procfs I/O is optional; macOS has no procfs. Do not invent an I/O count.
     if sys.platform.startswith('linux'):
         try:
@@ -234,6 +223,12 @@ def _observe(pid, source, home):
             result['errors']['io'] = str(error)
     else:
         result['errors']['io'] = 'OS byte I/O counters unavailable through this adapter'
+    return result
+
+
+def _observe_filesystem(source, home):
+    """Keep disk/WAL enforcement independent of a stalled process query."""
+    result = {'errors': {}, 'filesystem_sampled_at': stamp()}
     try:
         result['free_bytes'] = shutil.disk_usage(home).free
         # Shared-volume allocation is a conservative growth signal, not job usage.
@@ -787,10 +782,16 @@ def _refusal(observation, baseline_free, limits, capture):
     if observation['wal_bytes'] > capture.max_wal_bytes:
         return 'WAL budget exceeded'
     if limits.max_rss_bytes is not None:
-        if observation['rss_bytes'] is None:
-            return 'required RSS observation unavailable'
-        if observation['rss_bytes'] > limits.max_rss_bytes:
+        # A known breach wins even during degraded observation. Last-good is
+        # diagnostic evidence, never substituted for the current RSS value.
+        if observation['rss_bytes'] is not None and observation['rss_bytes'] > limits.max_rss_bytes:
             return 'RSS budget exceeded'
+        freshness = observation.get('rss_observation')
+        if freshness is None:
+            if observation['rss_bytes'] is None:
+                return 'required RSS observation unavailable'
+        elif freshness['state'] == 'expired':
+            return 'required RSS observation unavailable: freshness budget expired'
     if limits.max_volume_growth_bytes is not None:
         if baseline_free is None:
             return 'allocation baseline unavailable'
@@ -833,6 +834,7 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
     capture_limits = CaptureLimits(**request['capture_limits'])
     state = {'state': 'active', 'attempt_id': attempt_id, 'supervisor_pid': os.getpid(), 'phase': 'launching'}
     process = None
+    observer = None
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
@@ -860,36 +862,47 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
             process = subprocess.Popen([sys.executable, '-m', 'lattice.backup_worker', 'capture', str(home), attempt_id,
                                         *map(str, resource_fds)],
                     stdin=subprocess.PIPE, stdout=output, stderr=output, pass_fds=resource_fds)
-        state.update(child_pid=process.pid, child_identity=attempt_id, phase='capture')
+        state.update(child_pid=process.pid, child_identity=attempt_id, phase='awaiting-initial-observation')
         # Durable identity before gate release; Popen remains the signal authority.
         _atomic(home / 'status.json', dict(state, updated_at=stamp()))
-        initial = _observe(process.pid, Path(request['source']), home)
-        state['observations'] = initial
-        baseline = initial['free_bytes']
-        refusal = _refusal(initial, baseline, limits, capture_limits)
-        if (attempt / 'cancel.json').exists():
-            failure = ('cancelled', 'cancellation requested before gate release')
-        elif stopping.is_set():
-            failure = ('interrupted', 'supervisor shutdown before gate release; exact-generation resume available')
-        elif time.monotonic() - started >= limits.wall_seconds:
-            failure = ('refused', 'supervisor wall-time budget exceeded before gate release')
-        elif refusal:
-            failure = ('refused', refusal)
-        else:
-            process.stdin.write(b'G')
-            process.stdin.flush()
+        observation_started = time.monotonic()
+        rss = RSSFreshness(observation_started, limits.rss_freshness_seconds, process.pid, attempt_id)
+        # Leave time to schedule and consume a fresh sample, including an
+        # initial failed query, even when the requested poll is very slow.
+        poll_seconds = (min(limits.poll_seconds, limits.rss_freshness_seconds / 3)
+                        if limits.max_rss_bytes is not None else limits.poll_seconds)
+        child_pid = process.pid
+        observer = ObservationFlight(lambda: _observe(child_pid))
+        observer.start(observation_started)
+        baseline = None
+        gate_open = False
         stop_at = None
         cooperative_at = None
         kill_sent = False
-        last_observed = time.monotonic()
-        observations = initial
-        last_durable_phase = 'capture'
+        last_observed = observation_started
+        last_filesystem_observed = None
+        filesystem = None
+        process_observation = {'rss_bytes': None, 'cpu_seconds': None,
+                        'errors': {'rss': 'initial observation pending'}, 'sampled_at': None}
+        last_durable_phase = 'awaiting-initial-observation'
         while process.poll() is None:
-            if time.monotonic() - last_observed >= limits.observation_seconds:
-                observations = _observe(process.pid, Path(request['source']), home)
-                last_observed = time.monotonic()
+            now = time.monotonic()
+            completed = observer.take()
+            if completed is not None:
                 if process.poll() is not None:
                     break  # Exit while sampling is not missing live-process evidence.
+                sampled_monotonic, process_observation = completed
+                last_observed = sampled_monotonic
+                rss.accept(process_observation, sampled_monotonic)
+            if last_filesystem_observed is None or now - last_filesystem_observed >= limits.observation_seconds:
+                filesystem = _observe_filesystem(Path(request['source']), home)
+                last_filesystem_observed = now
+                if baseline is None:
+                    baseline = filesystem['free_bytes']
+            observations = dict(process_observation, **filesystem)
+            observations['errors'] = dict(process_observation['errors'], **filesystem['errors'])
+            pending_since = observer.pending['started'] if observer.pending is not None else None
+            observations['rss_observation'] = rss.status(now, observations, pending_since)
             try:
                 generation, capture = _capture_status(home)
                 state.pop('capture_observation_error', None)
@@ -908,6 +921,17 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                     failure = ('refused', 'supervisor wall-time budget exceeded')
                 elif refusal:
                     failure = ('refused', refusal)
+            if (failure is None and not gate_open
+                    and (limits.max_rss_bytes is None or observations['rss_observation']['state'] == 'healthy')):
+                process.stdin.write(b'G')
+                process.stdin.flush()
+                gate_open = True
+            # One measurement at a time. Failed RSS retries at the bounded poll cadence;
+            # a hung measurement is neither joined nor multiplied into threads.
+            interval = poll_seconds if observations['rss_bytes'] is None else min(
+                limits.observation_seconds, limits.rss_freshness_seconds / 3)
+            if failure is None and now - last_observed >= interval:
+                observer.start(now)
             if failure and stop_at is None:
                 # Let cancellation reach the job context and save its typed
                 # cause first. A blocking operation still gets owned-child
@@ -922,7 +946,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 # saved PID/group. D-state I/O may delay actual process death.
                 process.kill()
                 kill_sent = True
-            state.update(phase='stopping' if failure else (capture or {}).get('phase', 'capture'),
+            state.update(phase='stopping' if failure else (
+                             (capture or {}).get('phase', 'capture') if gate_open else 'awaiting-initial-observation'),
                          observations=observations, capture=capture, generation=str(generation) if generation else None,
                          failure=failure[1] if failure else None, elapsed_seconds=time.monotonic() - started,
                          termination='requested; awaiting proven child exit' if stop_at else None,
@@ -933,7 +958,7 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
             _atomic(home / 'status.json', state, durable=durable)
             if durable:
                 last_durable_phase = state['phase']
-            time.sleep(limits.poll_seconds)
+            time.sleep(poll_seconds)
         returncode = process.wait()
         process.stdin.close()
         state['returncode'] = returncode
@@ -977,6 +1002,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 process.wait()
             state.update(state='failed', returncode=process.returncode)
     finally:
+        if observer is not None:
+            observer.close()
         if process is not None and process.stdin is not None:
             process.stdin.close()
         state.update(updated_at=stamp(), elapsed_seconds=time.monotonic() - started)

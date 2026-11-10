@@ -190,13 +190,13 @@ def launch(args, **kwargs):
     return original(args, **kwargs)
 w.subprocess.Popen = launch
 if fault == 'missing-resources':
-    original_observe = w._observe
+    original_observe = w._observe_filesystem
     def observe(*args):
         result = original_observe(*args)
         result['free_bytes'] = None
         result['errors']['free'] = 'planted unreadable volume observation'
         return result
-    w._observe = observe
+    w._observe_filesystem = observe
 if fault == 'known-rss-excess':
     original_observe = w._observe
     def observe(*args):
