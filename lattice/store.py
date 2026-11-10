@@ -1407,7 +1407,23 @@ class LatticeStore:
     @contextmanager
     def transaction(self, *, _maintenance_control: bool = False) -> Iterator[sqlite3.Connection]:
         with self._write_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not _maintenance_control:
+                # A committed hold is readable in WAL mode while the installer
+                # owns the writer. Refuse before waiting for that reservation.
+                # This autocommit read cannot authorize mutation: the gate below
+                # must recheck after BEGIN IMMEDIATE serializes with transitions.
+                maintenance.gate(conn, store=self)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                # A hold may commit after preflight while another writer keeps
+                # us out. Failed BEGIN leaves autocommit active: recheck the
+                # committed gate before reporting ordinary writer contention.
+                # The low byte is SQLite's primary result code, including BUSY
+                # variants. Other errors and authorized control keep their cause.
+                if not _maintenance_control and getattr(error, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+                    maintenance.gate(conn, store=self)
+                raise
             try:
                 if not _maintenance_control:
                     maintenance.gate(conn, store=self)

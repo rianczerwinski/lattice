@@ -200,7 +200,7 @@ def test_cross_connection_frozen_acceptance_boundary(lattice_env, monkeypatch, w
 
     def gate(conn, *, execution=False, store=None):
         original_gate(conn, execution=execution, store=store)
-        if winner == 'mutation':
+        if winner == 'mutation' and conn.in_transaction:
             entered.set()
             assert release.wait(10)
 
