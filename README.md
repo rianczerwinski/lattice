@@ -22,7 +22,7 @@ lattice open
 lattice doctor
 ```
 
-The installed runtime is `0.3.1-451126869dbd-cc1fe26c960d`, with the cumulative-work CLI and schema 17 active. Corpus-dependent reservations still require successful Octopus coverage; command availability does not establish that coverage. The scheduled backup retains its configured Backup/5 backend while incremental repository integration and production resource calibration continue. Source validation does not qualify installed behavior.
+The installed runtime is `0.3.1-6197f51c1a59-2d7eb2f7fe9d`, with conversation and durable-run readiness independently observed, maintenance released, and the cumulative-work CLI available. Corpus-dependent reservations still require successful Octopus coverage; command availability does not establish that coverage. The scheduled backup retains its configured Backup/5 backend while incremental repository integration and production resource calibration continue. Source validation does not qualify installed behavior.
 
 Submit an ordinary model call as a one-node graph through the same boundary used by compound workflows:
 
@@ -31,7 +31,7 @@ lattice invoke --request execution-submission.json --wait
 lattice result <external-project-key> <operation-key>
 ```
 
-Python consumers use `lattice.execution.LatticeClient`; local services may submit the same `ExecutionSubmission/1.0` contract to the authenticated execution endpoint. Reusing an external operation key with identical bytes returns the existing invocation, while different bytes fail rather than purchasing a second or ambiguous execution.
+Python consumers use `lattice.client.LatticeClient`; local services may submit the same `ExecutionSubmission/1.0` contract to the authenticated execution endpoint. Reusing an external operation key with identical bytes returns the existing invocation, while different bytes fail rather than purchasing a second or ambiguous execution.
 
 Outport owns Lattice's `lattice.axisvi.test` identity and current port allocation; launchd keeps the installed, version-pinned runtime alive across crashes and login. `lattice` works from any shell directory. Canonical private state and verified backups live under `~/Library/Application Support/Lattice/`; logs live under `~/Library/Logs/Lattice/`. The former repository-local store is not active; it remains byte-preserved only as the pre-cutover recovery source. The source layout is:
 
