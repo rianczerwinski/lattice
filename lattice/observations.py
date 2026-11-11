@@ -17,6 +17,10 @@ from .canonical import sha256_json, strict_json_loads
 from .execution.providers.claude import is_synthetic_error
 from .execution.provider_evidence import CONTRACT
 from .store import LatticeConflict
+from .durability import sync_checkpoint, sync_directory
+
+
+LEGACY_PIN_QUANTUM_BYTES = 256 * 1024
 
 
 def normalize(message: dict) -> list[dict]:
@@ -186,6 +190,101 @@ class ObservationStore:
         return membership
 
     def prepare_legacy_recovery(self, attempt_id: str) -> dict | None:
+        steps = self._prepare_legacy_recovery_steps(attempt_id)
+        try:
+            while True:
+                next(steps)
+        except StopIteration as completed:
+            return completed.value
+        finally:
+            steps.close()
+
+    @staticmethod
+    def _legacy_source_identity(path, stream, identity):
+        current = os.fstat(stream.fileno())
+        named = path.lstat()
+        expected = (identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns)
+        for value in (current, named):
+            if not stat.S_ISREG(value.st_mode) or (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns) != expected:
+                raise LatticeConflict('legacy recovery source changed during pinning')
+
+    def _pin_legacy_source_steps(self, path, channel, identities):
+        """Yield bounded hash/copy/conflict reads using the existing CAS barrier.
+
+        Like BlobStore.put_file(expected_*), copy a second pass and require
+        its exact finite hash. No ledger authority exists for these objects.
+        """
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+        except FileNotFoundError:
+            identities[path] = None
+            return {'absent':True}
+        with os.fdopen(descriptor, 'rb', buffering=0) as stream:
+            identity = os.fstat(stream.fileno())
+            self._legacy_source_identity(path, stream, identity)
+            identities[path] = identity
+            remaining = identity.st_size
+            digest = hashlib.sha256()
+            while remaining:
+                chunk = stream.read(min(LEGACY_PIN_QUANTUM_BYTES, remaining))
+                if not chunk:
+                    raise LatticeConflict('legacy recovery source truncated during pinning')
+                remaining -= len(chunk)
+                digest.update(chunk)
+                yield {'phase':'pin-hash','channel':channel,'bytes':len(chunk)}
+            self._legacy_source_identity(path, stream, identity)
+            value = digest.hexdigest()
+            stream.seek(0)
+            descriptor, name = tempfile.mkstemp(prefix='.legacy-pin.', suffix='.pending', dir=self.store.blobs.root)
+            temporary = Path(name)
+            try:
+                with os.fdopen(descriptor, 'wb') as destination:
+                    os.fchmod(destination.fileno(), 0o600)
+                    remaining = identity.st_size
+                    copied = hashlib.sha256()
+                    while remaining:
+                        chunk = stream.read(min(LEGACY_PIN_QUANTUM_BYTES, remaining))
+                        if not chunk:
+                            raise LatticeConflict('legacy recovery source truncated during copying')
+                        destination.write(chunk)
+                        remaining -= len(chunk)
+                        copied.update(chunk)
+                        yield {'phase':'pin-copy','channel':channel,'bytes':len(chunk)}
+                    self._legacy_source_identity(path, stream, identity)
+                    if copied.hexdigest() != value:
+                        raise LatticeConflict('legacy recovery source bytes changed during pinning')
+                target = self.store.blobs.path_for(value)
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    os.link(temporary, target)
+                except FileExistsError:
+                    # A previous/concurrent publication is not a durability
+                    # receipt. Compare in steps, then synchronize it afresh.
+                    descriptor = os.open(target, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+                    with os.fdopen(descriptor, 'rb', buffering=0) as existing, temporary.open('rb', buffering=0) as expected:
+                        before = os.fstat(existing.fileno())
+                        if not stat.S_ISREG(before.st_mode) or before.st_size != identity.st_size:
+                            raise LatticeConflict('legacy recovery CAS conflict')
+                        remaining = identity.st_size
+                        while remaining:
+                            size = min(LEGACY_PIN_QUANTUM_BYTES // 2, remaining)
+                            left, right = existing.read(size), expected.read(size)
+                            if len(left) != size or left != right:
+                                raise LatticeConflict('legacy recovery CAS conflict')
+                            remaining -= size
+                            yield {'phase':'pin-existing','channel':channel,'bytes':size * 2}
+                        self._legacy_source_identity(target, existing, before)
+                # Data, shard and root names precede the receipt/orphan commit.
+                # This required OS durability operation is not a read quantum.
+                sync_checkpoint(self.store.blobs.root, [target], {self.store.blobs.root, target.parent})
+                self._legacy_source_identity(path, stream, identity)
+                return {'content_ref':f'lattice:blob/{value}', 'sha256':value, 'byte_count':identity.st_size,
+                        'device':identity.st_dev, 'inode':identity.st_ino}
+            finally:
+                temporary.unlink(missing_ok=True)
+                sync_directory(temporary.parent)
+
+    def _prepare_legacy_recovery_steps(self, attempt_id: str):
         """Pin observed source bytes in CAS before atomically orphaning a worker.
 
         CAS publication is not admission. Only the pending ledger receipt grants
@@ -195,35 +294,27 @@ class ObservationStore:
         from .historical_restore import is_historical
         if not membership or membership.get('evidence_contract') or is_historical(self.store, 'attempts', attempt_id):
             return None
+        prior = self.legacy_recovery_status(attempt_id)
+        if prior['state'] != 'not-required' and prior.get('stage') != 'before-orphan':
+            raise LatticeConflict('legacy recovery already has immutable pinned authority')
         root = self.store.config.runs / Path(membership['path']).name
         request = self.store.blobs.get(membership['request_ref'].removeprefix('lattice:blob/'))
         if (root/'request.json').read_bytes() != request:
             raise LatticeConflict('attempt journal request binding changed')
         sources = {}
+        identities = {}
         for channel in ('stdout', 'stderr'):
             path = root / (channel+'.log')
-            try:
+            sources[channel] = yield from self._pin_legacy_source_steps(path, channel, identities)
+        # Detect replacement of an earlier channel while another was copied.
+        for path, identity in identities.items():
+            if identity is None:
+                if path.exists() or path.is_symlink():
+                    raise LatticeConflict('absent legacy recovery source appeared during pinning')
+            else:
                 descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
                 with os.fdopen(descriptor, 'rb') as stream:
-                    identity = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(identity.st_mode) or path.is_symlink():
-                        raise LatticeConflict('legacy recovery source is not a regular file')
-                    remaining = identity.st_size
-                    digest = hashlib.sha256()
-                    while remaining:
-                        chunk = stream.read(min(1024*1024, remaining))
-                        if not chunk:
-                            raise LatticeConflict('legacy recovery source truncated during pinning')
-                        digest.update(chunk)
-                        remaining -= len(chunk)
-            except FileNotFoundError:
-                sources[channel] = {'absent':True}
-                continue
-            # Existing descriptor-bound CAS publication checks the exact hash
-            # and finite size, rather than trusting a timestamp as identity.
-            value, size = self.store.blobs.put_file(path, expected_sha256=digest.hexdigest(), expected_bytes=identity.st_size)
-            sources[channel] = {'content_ref':f'lattice:blob/{value}', 'sha256':value, 'byte_count':size,
-                                'device':identity.st_dev, 'inode':identity.st_ino}
+                    self._legacy_source_identity(path, stream, identity)
         return {'state':'pending', 'contract':'legacy-raw-recovery-v1', 'membership_sha256':sha256_json(membership),
                 'request_ref':membership['request_ref'], 'sources':sources}
 

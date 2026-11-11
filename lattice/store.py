@@ -4617,6 +4617,16 @@ class LatticeStore:
         return sum(self.reconcile_orphan(row['attempt_id'], boot_id) for page in pages for row in page)
 
     def reconcile_orphan(self, attempt_id: str, boot_id: str) -> bool:
+        steps = self._reconcile_orphan_steps(attempt_id, boot_id)
+        try:
+            while True:
+                next(steps)
+        except StopIteration as completed:
+            return completed.value
+        finally:
+            steps.close()
+
+    def _reconcile_orphan_steps(self, attempt_id: str, boot_id: str):
         from .observations import ObservationStore
         observations = ObservationStore(self)
         with self._connect() as conn:
@@ -4626,7 +4636,7 @@ class LatticeStore:
         # Publish immutable diagnostic copies without writer exclusion. A
         # crash here leaves an active attempt; no authority was committed.
         try:
-            intent = observations.prepare_legacy_recovery(attempt_id)
+            intent = yield from observations._prepare_legacy_recovery_steps(attempt_id)
         except Exception as error:
             # No finite snapshot exists yet: retain the active membership
             # for a later boot, fence this attempt, and keep others usable.

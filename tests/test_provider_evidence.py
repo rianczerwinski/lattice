@@ -1996,12 +1996,12 @@ from lattice.supervisor import ExecutionSupervisor
 config=LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=None,workflow_pack_roots_extra=(Path(sys.argv[2]),))
 store=LatticeStore(config)
 if sys.argv[3]=='crash':
-    original=store.reconcile_orphan
+    original=store._reconcile_orphan_steps
     def crash_after_orphan(*args,**kwargs):
-        result=original(*args,**kwargs)
+        result=yield from original(*args,**kwargs)
         if result: os._exit(73)
         return result
-    store.reconcile_orphan=crash_after_orphan
+    store._reconcile_orphan_steps=crash_after_orphan
 async def run():
     supervisor=ExecutionSupervisor(store)
     await supervisor.start()
@@ -2218,10 +2218,9 @@ async def test_round20_pin_failure_retains_retryable_active_attempt(lattice_env,
     store=lattice_env['store'];obs=ObservationStore(store)
     identity,attempt,root=legacy_recovery_fixture(lattice_env,tmp_path)
     raw=b'{"type":"turn.started"}\n';(root/'stdout.log').write_bytes(raw)
-    original=store.blobs.put_file
     def fail(*args,**kwargs):raise OSError('planted source capture failure')
     with monkeypatch.context() as patch:
-        patch.setattr(store.blobs,'put_file',fail)
+        patch.setattr('lattice.observations.sync_checkpoint',fail)
         supervisor=ExecutionSupervisor(store)
         assert await supervisor.start()==0
         await supervisor.wait_observation_idle()

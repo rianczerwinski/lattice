@@ -101,6 +101,7 @@ class ExecutionSupervisor:
         self._recovery_stop = threading.Event()
         self._recovery_queue = queue.Queue(maxsize=32)
         self._legacy_steps = {}
+        self._legacy_pin_steps = {}
         self._index_steps = {}
         self._recovery_pending = {}
         self._recovery_lock = threading.Lock()
@@ -342,6 +343,7 @@ class ExecutionSupervisor:
                     'worker_limit':1, 'quantum_records':INDEX_QUANTUM_LINES,
                     'quantum_bytes':INDEX_QUANTUM_BYTES,
                     'legacy_streams':len(self._legacy_steps), 'legacy_stream_limit':32,
+                    'legacy_pins':len(self._legacy_pin_steps), 'legacy_pin_limit':32,
                     'stopped':self._recovery_stop.is_set()}
 
     def _index_terminal_attempt(self, attempt_id: str, *, import_legacy: bool = False) -> bool:
@@ -351,10 +353,31 @@ class ExecutionSupervisor:
         # orphaning can admit bytes; restored generations detach that authority.
         state = self.store.get_attempt(attempt_id)
         if state['state'] in ('leased','running') and state['owner_boot_id'] != self.boot_id:
-            if self.store.reconcile_orphan(attempt_id, self.boot_id):
+            if attempt_id not in self._legacy_pin_steps:
+                if len(self._legacy_pin_steps) == 32:
+                    return True
+                self._legacy_pin_steps[attempt_id] = self.store._reconcile_orphan_steps(attempt_id, self.boot_id)
+            try:
+                progress = next(self._legacy_pin_steps[attempt_id])
+                self._observation_progress['legacy'] = {'attempt_id':attempt_id, **progress}
+                return True
+            except StopIteration as completed:
+                self._legacy_pin_steps.pop(attempt_id).close()
+                orphaned = completed.value
+            except BaseException:
+                self._legacy_pin_steps.pop(attempt_id).close()
+                raise
+            if orphaned:
                 self._observation_progress['orphaned'] = self._observation_progress.get('orphaned',0)+1
             else:
+                recovery = observations.legacy_recovery_status(attempt_id)
+                if recovery.get('stage') == 'before-orphan':
+                    self._set_startup_recovery_state('observations', 'failed',
+                        {'attempt_id':attempt_id, 'error':recovery['error']})
                 return False
+        elif attempt_id in self._legacy_pin_steps:
+            # A concurrent terminal receipt supersedes uncommitted pinning.
+            self._legacy_pin_steps.pop(attempt_id).close()
         membership = observations.membership(attempt_id)
         if membership is None:
             return False
@@ -523,14 +546,17 @@ class ExecutionSupervisor:
                         except asyncio.CancelledError as error:
                             interrupted = error
                     self._recovery_work.result()
-                    for steps in self._legacy_steps.values():
-                        steps.close()
-                    self._legacy_steps.clear()
                     if interrupted is not None:
                         raise interrupted
             finally:
                 # Join actual worker completion before closing its iterators,
                 # including failed workers and directly driven private steps.
+                for steps in self._legacy_pin_steps.values():
+                    steps.close()
+                self._legacy_pin_steps.clear()
+                for steps in self._legacy_steps.values():
+                    steps.close()
+                self._legacy_steps.clear()
                 for steps in self._index_steps.values():
                     steps.close()
                 self._index_steps.clear()

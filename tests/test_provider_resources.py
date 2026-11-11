@@ -295,12 +295,12 @@ async def test_resource_start_ready_during_source_pinning(lattice_env,tmp_path,m
     store=lattice_env['store'];obs=ObservationStore(store)
     identity,attempt,root,_=prepared(lattice_env,tmp_path,legacy=True,runs_dir=store.config.runs)
     (root/'stdout.log').write_bytes(b'{"type":"turn.started"}\n')
-    entered=threading.Event();release=threading.Event();original=ObservationStore.prepare_legacy_recovery
+    entered=threading.Event();release=threading.Event();original=ObservationStore._prepare_legacy_recovery_steps
     def prepare(self,identity):
         if identity==attempt:
             entered.set();assert release.wait(8)
-        return original(self,identity)
-    monkeypatch.setattr(ObservationStore,'prepare_legacy_recovery',prepare)
+        return (yield from original(self,identity))
+    monkeypatch.setattr(ObservationStore,'_prepare_legacy_recovery_steps',prepare)
     supervisor=ExecutionSupervisor(store)
     try:
         await asyncio.wait_for(supervisor.start(),2)
