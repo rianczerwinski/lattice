@@ -15,7 +15,7 @@ from .contracts import (ContextAssemblyV1, ContextBlockCreate, ContextSelection,
 from .conversation_contracts import ConversationContinue
 from .conversations import ConversationStore, current, pending, replay, bump, admitted_corrections
 from .operations import Lattice
-from .observations import ObservationStore, normalize
+from .observations import ObservationStore, normalize, _claude_metadata
 from .store import LatticeConflict
 
 
@@ -115,6 +115,8 @@ class ConversationService:
                             if (declaration is None and channel!='stdout') or (declaration is not None and declaration['role']!='provider-output'):
                                 continue
                             open_ids = {}  # Results on another stream cannot acknowledge this stream's actions.
+                            metadata_references = []
+                            settled_bash = {}
                             raw = observations.bytes(attempt_id,channel)
                             # Legacy membership has no parser declaration. Only the
                             # supported Claude/Codex stdout routes supply JSONL.
@@ -159,12 +161,45 @@ class ConversationService:
                                         matched=open_ids.get(fact['id'],[])
                                         if len(matched)==1:
                                             if not fact.get('is_error'):
+                                                request = requests[matched[0]]
+                                                if request.get('stream_complete') and request.get('name') == 'Bash':
+                                                    settled_bash[fact['id']] = settled_bash.get(fact['id'], 0) + 1
                                                 requests.pop(matched[0],None)
                                             else:
                                                 # A failing tool can have applied a partial
                                                 # mutation before reporting its error.
                                                 requests[matched[0]]['failed_result']=fact
                                             open_ids[fact['id']]=[]
+                                    elif fact['kind']=='lifecycle':
+                                        detail = fact['detail']
+                                        if _claude_metadata(detail) and any(t not in READ_ONLY_TOOLS for t in inv['route']['tools']):
+                                            # Before metadata recognition this exact line
+                                            # occupied an unknown-record sequence slot.
+                                            # Reserve it at encounter, even if later cleared,
+                                            # so carried dispositions keep their action IDs.
+                                            key = f'unparsed:{channel}:{sha256_bytes(line)}' if declaration is not None else f'unparsed:{sequence}'
+                                            sequence += 1
+                                            if detail.get('type') == 'tool_progress' or detail.get('subtype') in ('task_started', 'task_notification'):
+                                                metadata_references.append((key, line, detail))
+                            # Foreground lifecycle reports cannot substitute for
+                            # a missing request/result, nor certify child work.
+                            # Resolve only within this output stream, after all
+                            # actual tool results have been examined.
+                            foreground = {(m['task_id'], m['run_id'], m['tool_use_id']) for _, _, m in metadata_references
+                                          if m.get('subtype') == 'task_started'}
+                            foreground_ids = {identity[2] for identity in foreground}
+                            for key, line, metadata in metadata_references:
+                                if metadata['type'] == 'tool_progress':
+                                    provider_id = metadata['parent_tool_use_id']
+                                    foreground_match = provider_id in foreground_ids
+                                else:
+                                    provider_id = metadata['tool_use_id']
+                                    foreground_match = (metadata['task_id'], metadata['run_id'], provider_id) in foreground
+                                if foreground_match and settled_bash.get(provider_id) == 1:
+                                    continue
+                                if any(t not in READ_ONLY_TOOLS for t in inv['route']['tools']):
+                                    requests[key] = {'name':'unparsed-provider-record', 'source_sha256':sha256_bytes(line),
+                                                     **({'channel':channel,'stream_id':declaration['stream_id']} if declaration is not None else {})}
                         for identity, request in requests.items():
                             if request.get('name') not in READ_ONLY_TOOLS and not (inv['route']['provider']=='anthropic' and request.get('name')=='StructuredOutput'):
                                 unknown_effects.append({'attempt_id':attempt_id,'tool_id':identity,'request':request})

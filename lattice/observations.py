@@ -23,6 +23,43 @@ from .durability import sync_checkpoint, sync_directory
 LEGACY_PIN_QUANTUM_BYTES = 256 * 1024
 
 
+def _claude_metadata(message: dict) -> bool:
+    """Recognize observed non-command envelopes; added fields stay unknown.
+
+    Task/progress envelopes still refer to actions. Recovery separately requires
+    their foreground Bash request/result evidence; metadata never acknowledges
+    an action, including a child task that only reports completion elsewhere.
+    """
+    common = {'type', 'session_id', 'uuid'}
+    if not all(isinstance(message.get(key), str) and message[key] for key in ('session_id', 'uuid')):
+        return False
+    kind, subtype = message.get('type'), message.get('subtype')
+    fields = None
+    if kind == 'system':
+        common.add('subtype')
+        if subtype == 'thinking_tokens':
+            fields = {'estimated_tokens', 'estimated_tokens_delta'}
+            valid = all(type(message.get(key)) is int and message[key] >= 0 for key in fields)
+        elif subtype == 'vcs_state_changed':
+            fields = {'kind', 'branch', 'cwd'}
+            valid = message.get('kind') == 'commit' and all(isinstance(message.get(key), str) for key in ('branch', 'cwd'))
+        elif subtype in ('task_started', 'task_notification'):
+            fields = {'task_id', 'run_id', 'tool_use_id'}
+            valid = all(isinstance(message.get(key), str) and message[key] for key in fields)
+            if subtype == 'task_started':
+                fields |= {'description', 'is_backgrounded', 'task_type'}
+                valid = valid and message.get('is_backgrounded') is False and message.get('task_type') == 'local_bash' and isinstance(message.get('description'), str)
+            else:
+                fields |= {'status', 'output_file', 'summary'}
+                valid = valid and message.get('status') == 'completed' and all(isinstance(message.get(key), str) for key in ('output_file', 'summary'))
+    elif kind == 'tool_progress':
+        fields = {'tool_use_id', 'tool_name', 'parent_tool_use_id', 'elapsed_time_seconds', 'heartbeat'}
+        valid = (message.get('heartbeat') is True and message.get('tool_name') == 'Bash'
+                 and type(message.get('elapsed_time_seconds')) is int and message['elapsed_time_seconds'] >= 0
+                 and all(isinstance(message.get(key), str) and message[key] for key in ('tool_use_id', 'parent_tool_use_id')))
+    return fields is not None and set(message) == common | fields and valid
+
+
 def normalize(message: dict) -> list[dict]:
     """Extract exposed protocol facts, without promoting their content to authority."""
     kind = message.get('type')
@@ -94,6 +131,7 @@ def normalize(message: dict) -> list[dict]:
             and isinstance(message.get('item'), dict)
             and message['item'].get('type') in ('reasoning', 'todo_list'))
         or (kind == 'system' and message.get('subtype') in ('status', 'session_state_changed'))
+        or _claude_metadata(message)
     ):
         records.append({'kind':'lifecycle','detail':message})
     return records

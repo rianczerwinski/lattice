@@ -1,0 +1,53 @@
+{
+  "thinking_tokens": {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 50,
+    "estimated_tokens_delta": 50,
+    "session_id": "fixture-session",
+    "uuid": "fixture-thinking_tokens"
+  },
+  "task_started": {
+    "type": "system",
+    "subtype": "task_started",
+    "task_id": "task-one",
+    "run_id": "run-one",
+    "tool_use_id": "action-one",
+    "description": "Retained foreground fixture",
+    "is_backgrounded": false,
+    "task_type": "local_bash",
+    "uuid": "fixture-task_started",
+    "session_id": "fixture-session"
+  },
+  "task_notification": {
+    "type": "system",
+    "subtype": "task_notification",
+    "task_id": "task-one",
+    "run_id": "run-one",
+    "tool_use_id": "action-one",
+    "status": "completed",
+    "output_file": "",
+    "summary": "Retained foreground fixture",
+    "uuid": "fixture-task_notification",
+    "session_id": "fixture-session"
+  },
+  "tool_progress": {
+    "type": "tool_progress",
+    "tool_use_id": "action-one-heartbeat-0",
+    "tool_name": "Bash",
+    "parent_tool_use_id": "action-one",
+    "elapsed_time_seconds": 30,
+    "heartbeat": true,
+    "session_id": "fixture-session",
+    "uuid": "fixture-tool_progress"
+  },
+  "vcs_state_changed": {
+    "type": "system",
+    "subtype": "vcs_state_changed",
+    "kind": "commit",
+    "branch": "main",
+    "cwd": "/fixture/workspace",
+    "uuid": "fixture-vcs_state_changed",
+    "session_id": "fixture-session"
+  }
+}
