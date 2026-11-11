@@ -75,7 +75,7 @@ def prepare_settlement_index(db, check=None):
 class PayloadScratch:
     def __init__(self, repository, control, scope, binding, lease):
         lease.validate(repository)
-        if not re.fullmatch(r'(backup|scrub|batch)-[a-zA-Z0-9]{1,64}', scope):
+        if not re.fullmatch(r'(backup|scrub|batch|import)-[a-zA-Z0-9]{1,64}', scope):
             raise ValueError('exact payload scope required')
         self.repository, self.control, self.scope, self.lease = Path(repository), Path(control).resolve(), scope, lease
         self.path = self.control / 'payload-scratch.sqlite3'
@@ -142,6 +142,8 @@ class PayloadScratch:
                     raise OSError('node source authority requires exact canonical node intent')
         elif kind == 'node-source':
             raise OSError('node source requires batch admission authority')
+        if self.scope.startswith('import-') and kind != 'dump':
+            raise OSError('import owner covers only future metadata dumps')
         patterns = {'capture':r'online-[a-zA-Z0-9]+/\.lattice-online-[0-9a-f]{32}',
                     'stage':r'batch-[a-zA-Z0-9_-]{1,128}/stage',
                     'readback':r'readback-[0-9a-f]{32}',

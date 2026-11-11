@@ -15,6 +15,7 @@ from .canonical import canonical_bytes, strict_json_loads
 from .repository_listing import snapshot_rows
 from .snapshot_repository import RepositoryIntegrityError, atomic, document, exact_id, identity, sha
 from .snapshot_index import checked_path, DEFAULT_LIMITS, SnapshotCancelled, SnapshotResourceRefusal
+from .verifier_workspace import VerifierWorkspace, observed_catalog
 
 
 def scrub_state(store, *, max_records=None):
@@ -120,8 +121,11 @@ def verify_namespace(store, body, *, expected=None, recovery=False):
     """
     if body['repository_id'] != store.repo.repository_id:
         raise OSError('wrong checkpoint repository')
-    integrity = health(store, recovery=recovery)
-    with closing(sqlite3.connect(store.repo.control / ('verification-'+uuid.uuid4().hex+'.sqlite3'))) as seen, seen:
+    inputs = {'checkpoint': body, 'checkpoint_sha256': sha(canonical_bytes(body)), 'recovery': recovery,
+              'external_membership_supplied': expected is not None}
+    with VerifierWorkspace(store.repo, __file__, inputs, store.catalog_bytes) as work, \
+            observed_catalog(store.db), closing(work.database()) as seen, seen:
+        integrity = health(store, recovery=recovery)
         # Disk-backed sets share the existing explicit catalog bound. Native
         # existence is always freshly observed, never inferred from this cache.
         seen.execute('PRAGMA temp_store=FILE')
@@ -215,9 +219,12 @@ def verify_namespace(store, body, *, expected=None, recovery=False):
             seen.executemany('INSERT INTO expected VALUES(?,?,?)', ((name,v[0],v[1]) for name,v in expected.items()))
             if seen.execute('SELECT * FROM paths EXCEPT SELECT * FROM expected').fetchone() or seen.execute('SELECT * FROM expected EXCEPT SELECT * FROM paths').fetchone():
                 raise OSError('namespace disagrees with independent expected membership')
-    return {'repository_integrity':integrity, 'namespace_consistent':True, 'external_membership_compared':expected is not None,
+        conclusion = {'repository_integrity':integrity, 'namespace_consistent':True, 'external_membership_compared':expected is not None,
             'file_count':count, 'logical_bytes':total, 'oldest_admission_verified_epoch':oldest,
             'inherited_bytes_freshly_verified':False, 'lattice_semantics_verified':False}
+        anchor = seen.execute('SELECT id FROM required ORDER BY id LIMIT 1').fetchone()
+        work.conclude(seen, conclusion, native_snapshot=anchor[0] if anchor else None)
+    return conclusion
 
 
 class Scrubber:

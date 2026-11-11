@@ -65,7 +65,8 @@ def advance(config, after=''):
             home = None
             with closing(PayloadScratch(repository, control, scope, strict_json_loads(raw), lease)) as scratch:
                 try:
-                    if scope.startswith('backup-'):
+                    verifier = strict_json_loads(raw).get('contract_version') == 'LatticeVerifierWorkspace/1.0'
+                    if scope.startswith('backup-') and not verifier:
                         from .backup_repository import successful_receipt, payload_binding
                         home = worker.BackupWorker(Path(config['control_root'])).home(scope[7:])
                         request = worker._read(home / 'request.json')

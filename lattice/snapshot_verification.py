@@ -26,6 +26,7 @@ import stat
 import tempfile
 
 from lattice.snapshot_index import check_resources, job_connect
+from lattice.verifier_workspace import VerifierWorkspace, observed_catalog
 from lattice.canonical import canonical_bytes, strict_json_loads, validate_generated_object_envelope
 from lattice.run_protocol import MAX_WORKER_EVENT_BYTES, WORKER_EVENT_ADAPTER
 from lattice.store import DDL, SCHEMA_VERSION
@@ -191,7 +192,7 @@ def schema_and_ledger(sealed, spool, manifest, limits):
     if manifest.get('schema_version') != version:
         fail('migration history differs from manifest schema')
     # Source DDL is a schema declaration, never a producer verification result.
-    with closing(sqlite3.connect(':memory:')) as expected:
+    with closing(job_connect(':memory:')) as expected:
         # The frozen 16->17 migration preserves all columns/rows/history and
         # widens only this CHECK. Keep the older grammar available under 17.
         states16 = "'reserved','sealed','dispatched','terminal'"
@@ -890,7 +891,7 @@ class HistoricalReceipts:
             # the exact receipt descriptor; live destinations use caller-owned
             # read transactions instead.
             database = cas_path(self.root,sources['database'])
-            with closing(sqlite3.connect(database.as_uri()+'?mode=ro&immutable=1',uri=True)) as source, closing(validation_spool(self.temporary/'receipt.sqlite3',self.limits)) as local:
+            with closing(job_connect(database.as_uri()+'?mode=ro&immutable=1',uri=True)) as source, closing(validation_spool(self.temporary/'receipt.sqlite3',self.limits)) as local:
                 for name in ('latest','seen','refs'):
                     local.execute('DROP TABLE IF EXISTS ' + name)
                 source.execute('PRAGMA cache_size=-2048')
@@ -1034,8 +1035,9 @@ def verified_repository_baseline(store, snapshot, *, limits: ValidationLimits = 
     body = store.load(snapshot)
     # The catalog is a rebuildable cache. Compare each cached ancestor/root to
     # its exact native bytes before using its qualification or receipt epochs.
-    temporary = Path(tempfile.mkdtemp(prefix='lattice-baseline-',dir=store.repo.control))
-    with closing(sqlite3.connect(temporary/'seen.sqlite3')) as seen:
+    inputs = {'checkpoint': body, 'checkpoint_sha256': digest(canonical_bytes(body)), 'native_snapshot': snapshot, 'recovery': recovery}
+    with VerifierWorkspace(store.repo, __file__, inputs, limits.spool_bytes) as work, \
+            observed_catalog(store.db), closing(work.database()) as seen:
         seen.executescript('PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;')
         seen.execute('PRAGMA max_page_count='+str(max(1,limits.spool_bytes//4096)))
         seen.executescript('CREATE TABLE roots(id TEXT PRIMARY KEY); CREATE TABLE batches(id TEXT PRIMARY KEY,intent TEXT,epoch REAL);')
@@ -1087,7 +1089,8 @@ def verified_repository_baseline(store, snapshot, *, limits: ValidationLimits = 
         unsigned = {**body,'semantic_qualification':None}
         if semantic['validation_binding']['checkpoint_sha256'] != digest(canonical_bytes(unsigned)):
             fail('inherited semantic qualification checkpoint binding differs')
-        verify_namespace(store,body,recovery=recovery)
+        namespace = verify_namespace(store,body,recovery=recovery)
+        work.conclude(seen, {'native_snapshot': snapshot, 'baseline': body, 'namespace': namespace}, native_snapshot=snapshot)
     return body
 
 
@@ -1137,7 +1140,7 @@ def verify_snapshot_v5(root: Path, *, limits: ValidationLimits = ValidationLimit
         has_admissions = 'admissions.jsonl' in streams
         if set(streams) != {'recovery.jsonl','retained.jsonl','executions.jsonl'} | ({'admissions.jsonl'} if has_admissions else set()):
             fail('membership stream set differs')
-        with tempfile.TemporaryDirectory(prefix='lattice-independent-v5-', dir=spool_directory) as temporary, closing(sqlite3.connect(Path(temporary)/'spool.sqlite3')) as spool:
+        with tempfile.TemporaryDirectory(prefix='lattice-independent-v5-', dir=spool_directory) as temporary, closing(job_connect(Path(temporary)/'spool.sqlite3', spool=True)) as spool:
             spool.execute('PRAGMA cache_size=-2048')
             spool.execute('PRAGMA temp_store=FILE')
             spool.execute('PRAGMA temp.cache_size=-2048')
@@ -1243,7 +1246,7 @@ def verify_snapshot_v5(root: Path, *, limits: ValidationLimits = ValidationLimit
                 if set(row) != {'table','id','state','disposition'} or row['disposition'] != 'historical-detached':
                     fail('execution disposition differs')
                 spool.execute('INSERT INTO executions VALUES(?,?,?)',(row['table'],row['id'],row['state']))
-            with closing(sqlite3.connect((root/'lattice.sqlite3').as_uri()+'?mode=ro&immutable=1',uri=True)) as sealed:
+            with closing(job_connect((root/'lattice.sqlite3').as_uri()+'?mode=ro&immutable=1',uri=True)) as sealed:
                 sealed.execute('PRAGMA cache_size=-2048')
                 sealed.execute('PRAGMA temp_store=FILE')
                 sealed.execute('PRAGMA temp.cache_size=-2048')

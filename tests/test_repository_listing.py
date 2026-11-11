@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 import signal
+import sys
 import tracemalloc
 
 import pytest
@@ -13,7 +14,7 @@ from lattice.canonical import canonical_bytes, strict_json_loads
 from lattice.repository_listing import snapshot_rows
 from lattice.repository_verification import verify_namespace, Scrubber
 from lattice.snapshot_repository import Repository, RepositoryLimits, sha
-from lattice.snapshot_index import SnapshotResourceRefusal, SnapshotCancelled
+from lattice.snapshot_index import JobResources, SnapshotResourceRefusal, SnapshotCancelled
 from lattice.repository_checkpoint import Checkpoints
 
 @pytest.fixture
@@ -36,9 +37,15 @@ OTHER = 'b' * 64
 
 class OutputRepository:
     """Substitute native process only; preserve its actual byte limit semantics."""
+    operation = Repository.operation
+
     def __init__(self, home, path, *, record_bytes=8*1024*1024):
         self.control = home
-        self.path = path
+        self.path = home / 'repository'
+        self.path.mkdir(exist_ok=True)
+        self.output_path = path
+        self.binary = Path(sys.executable).resolve()
+        self._operation = self._lock = None
         self.repository_id = 'c' * 64
         self.limits = RepositoryLimits(command_output_bytes=record_bytes, min_free_bytes=1)
         self.calls = []
@@ -54,9 +61,12 @@ class OutputRepository:
         assert arguments == ['snapshots', '--json', '--tag', TAG]
         limit = output_limit or self.limits.command_output_bytes
         self.calls.append(limit)
-        if self.path.stat().st_size > limit:
+        if self.output_path.stat().st_size > limit:
             raise SnapshotResourceRefusal('native command output budget')
-        return self.path
+        return self.output_path
+
+    def dump(self, *args, **kwargs):
+        pytest.fail('listing-only fixture cannot perform native dumps')
 
     def snapshots(self, tag):
         if tag != TAG:
@@ -167,8 +177,13 @@ def test_per_record_total_and_sqlite_bounds_refuse(tmp_path):
         list(snapshot_rows(repo, TAG, max_bytes=128))
     repo = output(tmp_path, json.dumps([row()]).encode())
     store, body, expected = planted_store(repo, catalog_bytes=4096)
-    with pytest.raises(sqlite3.DatabaseError, match='full'):
-        verify_namespace(store, body, expected=expected)
+    # Leave room for lifecycle metadata, while the verifier's own page budget
+    # still refuses the one-page membership database.
+    with JobResources(max_spool_bytes=1024*1024).activate():
+        with pytest.raises(SnapshotResourceRefusal, match='SQLite page/disk budget') as refusal:
+            verify_namespace(store, body, expected=expected)
+    assert refusal.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_FULL
+    assert list(tmp_path.glob('readback-*/seen.sqlite3'))
     store.db.close()
 
 
@@ -177,13 +192,13 @@ def test_duplicate_missing_native_and_ancestor_refuse(tmp_path):
     store, body, expected = planted_store(repo)
     with pytest.raises(OSError, match='duplicate native'):
         verify_namespace(store, body, expected=expected)
-    repo.path.write_text(json.dumps([row(OTHER)]))
+    repo.output_path.write_text(json.dumps([row(OTHER)]))
     with pytest.raises(OSError, match='batch dependency missing'):
         verify_namespace(store, body, expected=expected)
-    repo.path.write_text(json.dumps([row()]))
+    repo.output_path.write_text(json.dumps([row()]))
     with pytest.raises(OSError, match='ancestor missing'):
         verify_namespace(store, dict(body, parent=OTHER), expected=expected)
-    repo.path.write_text(json.dumps([row(), row(OTHER)]))
+    repo.output_path.write_text(json.dumps([row(), row(OTHER)]))
     store.load = lambda native: dict(body, namespace=None)
     with pytest.raises(OSError, match='parent binding differs'):
         verify_namespace(store, dict(body, parent=OTHER, parent_sha256='0'*64), expected=expected)
@@ -197,10 +212,10 @@ def test_interrupted_census_requires_fresh_output(tmp_path):
     with pytest.raises(SnapshotCancelled, match='planted listing'):
         verify_namespace(store, body, expected=expected)
     repo.interrupt_at = None
-    repo.path.write_text('[]')
+    repo.output_path.write_text('[]')
     with pytest.raises(OSError, match='batch dependency missing'):
         verify_namespace(store, body, expected=expected)
-    repo.path.write_text(json.dumps([row()]))
+    repo.output_path.write_text(json.dumps([row()]))
     assert verify_namespace(store, body, expected=expected)['file_count'] == 2
     assert len(repo.calls) == 3
     store.db.close()
