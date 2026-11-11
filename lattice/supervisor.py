@@ -101,6 +101,7 @@ class ExecutionSupervisor:
         self._recovery_stop = threading.Event()
         self._recovery_queue = queue.Queue(maxsize=32)
         self._legacy_steps = {}
+        self._index_steps = {}
         self._recovery_pending = {}
         self._recovery_lock = threading.Lock()
         self._recovery_scan = False
@@ -374,18 +375,34 @@ class ExecutionSupervisor:
                 raise
         before = observations.index_status(attempt_id)
         if before['state'] in ('complete', 'not-indexed'):
+            steps = self._index_steps.pop(attempt_id, None)
+            if steps is not None:
+                steps.close()
             return False
         if membership.get('evidence_contract'):
             # Declared controls and output are retained in CAS. Recovery has no
             # raw-journal-directory prerequisite and never promotes raw tails.
             self.store.blobs.get(membership['request_ref'].removeprefix('lattice:blob/'))
-        observations.reindex(attempt_id, 'stdout', max_lines=INDEX_QUANTUM_LINES,
-                             max_bytes=INDEX_QUANTUM_BYTES, cancel_event=self._recovery_stop)
+        if attempt_id not in self._index_steps:
+            if len(self._index_steps) == 32:
+                return True
+            self._index_steps[attempt_id] = observations.reindex_steps(
+                attempt_id, 'stdout', max_lines=INDEX_QUANTUM_LINES,
+                max_bytes=INDEX_QUANTUM_BYTES, cancel_event=self._recovery_stop)
+        try:
+            progress = next(self._index_steps[attempt_id])
+            return progress['work_remaining']
+        except StopIteration as finished:
+            self._index_steps.pop(attempt_id).close()
+            remaining = bool(finished.value and finished.value.get('work_remaining'))
+        except BaseException:
+            self._index_steps.pop(attempt_id).close()
+            raise
         after = observations.index_status(attempt_id)
         if after['state'] == 'failed':
             self._set_startup_recovery_state('observations', 'failed',
                 {'attempt_id':attempt_id, 'error':after.get('error', 'observation recovery remains failed')})
-        return after['state'] not in ('complete', 'not-indexed') and after['indexed_bytes'] > before['indexed_bytes']
+        return after['state'] not in ('complete', 'not-indexed') and remaining
 
     def _reconcile_observations(self) -> None:
         # A singleton alternates one hinted quantum with one discovered attempt.
@@ -407,6 +424,9 @@ class ExecutionSupervisor:
                 if self.startup_recovery_status['observations']['state'] == 'failed':
                     quantum_failed = True
             except Exception as error:
+                steps = self._index_steps.pop(attempt_id, None)
+                if steps is not None:
+                    steps.close()
                 self._observation_progress['failures'] += 1
                 failure = {'attempt_id':attempt_id, 'error':f'{type(error).__name__}: {error}'}
                 self._startup_failed('observations', failure)
@@ -494,19 +514,26 @@ class ExecutionSupervisor:
                 cancel.set()
             if self._tasks:
                 await asyncio.gather(*self._tasks.values(), return_exceptions=True)
-            if self._recovery_work is not None:
-                interrupted = None
-                while not self._recovery_work.done():
-                    try:
-                        await asyncio.shield(self._recovery_work)
-                    except asyncio.CancelledError as error:
-                        interrupted = error
-                self._recovery_work.result()
-                for steps in self._legacy_steps.values():
+            try:
+                if self._recovery_work is not None:
+                    interrupted = None
+                    while not self._recovery_work.done():
+                        try:
+                            await asyncio.shield(self._recovery_work)
+                        except asyncio.CancelledError as error:
+                            interrupted = error
+                    self._recovery_work.result()
+                    for steps in self._legacy_steps.values():
+                        steps.close()
+                    self._legacy_steps.clear()
+                    if interrupted is not None:
+                        raise interrupted
+            finally:
+                # Join actual worker completion before closing its iterators,
+                # including failed workers and directly driven private steps.
+                for steps in self._index_steps.values():
                     steps.close()
-                self._legacy_steps.clear()
-                if interrupted is not None:
-                    raise interrupted
+                self._index_steps.clear()
         if errors:
             raise ExceptionGroup("Native approval closure failed during shutdown", errors)
 

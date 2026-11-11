@@ -912,13 +912,13 @@ async def test_review_supervised_interactive_sdk_declares_and_admits_input(appro
     invocation = approval_env['lattice'].seal(draft['draft_id'])
     original = adapters.build_command
     compiled_inputs = []
-    original_reindex = ObservationStore.reindex
+    original_reindex = ObservationStore.reindex_steps
     indexed = []
     def reindex(observations, attempt, channel, **options):
         assert threading.current_thread().name not in {'process-stdout-journal','process-stderr-journal','process-stdin-writer'}, 'line CAS ran on the critical drain path'
         indexed.append((attempt, channel))
-        return original_reindex(observations, attempt, channel, **options)
-    monkeypatch.setattr(ObservationStore, 'reindex', reindex)
+        return (yield from original_reindex(observations, attempt, channel, **options))
+    monkeypatch.setattr(ObservationStore, 'reindex_steps', reindex)
     peer = '''import json,sys
 initialize=json.loads(sys.stdin.readline())
 print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':initialize['request_id'],'response':{'current_permission_mode':'default'}}}),flush=True)
@@ -948,10 +948,10 @@ for line in sys.stdin: pass
     frames = [json.loads(line) for line in ObservationStore(store).input_bytes(attempt).splitlines()]
     assert [frame['type'] for frame in frames] == ['control_request', 'user']
     assert all(p['delivery']=='unresolved' for p in event_payloads(store, attempt, 'attempt.input-admitted'))
+    await asyncio.wait_for(supervisor.wait_observation_idle(),5)
     assert indexed and set(indexed)=={(attempt, 'stdout')}
     assert event_payloads(store, attempt, 'attempt.observation')
     assert store.get_attempt(attempt)['state'] == ('failed' if ending=='failure' else 'succeeded')
-    await asyncio.wait_for(supervisor.wait_observation_idle(),5)
     assert ObservationStore(store).index_status(attempt)['state']=='complete'
     if ending!='failure':
         assert not operator_cancel.is_set(), 'SDK cleanup invented operator cancellation'
@@ -1021,7 +1021,13 @@ async def test_review_supervisor_cancellation_joins_admitting_worker(lattice_env
         await asyncio.wait_for(asyncio.gather(worker,return_exceptions=True),5)
     attempt = receipt['attempt_id']
     assert store.get_attempt(attempt)['state']=='interrupted'
-    assert event_payloads(store, attempt, 'attempt.observation')[0]['records'][0]['session_id']=='late-but-joined'
+    # Worker completion guarantees durable raw admission; indexing is independent.
+    assert ObservationStore(store).bytes(attempt, 'stdout') == b'{"type":"thread.started","thread_id":"late-but-joined"}\n'
+    try:
+        await asyncio.wait_for(supervisor.wait_observation_idle(), 5)
+        assert event_payloads(store, attempt, 'attempt.observation')[0]['records'][0]['session_id']=='late-but-joined'
+    finally:
+        await supervisor.stop()
 
 
 @pytest.mark.oracle
@@ -1163,12 +1169,13 @@ async def test_rereview_index_preserves_actual_outcome(lattice_env, tmp_path, mo
     invocation = lattice_env['lattice'].seal(draft['draft_id'])
     indexing = threading.Event(); release = threading.Event()
     def index(*args, **kwargs):
+        yield from ()
         indexing.set()
         if ending=='cancel-during-index':
             assert release.wait(5)
             return
         raise OSError('planted derived failure')
-    monkeypatch.setattr(ObservationStore, 'reindex', index)
+    monkeypatch.setattr(ObservationStore, 'reindex_steps', index)
     def invoke(adapter, **kwargs):
         journal = create_run_journal('codex',subject='synthetic',model='fixture',effort='high',timeout=5,runs_dir=store.config.runs)
         bind_request(journal,prompt=kwargs['prompt'],response_format='json-schema',resume_strategy='codex',metadata={'evidence_channels':channel_declarations(journal.root,'openai',{},has_input=False)})
@@ -1239,12 +1246,12 @@ async def test_rereview_startup_ready_while_index_pending(lattice_env, tmp_path,
     store = lattice_env['store']; ObservationStore(store).append(attempt,'stdout',b'{"type":"turn.started"}\n'*260,index=False)
     # Restart sees the prior worker as orphaned. No private runtime is consulted.
     entered = threading.Event(); release = threading.Event()
-    original = ObservationStore.reindex
+    original = ObservationStore.reindex_steps
     def index(obs, *args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return original(obs,*args,**kwargs)
-    monkeypatch.setattr(ObservationStore,'reindex',index)
+        return (yield from original(obs,*args,**kwargs))
+    monkeypatch.setattr(ObservationStore,'reindex_steps',index)
     supervisor = ExecutionSupervisor(store)
     ready = asyncio.create_task(supervisor.start())
     try:
@@ -1350,9 +1357,10 @@ async def test_rereview_slow_index_does_not_block_real_pipe_drain(lattice_env, t
     store = lattice_env['store']; indexing = threading.Event(); release = threading.Event(); drained = threading.Event()
     raw = b'{"type":"turn.started"}\n'*10000
     def index(*args,**kwargs):
+        yield from ()
         indexing.set()
         assert release.wait(6)
-    monkeypatch.setattr(ObservationStore,'reindex',index)
+    monkeypatch.setattr(ObservationStore,'reindex_steps',index)
     draft = store.create_draft(DraftCreate(project_id=lattice_env['project']['project_id'],actor_binding={'kind':'direct'},prompt='noisy fixture',route=lattice_env['route']))
     invocation = lattice_env['lattice'].seal(draft['draft_id'])
     def invoke(adapter,**kwargs):
@@ -1448,6 +1456,7 @@ async def test_rereview_comparable_index_outcome(lattice_env, monkeypatch, endin
     indexing = threading.Event(); index_release = threading.Event(); index_failed = threading.Event()
     reached = []
     def index(*args, **kwargs):
+        yield from ()
         indexing.set()
         assert provider_release.wait(5)
         if ending=='cancel-during-index':
@@ -1455,7 +1464,7 @@ async def test_rereview_comparable_index_outcome(lattice_env, monkeypatch, endin
             return
         index_failed.set()
         raise OSError('comparable planted derived failure')
-    monkeypatch.setattr(ObservationStore, 'reindex', index)
+    monkeypatch.setattr(ObservationStore, 'reindex_steps', index)
     raw = b'{"type":"turn.started"}\n'
     def invoke(adapter, **kwargs):
         journal = create_run_journal('codex', subject='synthetic', model='fixture', effort='high', timeout=5, runs_dir=store.config.runs)
@@ -1715,8 +1724,10 @@ async def test_final_restart_failure_receipt_is_idempotent(lattice_env,tmp_path,
     _,attempt,_,_=prepared(lattice_env,tmp_path)
     obs.append(attempt,'stdout',b'{"type":"turn.started"}\n',index=False)
     store.finish_attempt(attempt,state=AttemptState.interrupted,failure_kind='operator_interruption')
-    def fail(*args,**kwargs): raise OSError('stable indexing failure')
-    monkeypatch.setattr(ObservationStore,'reindex',fail)
+    def fail(*args,**kwargs):
+        yield from ()
+        raise OSError('stable indexing failure')
+    monkeypatch.setattr(ObservationStore,'reindex_steps',fail)
     for _ in range(2):
         supervisor=ExecutionSupervisor(store);await supervisor.start()
         await asyncio.wait_for(asyncio.shield(supervisor._recovery_work),5)
@@ -1745,11 +1756,11 @@ async def test_final_terminal_index_continues_without_restart(lattice_env,tmp_pa
     invocation=lattice_env['lattice'].seal(draft['draft_id'])
     raw=json.dumps({'type':'assistant','message':{'content':'x'*(300*1024)}}).encode()+b'\n'+b'{"type":"turn.started"}\n'*260
     background_entered=threading.Event();background_release=threading.Event()
-    original=ObservationStore.reindex
+    original=ObservationStore.reindex_steps
     def index(observations,*args,**kwargs):
         background_entered.set();assert background_release.wait(5)
-        return original(observations,*args,**kwargs)
-    monkeypatch.setattr(ObservationStore,'reindex',index)
+        return (yield from original(observations,*args,**kwargs))
+    monkeypatch.setattr(ObservationStore,'reindex_steps',index)
     def invoke(adapter,**kwargs):
         journal=create_run_journal('codex',subject='synthetic',model='fixture',effort='high',timeout=5,runs_dir=store.config.runs)
         bind_request(journal,prompt=kwargs['prompt'],response_format='json-schema',resume_strategy='codex',metadata={'evidence_channels':channel_declarations(journal.root,'openai',{},has_input=False)})
@@ -1787,12 +1798,23 @@ async def test_final_partial_message_production_and_index_rates(lattice_env,tmp_
     draft=store.create_draft(DraftCreate(project_id=lattice_env['project']['project_id'],actor_binding={'kind':'direct'},prompt='partial stream sample',route=lattice_env['route']))
     invocation=lattice_env['lattice'].seal(draft['draft_id'])
     timing=tmp_path/'production.json';quanta=[];transport=[]
-    original=ObservationStore.reindex
+    original=ObservationStore.reindex_steps
     def index(observations,*args,**kwargs):
-        start=time.perf_counter()
-        try: return original(observations,*args,**kwargs)
-        finally: quanta.append({'seconds':time.perf_counter()-start,'thread':threading.current_thread().name})
-    monkeypatch.setattr(ObservationStore,'reindex',index)
+        steps = original(observations,*args,**kwargs)
+        try:
+            while True:
+                start=time.perf_counter()
+                try:
+                    step = next(steps)
+                except StopIteration as finished:
+                    return finished.value
+                finally:
+                    quanta.append({'seconds':time.perf_counter()-start,'thread':threading.current_thread().name})
+                # Time active iterator advances, excluding scheduler waits.
+                yield step
+        finally:
+            steps.close()
+    monkeypatch.setattr(ObservationStore,'reindex_steps',index)
     def invoke(adapter,**kwargs):
         journal=create_run_journal('codex',subject='synthetic',model='fixture',effort='high',timeout=10,runs_dir=store.config.runs)
         bind_request(journal,prompt=kwargs['prompt'],response_format='json-schema',resume_strategy='codex',metadata={'evidence_channels':channel_declarations(journal.root,'openai',{},has_input=False)})
@@ -1816,7 +1838,10 @@ async def test_final_partial_message_production_and_index_rates(lattice_env,tmp_
         rows=event_payloads(store,receipt['attempt_id'],'attempt.observation')
         assert len(rows)==line_count and all(r['records'][0].get('partial') for r in rows)
         produced=json.loads(timing.read_text())
+        assert produced['byte_count']==len(raw)
+        assert quanta and all(q['thread'] not in {'process-stdout-journal','process-stderr-journal','process-stdin-writer'} for q in quanta)
         seconds=sum(q['seconds'] for q in quanta)
+        assert seconds > 0
         print('PARTIAL_MESSAGE_RATES='+json.dumps({'lines':line_count,'bytes':len(raw),'producer_write_seconds':produced['write_seconds'],
             'producer_lines_per_second':line_count/produced['write_seconds'],'transport_seconds':transport[0],
             'transport_lines_per_second':line_count/transport[0],'index_quantum_seconds':seconds,
@@ -1857,12 +1882,11 @@ for line in sys.stdin: pass
     monkeypatch.setattr(adapters.shutil,'which',lambda _:sys.executable)
     monkeypatch.setattr(adapters,'_cli_version',lambda _:'synthetic-peer')
     background_entered=threading.Event();release=threading.Event()
-    original_index=ObservationStore.reindex
+    original_index=ObservationStore.reindex_steps
     def index(observations,*args,**kwargs):
-        if threading.current_thread().name=='lattice-observation-index': return
         background_entered.set();assert release.wait(8)
-        return original_index(observations,*args,**kwargs)
-    monkeypatch.setattr(ObservationStore,'reindex',index)
+        return (yield from original_index(observations,*args,**kwargs))
+    monkeypatch.setattr(ObservationStore,'reindex_steps',index)
     supervisor=ExecutionSupervisor(store)
     receipt=await supervisor.execute(invocation['invocation_id'],ExecuteRequest(idempotency_key='native-pending-success'))
     try:

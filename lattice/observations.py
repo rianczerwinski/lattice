@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 from .canonical import sha256_json, strict_json_loads
@@ -468,127 +469,244 @@ class ObservationStore:
             return
 
     def reindex(self, attempt_id: str, channel: str, *, max_lines: int | None = None, max_bytes: int | None = None, cancel_event=None):
+        """Synchronous compatibility wrapper over the finite private scanner.
+
+        The byte quantum limits each scanner visit, not the size of a supported
+        record or the synchronous wrapper's total work. The supervisor retains
+        and advances the iterator instead of draining it on its single worker.
+        """
+        steps = self.reindex_steps(attempt_id, channel, max_lines=max_lines,
+                                   max_bytes=max_bytes, cancel_event=cancel_event)
+        try:
+            for step in steps:
+                if max_lines is not None and step['phase'] == 'publishing':
+                    break
+        finally:
+            steps.close()
         membership = self.membership(attempt_id)
         if membership and membership.get('evidence_contract'):
             declaration = membership['channels'].get(channel)
             if declaration is None or declaration['role']!='provider-output' or declaration['parser']!='provider-jsonl':
                 return
-        # Prepare immutable derived bytes before reserving SQLite's writer.
-        # A batch can contain many lines, each requiring a CAS sync. Holding the
-        # reservation across that I/O would starve unrelated foreground work.
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        return self.index_status(attempt_id, channel)
+
+    def _publish_index_batch(self, attempt_id, channel, attempt, batch, *, cancel_event=None):
+        digests = self.store.blobs.put_many([item['_bytes'] for item in batch], cancel_event=cancel_event)
+        if digests is None:
+            return False
+        for item, digest in zip(batch, digests):
+            item.pop('_bytes')
+            item.update(source_ref=f'lattice:blob/{digest}', sha256=digest)
+        # Bound both prepared records and each writer reservation. The
+        # automatic invocations cover only their declared quantum.
+        while True:
+            with self.store._connect() as conn:
+                conn.execute('BEGIN')
+                version = self._version(conn, attempt_id, 'attempt.observation')
+                latest = self._latest(conn, attempt_id, 'attempt.observation', channel)
+                current = latest['end_offset'] if latest else 0
+                cursor_metadata = self._cursor_metadata(conn, attempt_id, 'attempt.observation')
+            with self.store.transaction() as conn:
+                if self._version(conn, attempt_id, 'attempt.observation') != version:
+                    continue
+                for payload in batch:
+                    if payload['end_offset'] <= current:
+                        continue
+                    if payload['offset'] != current:
+                        raise LatticeConflict('observation index frontier disagrees with admitted line boundaries')
+                    self.store._event(conn, project_id=attempt['project_id'], event_type='attempt.observation', subject_type='attempt', subject_id=attempt_id, payload={**payload, **cursor_metadata})
+                    current = payload['end_offset']
+            break
+        return True
+
+    def reindex_steps(self, attempt_id: str, channel: str, *, max_lines: int | None = None,
+                      max_bytes: int | None = None, cancel_event=None):
+        """Finite verified scanning; only complete exact lines become events.
+
+        Retain this iterator only for active scheduling steps. Its spool/hash/
+        cursor are private derived state; admitted CAS bytes and committed line
+        frontiers are the only restart authority. One source read per yield is
+        bounded by the quantum. Extent verification and scanning are separate
+        passes, so a corrupt extent cannot publish even its first complete line.
+        """
+        from .execution.process import MAX_MODEL_OUTPUT_BYTES
+
+        quantum = 256 * 1024 if max_bytes is None else max_bytes
+        if quantum <= 0 or (max_lines is not None and max_lines <= 0):
+            raise ValueError('observation scan budgets must be positive')
+        membership = self.membership(attempt_id)
+        if membership and membership.get('evidence_contract'):
+            declaration = membership['channels'].get(channel)
+            if declaration is None or declaration['role']!='provider-output' or declaration['parser']!='provider-jsonl':
+                return {'work_remaining':False}
         with self.store._connect() as conn:
             conn.execute('BEGIN')
             latest = self._latest(conn, attempt_id, 'attempt.observation', channel)
-            offset = latest['end_offset'] if latest else 0
-            data = bytearray()
-            # Persisted chunk cursors are hints bound to the committed line
-            # frontier. Inclusive seq retains a chunk containing several lines.
-            # Older frontiers fall back to one forward scan, then gain a cursor.
+            frontier = latest['end_offset'] if latest else 0
             source_seq = (latest or {}).get('source_seq', 0)
             source_offset = (latest or {}).get('source_offset', 0)
-            spans = []
-            has_newline = False
-            rows = conn.execute("SELECT seq,payload_json FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk' AND seq>=? AND json_extract(payload_json,'$.channel')=? ORDER BY seq", (attempt_id,source_seq,channel))
-            for row in rows:
-                if cancel_event is not None and cancel_event.is_set():
-                    return
-                item = json.loads(row['payload_json'])
-                start = item.get('offset', source_offset)
-                end = start + item['byte_count']
-                source_offset = end
-                if end <= offset:
-                    continue
-                if start > offset + len(data):
-                    raise LatticeConflict('observation source frontier has a gap')
-                raw = self.store.blobs.get(item['sha256'])
-                if len(raw) != item['byte_count']:
-                    raise LatticeConflict('observation source extent changed')
-                suffix = raw[max(0,offset-start):]
-                data.extend(suffix)
-                has_newline = has_newline or b'\n' in suffix
-                spans.append((end, row['seq'], start))
-                # A quantum limits work, never supported record size. A large
-                # complete line must advance; the process/document output cap
-                # still bounds a single line. Incomplete tails wait for an LF.
-                if max_bytes is not None and len(data) >= max_bytes and has_newline:
-                    break
+            pinned_version = self._version(conn, attempt_id, 'attempt.chunk')
             attempt = conn.execute('SELECT a.invocation_id,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?', (attempt_id,)).fetchone()
-        def publish(batch):
-            digests = self.store.blobs.put_many([item['_bytes'] for item in batch], cancel_event=cancel_event)
-            if digests is None:
-                return False
-            for item, digest in zip(batch, digests):
-                item.pop('_bytes')
-                item.update(source_ref=f'lattice:blob/{digest}', sha256=digest)
-            # Bound both prepared records and each writer reservation. The
-            # automatic invocations cover only their declared quantum.
-            while True:
-                with self.store._connect() as conn:
-                    conn.execute('BEGIN')
-                    version = self._version(conn, attempt_id, 'attempt.observation')
-                    latest = self._latest(conn, attempt_id, 'attempt.observation', channel)
-                    current = latest['end_offset'] if latest else 0
-                    cursor_metadata = self._cursor_metadata(conn, attempt_id, 'attempt.observation')
-                with self.store.transaction() as conn:
-                    if self._version(conn, attempt_id, 'attempt.observation') != version:
-                        continue
-                    for payload in batch:
-                        if payload['end_offset'] <= current:
-                            continue
-                        if payload['offset'] != current:
-                            raise LatticeConflict('observation index frontier disagrees with admitted line boundaries')
-                        self.store._event(conn, project_id=attempt['project_id'], event_type='attempt.observation', subject_type='attempt', subject_id=attempt_id, payload={**payload, **cursor_metadata})
-                        current = payload['end_offset']
-                break
-            return True
+        state = {'frontier':frontier}
 
-        prepared = []
-        prepared_bytes = 0
-        cursor = 0
-        line_count = 0
-        span_index = 0
-        while max_lines is None or line_count < max_lines:
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            boundary = data.find(b'\n', cursor)
-            if boundary < 0:
-                break
-            line = data[cursor:boundary+1]  # Only LF delimits; Unicode separators are content.
-            cursor = boundary+1
-            end = offset + len(line)
-            try:
-                message = strict_json_loads(line.decode('utf-8', errors='strict'))
-                records = normalize(message) if isinstance(message, dict) else []
-                framing = 'json-object' if isinstance(message, dict) else 'nonobject'
-            except (UnicodeDecodeError, ValueError, RecursionError):
-                records = []
-                framing = 'unparsed'
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            if prepared and prepared_bytes + len(line) > 256 * 1024:
-                if not publish(prepared):
-                    return
+        def scan():
+            offset = frontier
+            line_size = 0
+            line_count = 0
+            prepared = []
+            prepared_bytes = 0
+            seq = source_seq
+            extent_offset = source_offset
+            inclusive = True
+
+            def publish():
+                nonlocal prepared, prepared_bytes
+                if not prepared:
+                    return True
+                if not self._publish_index_batch(attempt_id, channel, attempt, prepared, cancel_event=cancel_event):
+                    return False
+                state['frontier'] = prepared[-1]['end_offset']
                 prepared = []
                 prepared_bytes = 0
-            line_count += 1
-            while spans[span_index][0] < end:
-                span_index += 1
-            _, line_seq, line_source_offset = spans[span_index]
-            prepared.append({'invocation_id':attempt['invocation_id'],'channel':channel,'offset':offset,'end_offset':end,
-                             'source_seq':line_seq,'source_offset':line_source_offset,
-                             '_bytes':bytes(line),'framing':framing,'records':records,'authority':'provider-evidence'})
-            prepared_bytes += len(line)
-            offset = end
-            if len(prepared) == 128:
+                return True
+
+            # A disk-only spool, at most the existing single-line CAS limit.
+            # It needs no fsync: after process loss, reconstruct from admitted
+            # raw extents, never promote private spool bytes to authority.
+            with tempfile.TemporaryFile(mode='w+b', prefix='observation-scan-') as spool:
+                while True:
+                    with self.store._connect() as conn:
+                        row = conn.execute("SELECT seq,payload_json FROM events WHERE subject_type='attempt' AND subject_id=? AND event_type='attempt.chunk' AND seq" + ('>=?' if inclusive else '>?') + " AND seq<=? AND json_extract(payload_json,'$.channel')=? ORDER BY seq LIMIT 1", (attempt_id,seq,pinned_version,channel)).fetchone()
+                    if row is None:
+                        break
+                    seq = row['seq']
+                    inclusive = False
+                    item = json.loads(row['payload_json'])
+                    start = item.get('offset', extent_offset)
+                    end = start + item['byte_count']
+                    extent_offset = end
+                    if end <= frontier:
+                        yield {'phase':'metadata','bytes':0,'work_remaining':True}
+                        continue
+                    if start > offset + line_size or end < start:
+                        raise LatticeConflict('observation source frontier has a gap')
+                    path = self.store.blobs.path_for(item['sha256'])
+                    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+                    # Unbuffered reads make the actual-byte quantum observable;
+                    # no hidden buffered prefetch can consume another quantum.
+                    with os.fdopen(descriptor, 'rb', buffering=0) as stream:
+                        before = os.fstat(stream.fileno())
+                        def identity(value):
+                            return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+                        def unchanged():
+                            if identity(os.fstat(stream.fileno())) != identity(before) or identity(path.stat()) != identity(before):
+                                raise LatticeConflict('observation source extent changed during scanning')
+                        if not stat.S_ISREG(before.st_mode) or path.is_symlink() or before.st_size != item['byte_count']:
+                            raise LatticeConflict('observation source extent changed')
+                        digest = hashlib.sha256()
+                        remaining = item['byte_count']
+                        while remaining:
+                            unchanged()
+                            raw = stream.read(min(64 * 1024, quantum, remaining))
+                            if not raw:
+                                raise LatticeConflict('observation source extent truncated')
+                            remaining -= len(raw)
+                            digest.update(raw)
+                            yield {'phase':'verifying','bytes':len(raw),'source_seq':seq,'work_remaining':True}
+                        unchanged()
+                        if digest.hexdigest() != item['sha256']:
+                            raise LatticeConflict('observation source extent hash changed')
+                        position = max(0, offset + line_size - start)
+                        stream.seek(position)
+                        while position < item['byte_count']:
+                            unchanged()
+                            raw = stream.read(min(64 * 1024, quantum, item['byte_count'] - position))
+                            if not raw:
+                                raise LatticeConflict('observation source extent truncated')
+                            position += len(raw)
+                            unchanged()
+                            yield {'phase':'scanning','bytes':len(raw),'source_seq':seq,'work_remaining':True}
+                            cursor = 0
+                            while cursor < len(raw):
+                                boundary = raw.find(b'\n', cursor)
+                                stop = len(raw) if boundary < 0 else boundary + 1
+                                count = stop - cursor
+                                if line_size + count > MAX_MODEL_OUTPUT_BYTES:
+                                    raise LatticeConflict('observation record exceeds the supported object limit; admitted raw evidence retained')
+                                spool.write(memoryview(raw)[cursor:stop])
+                                line_size += count
+                                cursor = stop
+                                if boundary < 0:
+                                    continue
+                                # This explicit larger parse/publication unit is
+                                # bounded by the supported object size, not by
+                                # the scan quantum. LF alone delimits records.
+                                spool.seek(0)
+                                line = spool.read(line_size)
+                                spool.seek(0)
+                                spool.truncate(0)
+                                try:
+                                    message = strict_json_loads(line.decode('utf-8', errors='strict'))
+                                    records = normalize(message) if isinstance(message, dict) else []
+                                    framing = 'json-object' if isinstance(message, dict) else 'nonobject'
+                                except (UnicodeDecodeError, ValueError, RecursionError):
+                                    records = []
+                                    framing = 'unparsed'
+                                if cancel_event is not None and cancel_event.is_set():
+                                    return {'work_remaining':False}
+                                unchanged()
+                                if prepared and prepared_bytes + len(line) > 256 * 1024:
+                                    if not publish():
+                                        return {'work_remaining':False}
+                                prepared.append({'invocation_id':attempt['invocation_id'],'channel':channel,'offset':offset,'end_offset':offset+len(line),
+                                                 'source_seq':seq,'source_offset':start,'_bytes':line,
+                                                 'framing':framing,'records':records,'authority':'provider-evidence'})
+                                prepared_bytes += len(line)
+                                offset += len(line)
+                                line_size = 0
+                                line_count += 1
+                                if len(prepared) == 128:
+                                    if not publish():
+                                        return {'work_remaining':False}
+                                if max_lines is not None and line_count >= max_lines:
+                                    if not publish():
+                                        return {'work_remaining':False}
+                                    # Retain the verified extent and unread
+                                    # suffix across record quanta as well as
+                                    # byte quanta; never rehash its prefix just
+                                    # because 32 small lines were published.
+                                    yield {'phase':'publishing','bytes':0,'work_remaining':True}
+                                    line_count = 0
+                        unchanged()
+                if not publish():
+                    return {'work_remaining':False}
+                with self.store._connect() as conn:
+                    newest = self._latest_event(conn, attempt_id, 'attempt.chunk', channel)
+                    more = newest is not None and newest['seq'] > pinned_version
+                # At the pinned available EOF, a partial line stays pending.
+                # No internal continuation spins waiting for its future LF.
+                return {'work_remaining':more}
+
+        steps = scan()
+        try:
+            while True:
                 if cancel_event is not None and cancel_event.is_set():
-                    return
-                if not publish(prepared):
-                    return
-                prepared = []
-                prepared_bytes = 0
-        if prepared and not (cancel_event is not None and cancel_event.is_set()):
-            publish(prepared)
-        return self.index_status(attempt_id, channel)
+                    return {'work_remaining':False}
+                with self.store._connect() as conn:
+                    current = self._latest(conn, attempt_id, 'attempt.observation', channel)
+                if (current['end_offset'] if current else 0) != state['frontier']:
+                    # A concurrent indexer committed first. Drop private state;
+                    # the next finite visit rebinds to that durable frontier.
+                    return {'work_remaining':True}
+                try:
+                    progress = next(steps)
+                except StopIteration as finished:
+                    return finished.value
+                yield progress
+        finally:
+            steps.close()
 
     def reconcile_journal(self, attempt_id: str, root: Path, *, import_raw: bool = True, index: bool = True, **index_options):
         """Legacy suffix import cannot extend a declared committed frontier.
