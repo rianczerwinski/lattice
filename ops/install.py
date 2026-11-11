@@ -8,6 +8,7 @@ import base64
 import fcntl
 import hashlib
 import json
+import math
 import os
 import plistlib
 import re
@@ -2446,12 +2447,13 @@ def migrate_database_for_publication(target: Path, snapshot: Path | None, *, mig
     print('Canonical migration completed; starting service readiness', flush=True)
 
 
-def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: PublicationState | None = None, record: bool = False, migration_permit=None, finish_preparation: Callable[[], None] | None = None) -> None:
+def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: PublicationState | None = None, record: bool = False, migration_permit=None, finish_preparation: Callable[[], None] | None = None, provider_execution_seconds: str | None = None) -> None:
     from lattice.migration_permit import current_preparation_limits
     # Resource ownership ends before startup; the exact selected configuration
     # remains publication/recovery input after that dynamic scope is closed.
     publication_limits = current_preparation_limits()
     prior = prior or capture_publication_state()
+    duration = selected_provider_execution_seconds(prior.service_plist, provider_execution_seconds)
     verify_preserved_backup(prior)
     started = False
     baseline_heads: dict | None = None
@@ -2476,9 +2478,9 @@ def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: Public
         install_links(target)
         started = True
         if prior.publication_mode == 'paired':
-            install_launchd(target)
+            install_launchd(target, provider_execution_seconds=duration)
         else:
-            install_launchd(target, preserved=prior)
+            install_launchd(target, preserved=prior, provider_execution_seconds=duration)
         if record and read_maintenance_record().get("admission") is not None:
             release_publication_admission(target, version)
         verify_live_service(target.name, version)
@@ -2591,7 +2593,34 @@ def prepare_scheduled_components(target: Path, sources: ScheduledSources | None)
     return scheduled_components(target)
 
 
-def plist_payload(label: str, *, backup: bool, runtime_id: str | None = None, target: Path | None = None) -> dict:
+def provider_execution_seconds_argument(raw: str) -> str:
+    """Keep the operator's exact string after validating the runtime domain."""
+    try:
+        seconds = float(raw) if isinstance(raw, str) else float('nan')
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('provider execution seconds must be finite and positive') from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError('provider execution seconds must be finite and positive')
+    return raw
+
+
+def selected_provider_execution_seconds(service_plist: FileState | None, requested: str | None = None) -> str:
+    """Resolve explicit input, captured service setting, then the 900s default.
+
+    Only this supported key crosses publication; ambient shell settings and
+    unrelated plist environment entries are not deployment configuration.
+    """
+    if requested is not None:
+        return provider_execution_seconds_argument(requested)
+    if service_plist is None:
+        return '900'
+    payload = plistlib.loads(service_plist.content)
+    if not isinstance(payload, dict) or not isinstance(payload.get('EnvironmentVariables', {}), dict):
+        raise ValueError('prior service plist environment must be a dictionary')
+    return provider_execution_seconds_argument(payload.get('EnvironmentVariables', {}).get('LATTICE_PROVIDER_EXECUTION_SECONDS', '900'))
+
+
+def plist_payload(label: str, *, backup: bool, runtime_id: str | None = None, target: Path | None = None, provider_execution_seconds: str = "900") -> dict:
     executable = str(CURRENT_LINK / ".venv" / "bin" / "lattice")
     selected_runtime = runtime_id or (CURRENT_LINK.resolve().name if CURRENT_LINK.is_symlink() and CURRENT_LINK.exists() else "unpublished")
     payload = {
@@ -2617,6 +2646,7 @@ def plist_payload(label: str, *, backup: bool, runtime_id: str | None = None, ta
         payload['EnvironmentVariables'] = {'LATTICE_DATA_DIR': str(DEFAULT_DATA_ROOT), 'LATTICE_RUNTIME_ID': target.name, 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
         payload["StartCalendarInterval"] = {"Hour": 3, "Minute": 0}
     else:
+        payload["EnvironmentVariables"]["LATTICE_PROVIDER_EXECUTION_SECONDS"] = provider_execution_seconds_argument(provider_execution_seconds)
         payload["RunAtLoad"] = True
         payload["KeepAlive"] = True
     return payload
@@ -2644,19 +2674,21 @@ def reload_job(label: str, path: Path) -> None:
         time.sleep(0.1)
 
 
-def install_launchd(target: Path, *, preserved: PublicationState | None = None) -> None:
+def install_launchd(target: Path, *, preserved: PublicationState | None = None, provider_execution_seconds: str | None = None) -> None:
     if sys.platform != "darwin":
         raise RuntimeError("the current supervised Lattice deployment supports macOS launchd")
     if preserved is not None:
         if preserved.publication_mode != 'service-only-preserve-backup':
             raise ValueError('preserved installation requires explicit service-only mode')
         verify_preserved_backup(preserved)
+    prior_service = (preserved.service_plist if preserved is not None else _file_state(LAUNCH_AGENTS / f"{SERVICE_LABEL}.plist")) if provider_execution_seconds is None else None
+    duration = selected_provider_execution_seconds(prior_service, provider_execution_seconds)
     backup_payload = None if preserved is not None else plist_payload(BACKUP_LABEL, backup=True, runtime_id=target.name, target=target)
     LOG_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
     service_path = LAUNCH_AGENTS / f"{SERVICE_LABEL}.plist"
     backup_path = LAUNCH_AGENTS / f"{BACKUP_LABEL}.plist"
-    write_atomic(service_path, plistlib.dumps(plist_payload(SERVICE_LABEL, backup=False, runtime_id=target.name), sort_keys=True), mode=0o644)
+    write_atomic(service_path, plistlib.dumps(plist_payload(SERVICE_LABEL, backup=False, runtime_id=target.name, provider_execution_seconds=duration), sort_keys=True), mode=0o644)
     if preserved is None:
         write_atomic(backup_path, plistlib.dumps(backup_payload, sort_keys=True), mode=0o644)
         reload_job(BACKUP_LABEL, backup_path)
@@ -3145,17 +3177,17 @@ def finish_prior_publication(prior):
         raise MaintenanceRecoveryRefused('prior publication controls changed before recovery completion')
 
 
-def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate, before_cutover, scheduled_sources=None, preparation_limits=None, publication_mode='paired'):
+def perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate, before_cutover, scheduled_sources=None, preparation_limits=None, publication_mode='paired', provider_execution_seconds: str | None = None):
     from lattice.migration_permit import PreparationLimits, preparation_scope
     limits = preparation_limits if preparation_limits is not None else PreparationLimits()
     with ExitStack() as preparation:
         preparation.enter_context(preparation_scope(limits))
         return _perform_upgrade(target, rollback_snapshot=rollback_snapshot, verify_candidate=verify_candidate,
                                 before_cutover=before_cutover, scheduled_sources=scheduled_sources,
-                                finish_preparation=preparation.close, publication_mode=publication_mode)
+                                finish_preparation=preparation.close, publication_mode=publication_mode, provider_execution_seconds=provider_execution_seconds)
 
 
-def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate: Callable[[Path, Path | None], None], before_cutover: Callable[[], None], scheduled_sources: ScheduledSources | None = None, finish_preparation: Callable[[], None] | None = None, publication_mode='paired') -> None:
+def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_candidate: Callable[[Path, Path | None], None], before_cutover: Callable[[], None], scheduled_sources: ScheduledSources | None = None, finish_preparation: Callable[[], None] | None = None, publication_mode='paired', provider_execution_seconds: str | None = None) -> None:
     """Build first; hold admissions through capture, qualification and publication.
 
     Drain/freeze precede the verified rollback generation. Reads stay available
@@ -3181,8 +3213,9 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
             raise MaintenanceRecoveryRefused('resolve retained local upgrade before selecting another route')
     if restricted:
         return _perform_restricted_upgrade(target, historical_snapshot=rollback_snapshot,
-            before_cutover=before_cutover, scheduled_sources=scheduled_sources, finish_preparation=finish_preparation, publication_mode=publication_mode)
+            before_cutover=before_cutover, scheduled_sources=scheduled_sources, finish_preparation=finish_preparation, publication_mode=publication_mode, provider_execution_seconds=provider_execution_seconds)
     prior = capture_publication_state()
+    duration = selected_provider_execution_seconds(prior.service_plist, provider_execution_seconds)
     input_home = DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
     inputs = QualifiedInputs(limits=limits,home=input_home)
     write_atomic(input_home/'preparation.json', json.dumps(limits.identity(),sort_keys=True).encode(),mode=0o600)
@@ -3253,9 +3286,9 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
                     print('Stopping service for cutover',flush=True)
                     stop_publication_jobs(prior)
                 if permit is None:
-                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True,finish_preparation=finish_preparation)
+                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True,finish_preparation=finish_preparation,provider_execution_seconds=duration)
                 else:
-                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True,migration_permit=permit,finish_preparation=finish_preparation)
+                    publish_runtime(target,snapshot=snapshot,prior=prior,record=True,migration_permit=permit,finish_preparation=finish_preparation,provider_execution_seconds=duration)
     except BaseException as upgrade_error:
         if identity is not None:
             identity.close()
@@ -3270,7 +3303,7 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
         inputs.close()
 
 
-def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, scheduled_sources, finish_preparation=None, publication_mode='paired'):
+def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, scheduled_sources, finish_preparation=None, publication_mode='paired', provider_execution_seconds: str | None = None):
     """Final local recovery boundary, without a new disaster capture/tree rehearsal."""
     from ops import installer_local_rollback as local
     from lattice.migration_permit import current_preparation_limits
@@ -3280,6 +3313,7 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
              else capture_publication_state(publication_mode=publication_mode))
     if publication_mode != 'paired' and (prior.current_target is None or prior.service_plist is None):
         raise RuntimeError('service-only delivery requires an existing recoverable service installation')
+    duration = selected_provider_execution_seconds(prior.service_plist, provider_execution_seconds)
     retained = read_maintenance_record()
     if retained is not None and retained['phase'] == 'local-preparing':
         if retained['target'] != str(target) or retained['prior'] != encode_publication_state(prior):
@@ -3314,7 +3348,7 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
             verify_candidate_backup(target,historical_snapshot)
             qualify_candidate_migration(target,historical_snapshot)
         binding = dict(candidate=exact_sha256(target/'runtime.json'), scheduled=exact_sha256(target/'scheduled-backup.json'),
-            profile_additions=profile_additions,
+            profile_additions=profile_additions, provider_execution_seconds=duration,
             publication_mode=prior.publication_mode, preserved_backup=prior.preserved_backup,
             limits=limits.identity(), source={str(path):exact_sha256(path) for path in
                 (Path(__file__),Path(local.__file__),Path(__file__).with_name('installer_local_adoption.py'),Path(__file__).with_name('installer_backup_preservation.py'),SOURCE_ROOT/'lattice/restricted_upgrade.py',SOURCE_ROOT/'lattice/store.py')})
@@ -3357,7 +3391,7 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
                 stop_publication_jobs(prior)
             # Reservation transfers to child; exact sentinel checks any gap commit
             # while child holds BEGIN IMMEDIATE, before its first DDL.
-            publish_runtime(target,snapshot=home,prior=prior,record=True,migration_permit=permit,finish_preparation=finish_preparation)
+            publish_runtime(target,snapshot=home,prior=prior,record=True,migration_permit=permit,finish_preparation=finish_preparation,provider_execution_seconds=duration)
         local.status(i,home,'published',completed=['copy','migration','startup'],remaining=[])
     except BaseException as error:
         local.status(i,home,'failed',error=type(error).__name__+': '+str(error))
@@ -3394,7 +3428,11 @@ def main() -> None:
     parser.add_argument('--backup-operator-config', type=Path)
     parser.add_argument('--publication-mode', choices=('paired', 'service-only-preserve-backup'), default='paired')
     parser.add_argument('--preparation-limits', type=Path, help='JSON object of bounded per-install preparation limits; omitted fields retain defaults')
+    parser.add_argument('--provider-execution-seconds', type=provider_execution_seconds_argument,
+                        help='finite positive provider duration; otherwise preserve the service plist setting, default 900s')
     args = parser.parse_args()
+    if args.recover and args.provider_execution_seconds is not None:
+        parser.error('--provider-execution-seconds selects publication settings and cannot be used with --recover')
     from lattice.migration_permit import PreparationLimits
     try:
         preparation_limits = None if args.preparation_limits is None else PreparationLimits.from_mapping(json.loads(args.preparation_limits.read_bytes()))
@@ -3427,7 +3465,7 @@ def main() -> None:
             if git_revision(SOURCE_ROOT) != lattice_revision:
                 raise RuntimeError("source revision changed before runtime publication")
 
-        perform_upgrade(target, rollback_snapshot=args.rollback_snapshot, verify_candidate=default_candidate_verification, before_cutover=revision_unchanged, scheduled_sources=scheduled_sources, preparation_limits=preparation_limits, publication_mode=args.publication_mode)
+        perform_upgrade(target, rollback_snapshot=args.rollback_snapshot, verify_candidate=default_candidate_verification, before_cutover=revision_unchanged, scheduled_sources=scheduled_sources, preparation_limits=preparation_limits, publication_mode=args.publication_mode, provider_execution_seconds=args.provider_execution_seconds)
     print(f"Installed Lattice runtime {target.name}")
     print(f"CLI: {SHIM}")
     print(f"State: {DEFAULT_DATA_ROOT}")

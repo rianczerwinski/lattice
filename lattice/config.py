@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from collections.abc import Mapping
@@ -52,9 +53,20 @@ class LatticeConfig:
     public_url: str | None = None
     frame_origins: tuple[str, ...] = ()
     runtime_id: str = "source"
+    # Provider wall-clock execution is independent of renewable ownership.
+    provider_execution_seconds: float = 900.0
+
+    def __post_init__(self) -> None:
+        value = self.provider_execution_seconds
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError("provider_execution_seconds must be a finite positive number")
 
     @classmethod
     def from_environment(cls) -> "LatticeConfig":
+        try:
+            execution_seconds = float(os.environ.get("LATTICE_PROVIDER_EXECUTION_SECONDS", "900"))
+        except ValueError as error:
+            raise ValueError("LATTICE_PROVIDER_EXECUTION_SECONDS must be a finite positive number") from error
         axisvi_root = discover_axisvi_root()
         default_data = user_data_root()
         extra_pack_roots = tuple(Path(value).expanduser().resolve() for value in os.environ.get("LATTICE_WORKFLOW_PACK_ROOTS", "").split(os.pathsep) if value)
@@ -69,6 +81,7 @@ class LatticeConfig:
             public_url=os.environ.get("LATTICE_PUBLIC_URL"),
             frame_origins=tuple(value.rstrip("/") for value in os.environ.get("LATTICE_FRAME_ORIGINS", "").split(",") if value),
             runtime_id=os.environ.get("LATTICE_RUNTIME_ID", "source"),
+            provider_execution_seconds=execution_seconds,
         )
 
     @property

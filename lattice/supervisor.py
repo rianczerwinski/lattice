@@ -700,7 +700,7 @@ class ExecutionSupervisor:
                     runs_dir=self.store.config.runs,
                     subject=invocation["invocation_id"],
                     effort=invocation["route"]["effort"],
-                    timeout=float(self.store.config.lease_seconds),
+                    timeout=float(self.store.config.provider_execution_seconds),
                     cancel_event=cancel,
                     on_chunk=on_chunk,
                     on_journal=on_journal,
