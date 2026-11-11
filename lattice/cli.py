@@ -466,32 +466,35 @@ def command_restore(args: argparse.Namespace) -> int:
         snapshot = Path(args.snapshot).expanduser()
     if args.raw_to:
         raise ValueError('--raw-to requires a native repository recovery point')
-    header = verify_snapshot(snapshot, materialize_inventory=False, limits=inventory_limits)
-    online = header.get("contract_version") == "LatticeBackup/5.0"
-    if online:
-        from .snapshot_verification import verify_snapshot_v5
-        verify_snapshot_v5(snapshot, limits=limits)
-    if online and operator is not None:
-        from .historical_restore import restore_online
-        manifest = restore_online(snapshot, destination, header, limits=inventory_limits)
-    else:
-        manifest = restore_snapshot(snapshot, destination)
-    if online:
-        from .snapshot_verification import ValidationLimits, document, verify_historical_restore
-        # Detachment deliberately changes admitted rows. Validate its receipt in
-        # one pinned read boundary; interval diagnostic tails are not authority.
-        with closing(sqlite3.connect((destination.resolve() / "lattice.sqlite3").as_uri() + "?mode=ro", uri=True)) as connection:
-            connection.execute("BEGIN")
-            report = verify_historical_restore(connection, destination.resolve() / "blobs",
-                pointer=document(destination / "acceptance/historical-restore.json", limits), limits=limits)
-        result = {"state_digest": None, "validation": report}
-    else:
-        report = assess_data_root(destination)
-        if manifest.get("state_digest") is not None and report["state_digest"] != manifest["state_digest"]:
-            raise OSError("restored Lattice state does not match its snapshot")
-        result = {"state_digest": report["state_digest"]}
-    _emit({"destination": str(destination.resolve()), "source_snapshot": str(snapshot.resolve()), "backend": "filesystem", "artifact_id": manifest["generated_object"]["artifact_id"], **result, 'recovery_boundary': selected}, as_json=args.json)
-    return 0
+    from .historical_custody import restore_scope
+    snapshot_address = snapshot.expanduser().absolute()
+    with restore_scope(config.backups, snapshot_address, destination) as snapshot:
+        header = verify_snapshot(snapshot, materialize_inventory=False, limits=inventory_limits)
+        online = header.get("contract_version") == "LatticeBackup/5.0"
+        if online:
+            from .snapshot_verification import verify_snapshot_v5
+            verify_snapshot_v5(snapshot, limits=limits)
+        if online and operator is not None:
+            from .historical_restore import restore_online
+            manifest = restore_online(snapshot, destination, header, limits=inventory_limits)
+        else:
+            manifest = restore_snapshot(snapshot, destination)
+        if online:
+            from .snapshot_verification import ValidationLimits, document, verify_historical_restore
+            # Detachment deliberately changes admitted rows. Validate its receipt in
+            # one pinned read boundary; interval diagnostic tails are not authority.
+            with closing(sqlite3.connect((destination.resolve() / "lattice.sqlite3").as_uri() + "?mode=ro", uri=True)) as connection:
+                connection.execute("BEGIN")
+                report = verify_historical_restore(connection, destination.resolve() / "blobs",
+                    pointer=document(destination / "acceptance/historical-restore.json", limits), limits=limits)
+            result = {"state_digest": None, "validation": report}
+        else:
+            report = assess_data_root(destination)
+            if manifest.get("state_digest") is not None and report["state_digest"] != manifest["state_digest"]:
+                raise OSError("restored Lattice state does not match its snapshot")
+            result = {"state_digest": report["state_digest"]}
+        _emit({"destination": str(destination.resolve()), "source_snapshot": str(snapshot_address), "backend": "filesystem", "artifact_id": manifest["generated_object"]["artifact_id"], **result, 'recovery_boundary': selected}, as_json=args.json)
+        return 0
 
 
 def _read_json_object(path_value: str, *, label: str) -> dict[str, Any]:

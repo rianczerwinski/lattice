@@ -167,6 +167,7 @@ ops/
 ├── authenticated_acceptance.py Authenticated freestyle graph and recovery acceptance
 ├── build_execution_closure_bundle.py Exact immutable evidence-bundle assembler
 ├── install.py                   Verified installer, upgrade switch, state cutover, and launchd publisher
+├── historical_custody/          Bound historical archive adoption and original-address registration
 ├── qualify_browser.py           Installed cockpit journey and ledger reconstruction
 ├── qualify_context.py           Bounded Claude context, edited join, and attribution canaries
 ├── qualify_conversation_native.py Independently admitted ordinary/interrupted native recall

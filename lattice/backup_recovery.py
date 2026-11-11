@@ -186,6 +186,8 @@ def discover(*, source, backups, operator, store=None):
                 raise OSError('recovery candidate is redirected: ' + str(path))
             if path.is_dir():
                 found.append(candidate(path, source=source, operator=operator))
+    from .historical_custody import archived_candidates
+    found.extend(archived_candidates(backups=backups, source=source))
     if not found:
         raise RuntimeError('no verified recovery generation; supply an explicit snapshot path/configuration')
     if len(found) > 1 and any(item['sealed_epoch'] is None for item in found):
