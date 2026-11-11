@@ -463,13 +463,13 @@ class Repository:
             payload.ready(target)
         return target, manifest
 
-    def admit(self, unit, files, *, purpose='data', operation_lease=None, on_verified=None):
+    def admit(self, unit, files, *, purpose='data', operation_lease=None, on_verified=None, node_sources=None):
         # Public low-level admission also joins owner exclusion. Internal calls
         # explicitly borrow the enclosing publication/scrub operation.
         with self.operation(operation_lease):
-            return self._admit(unit, files, purpose=purpose, on_verified=on_verified)
+            return self._admit(unit, files, purpose=purpose, on_verified=on_verified, node_sources=node_sources)
 
-    def _admit(self, unit, files, *, purpose='data', on_verified=None):
+    def _admit(self, unit, files, *, purpose='data', on_verified=None, node_sources=None):
         """Admit an independently identified logical batch, even if deduplicated.
 
         `files` is name -> (source path, expected SHA-256, expected byte count).
@@ -490,6 +490,17 @@ class Repository:
             expected[name] = {'sha256': exact_id(digest), 'byte_count': size}
         intent = {'contract_version': 'LatticeRepositoryBatch/1.0', 'repository_id': self.repository_id, 'unit': unit, 'purpose':purpose, 'files': expected}
         work = self.control / ('batch-' + unit)
+        if node_sources is not None:
+            # Catalog bytes are already bounded by this group's count/byte cap.
+            # They regenerate only this exact source directory, never old files.
+            if on_verified is None or set(node_sources) != set(expected):
+                raise OSError('node sources require exact membership and catalog admission')
+            for name, raw in node_sources.items():
+                if (name != 'n_' + sha(raw) or sha(raw) != expected[name]['sha256']
+                        or len(raw) != expected[name]['byte_count']
+                        or canonical_bytes(strict_json_loads(raw)) != raw
+                        or Path(files[name][0]) != work / 'node-sources' / name):
+                    raise OSError('namespace source differs from canonical catalog intent')
         work.mkdir(mode=0o700, exist_ok=True)
         intent_path = work / 'intent.json'
         if intent_path.exists():
@@ -500,7 +511,7 @@ class Repository:
         # Batch scratch has a narrower authority than source/capture payload.
         # Legacy/unclassified copies remain governed by their original scope.
         if getattr(self, 'payload_scratch', None) is None:
-            return self._admit_prepared(unit, files, intent, work, purpose, on_verified=on_verified)
+            return self._admit_prepared(unit, files, intent, work, purpose, on_verified=on_verified, node_sources=node_sources)
         from .payload_scratch import PayloadScratch
         self._settle_admission_payloads()
         binding = {'repository_id':self.repository_id, 'unit':unit,
@@ -509,7 +520,12 @@ class Repository:
                 'batch-'+binding['intent_sha256'], binding, self._operation)) as scratch:
             self.admission_scratch = scratch
             try:
-                receipt = self._admit_prepared(unit, files, intent, work, purpose, on_verified=on_verified)
+                receipt = self._admit_prepared(unit, files, intent, work, purpose, on_verified=on_verified, node_sources=node_sources)
+                if node_sources is not None:
+                    # on_verified has committed catalog admission. Receipt-only
+                    # interruption must not dispose its unadmitted node source.
+                    scratch.ready(work / 'node-sources')
+                    scratch.prepare_admission_receipt()
                 scratch.authorize_admission()
                 self._settle_admission_payloads()
                 return receipt
@@ -524,10 +540,11 @@ class Repository:
         progress. No new payload is allocated while eligible copies are pending.
         Failed/unverified evidence is deliberately outside this space bound.
         """
-        import sqlite3
+        from .snapshot_index import job_connect, check_resources
         from .payload_scratch import ACTIVE_ADMISSION, PayloadScratch, prepare_settlement_index
         deadline = time.monotonic() + self.limits.command_seconds
         def check():
+            check_resources()
             if self.cancel is not None and self.cancel():
                 raise SnapshotCancelled('admission payload retirement cancelled; progress retained')
             if time.monotonic() >= deadline:
@@ -539,8 +556,10 @@ class Repository:
         if not path.exists():
             return
         check()
-        with closing(sqlite3.connect(path)) as db:
+        with closing(job_connect(path, spool=True)) as db:
             prepare_settlement_index(db, check)
+            if hasattr(db, 'job'):
+                db.set_progress_handler(db.job.progress, 1000)
             while True:
                 check()  # Includes empty selections and no-receipt histories.
                 row = db.execute(ACTIVE_ADMISSION).fetchone()
@@ -579,7 +598,7 @@ class Repository:
                         atomic(self.control/'admission-retirement.json', {'scope':scope, **scratch.status()})
                         raise
 
-    def _admit_prepared(self, unit, files, intent, work, purpose, *, on_verified=None):
+    def _admit_prepared(self, unit, files, intent, work, purpose, *, on_verified=None, node_sources=None):
         expected = intent['files']
         tag = 'lattice-unit:' + sha(canonical_bytes(intent))
         staging = StagingBatch(work)
@@ -595,6 +614,18 @@ class Repository:
                 raise OSError('admitted native snapshot missing; retained receipt forbids recopy')
             stage = work / 'stage'
             payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
+            if node_sources is not None:
+                source_root = work / 'node-sources'
+                if payload is not None:
+                    payload.claim(source_root, 'node-source')
+                source_root.mkdir(mode=0o700, exist_ok=True)
+                if payload is not None:
+                    payload.created(source_root)
+                sources = StagingBatch(work)
+                for name, raw in node_sources.items():
+                    sources.stage(source_root / name, (sha(raw), len(raw)),
+                                  lambda out, raw=raw: out.write(raw), check=self.check)
+                sources.sync()
             if payload is not None:
                 payload.claim(stage, 'stage')
             stage.mkdir(mode=0o700, exist_ok=True)
@@ -640,7 +671,14 @@ class Repository:
         receipt_path = work / 'receipt.json'
         if receipt_path.exists():
             receipt = document(receipt_path)
-            if receipt['snapshot'] != snapshot or receipt['intent_sha256'] != sha(canonical_bytes(intent)):
+            if (receipt.get('contract_version') != 'LatticeRepositoryAdmission/1.0'
+                    or receipt.get('repository_id') != self.repository_id
+                    or receipt.get('snapshot') != snapshot
+                    or receipt.get('intent_sha256') != sha(canonical_bytes(intent))
+                    or receipt.get('files') != expected
+                    or receipt.get('basis') != 'independent logical admission readback; native dedup never waives readback'
+                    or type(receipt.get('verified_epoch')) not in (int, float)
+                    or not 0 < receipt['verified_epoch'] < float('inf')):
                 raise OSError('admission receipt binding differs')
             payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
             if payload is not None:

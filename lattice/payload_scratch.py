@@ -14,6 +14,7 @@ import time
 
 from .canonical import canonical_bytes, strict_json_loads
 from .durability import sync_directory
+from .snapshot_index import job_connect
 
 
 SCHEMA = '''
@@ -80,7 +81,7 @@ class PayloadScratch:
         self.path = self.control / 'payload-scratch.sqlite3'
         if self.path.is_symlink():
             raise OSError('redirected payload catalog')
-        self.db = sqlite3.connect(self.path)
+        self.db = job_connect(self.path, spool=True)
         self.db.executescript('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048;'+SCHEMA)
         _settlement_column(self.db)
         raw = canonical_bytes(binding)
@@ -128,11 +129,23 @@ class PayloadScratch:
         relative = self.relative(path)
         if self.scope.startswith('batch-'):
             binding = strict_json_loads(self.db.execute('SELECT binding FROM scopes WHERE id=?', (self.scope,)).fetchone()[0])
-            if kind not in ('stage', 'readback') or (kind == 'stage' and relative != 'batch-'+binding['unit']+'/stage'):
-                raise OSError('admission authority covers only its stage/readback')
+            allowed = {'stage': 'batch-'+binding['unit']+'/stage',
+                       'node-source': 'batch-'+binding['unit']+'/node-sources'}
+            if kind not in ('stage', 'readback', 'node-source') or (kind in allowed and relative != allowed[kind]):
+                raise OSError('admission authority covers only its stage/readback or exact node sources')
+            if kind == 'node-source':
+                from .snapshot_repository import document, sha
+                intent = document(self.control / ('batch-'+binding['unit']) / 'intent.json')
+                if (sha(canonical_bytes(intent)) != binding['intent_sha256']
+                        or not intent['files']
+                        or any(name != 'n_'+item['sha256'] for name,item in intent['files'].items())):
+                    raise OSError('node source authority requires exact canonical node intent')
+        elif kind == 'node-source':
+            raise OSError('node source requires batch admission authority')
         patterns = {'capture':r'online-[a-zA-Z0-9]+/\.lattice-online-[0-9a-f]{32}',
                     'stage':r'batch-[a-zA-Z0-9_-]{1,128}/stage',
                     'readback':r'readback-[0-9a-f]{32}',
+                    'node-source':r'batch-[a-zA-Z0-9_-]{1,128}/node-sources',
                     'dump':r'native-[0-9a-f]{32}/stdout'}
         if kind not in patterns or not re.fullmatch(patterns[kind],relative):
             raise OSError('unsupported disposable payload path')
@@ -228,7 +241,10 @@ class PayloadScratch:
             raise OSError('durable admission receipt differs')
         exact_id(receipt['snapshot'])
         exact_id(binding['repository_id'])
-        invalid = self.db.execute("SELECT 1 FROM roots WHERE scope=? AND (kind NOT IN ('stage','readback') OR (kind='stage' AND path!=?))", (self.scope, 'batch-'+binding['unit']+'/stage')).fetchone()
+        invalid = self.db.execute("SELECT 1 FROM roots WHERE scope=? AND (kind NOT IN ('stage','readback','node-source') OR (kind='stage' AND path!=?) OR (kind='node-source' AND path!=?))", (self.scope, 'batch-'+binding['unit']+'/stage', 'batch-'+binding['unit']+'/node-sources')).fetchone()
+        if self.db.execute("SELECT 1 FROM roots WHERE scope=? AND kind='node-source'", (self.scope,)).fetchone():
+            if not intent['files'] or any(name != 'n_'+item['sha256'] for name,item in intent['files'].items()):
+                raise OSError('node source admission intent differs')
         if invalid:
             raise OSError('admission authority includes unrelated payload')
         authority = {'outcome':'success', 'binding':binding,
@@ -418,7 +434,7 @@ def drain(repository, control, lease, *, max_seconds=10):
         return []
     lease.validate(repository)
     started, results = time.monotonic(), []
-    with closing(sqlite3.connect(path)) as db:
+    with closing(job_connect(path, spool=True)) as db:
         scopes = db.execute('''SELECT id,binding FROM scopes WHERE authority IS NOT NULL AND
             (EXISTS(SELECT 1 FROM roots WHERE scope=id AND ready=1 AND planned=0) OR
              EXISTS(SELECT 1 FROM paths WHERE scope=id AND done=0)) ORDER BY rowid''').fetchall()

@@ -24,12 +24,12 @@ import uuid
 
 from .canonical import canonical_bytes, generated_object, stamp, strict_json_loads, validate_generated_object_envelope
 from .durability import sync_checkpoint, sync_directory
-from .snapshot_index import checked_path, DEFAULT_LIMITS, SnapshotResourceRefusal
+from .snapshot_index import checked_path, DEFAULT_LIMITS, SnapshotResourceRefusal, job_connect
 from .snapshot_repository import atomic, document, exact_id, identity, sha, stage_verified, StagingBatch
 
 
 def connect(path, limit):
-    db = sqlite3.connect(path)
+    db = job_connect(path, spool=True)
     db.executescript('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;')
     db.execute('PRAGMA max_page_count=' + str(max(1, limit // 4096)))
     return db
@@ -143,9 +143,61 @@ class _SpooledMembership:
                 self.db.execute('SELECT * FROM incoming_expected ORDER BY path'))
 
 
+def adopt_checkpoint_request(repo, job, request, binding, adoption):
+    """Explicit producer transition; every semantic request field stays exact.
+
+    This records execution provenance, never fresh payload verification. Native
+    tag/manifest/receipt/catalog reconciliation still runs for every admission.
+    The caller must bind and verify the actual execution policy/code document
+    named by execution_binding_sha256 before entering the repository operation.
+    """
+    fields = {'contract_version', 'job', 'predecessor_request_sha256',
+              'predecessor_producer_sha256', 'successor_producer_sha256',
+              'execution_binding_sha256', 'completed_receipts'}
+    if (set(adoption) != fields or adoption['contract_version'] != 'LatticeCheckpointAdoption/1.0'
+            or adoption['job'] != job or request.is_symlink()):
+        raise OSError('invalid explicit checkpoint adoption')
+    for key in fields - {'contract_version', 'job', 'completed_receipts'}:
+        exact_id(adoption[key])
+    old = document(request)
+    previous = old['binding']
+    if (sha(request.read_bytes()) != adoption['predecessor_request_sha256']
+            or previous['producer_sha256'] != adoption['predecessor_producer_sha256']
+            or binding['producer_sha256'] != adoption['successor_producer_sha256']
+            or previous['producer_sha256'] == binding['producer_sha256']
+            or {k:v for k,v in previous.items() if k != 'producer_sha256'} !=
+               {k:v for k,v in binding.items() if k != 'producer_sha256'}):
+        raise OSError('checkpoint predecessor semantic/producer binding differs')
+    receipts = adoption['completed_receipts']
+    if (not isinstance(receipts, dict) or not receipts
+            or set(receipts) != {job+'-objects-'+str(i) for i in range(len(receipts))}):
+        raise OSError('checkpoint adoption requires exact completed object prefix')
+    for unit, expected in receipts.items():
+        repo.check()
+        exact_id(expected)
+        receipt = repo.control / ('batch-'+unit) / 'receipt.json'
+        if receipt.is_symlink() or sha(receipt.read_bytes()) != expected:
+            raise OSError('checkpoint predecessor receipt differs: '+unit)
+    record = {**adoption, 'predecessor_binding':previous, 'successor_binding':binding}
+    path = request.with_name('continuation.json')
+    if path.exists():
+        if document(path) != record:
+            raise OSError('checkpoint continuation execution binding differs')
+    else:
+        if any(request.with_name(name).exists() for name in ('checkpoint.json','result.json')):
+            raise OSError('cannot adopt an already qualified checkpoint')
+        atomic(path, record)
+    return {'contract_version':'LatticeCheckpointContinuation/1.0',
+            'request_sha256':sha(canonical_bytes(record)),
+            'predecessor_request_sha256':adoption['predecessor_request_sha256'],
+            'execution_binding_sha256':adoption['execution_binding_sha256'],
+            'successor_producer_sha256':adoption['successor_producer_sha256']}
+
+
 class Checkpoints:
-    def __init__(self, repository, *, catalog_bytes=None, scrub_metadata_records=4096):
+    def __init__(self, repository, *, catalog_bytes=None, scrub_metadata_records=4096, predecessor_adoption=None):
         self.repo = repository
+        self.predecessor_adoption = predecessor_adoption
         ceiling = repository.limits.catalog_bytes
         catalog_bytes = ceiling if catalog_bytes is None else catalog_bytes
         if type(catalog_bytes) is not int or not 4096 <= catalog_bytes <= ceiling:
@@ -464,7 +516,12 @@ class Checkpoints:
                        'expected':stream_binding('incoming_expected') if expected is not None else None,
                        'limits': vars(self.repo.limits), 'producer_sha256': identity(Path(__file__))[0]}
             request = home / 'request.json'
-            if request.exists():
+            continuation = None
+            if self.predecessor_adoption is not None:
+                if not request.exists():
+                    raise OSError('checkpoint adoption requires retained request')
+                continuation = adopt_checkpoint_request(self.repo, job, request, binding, self.predecessor_adoption)
+            elif request.exists():
                 if document(request)['binding'] != binding:
                     raise OSError('checkpoint resume binding differs')
             else:
@@ -531,23 +588,23 @@ class Checkpoints:
             # Exact retry rebuilds the same graph and native batch intents.
             pending = self.db.execute('SELECT nodes.digest,nodes.raw FROM pending JOIN nodes USING(digest) WHERE job=? ORDER BY digest', (job,))
             group, raw_nodes, count_bytes, sequence = {}, {}, 0, 0
-            staging = StagingBatch(home)
             def nodes_batch():
-                nonlocal group, raw_nodes, count_bytes, sequence, staging
+                nonlocal group, raw_nodes, count_bytes, sequence
                 if group:
-                    staging.sync()
-                    receipt = self.repo.admit(job + '-nodes-' + str(sequence), group, operation_lease=self.repo._operation,
+                    receipt = self.repo.admit(job + '-nodes-' + str(sequence), group,
+                        operation_lease=self.repo._operation, node_sources=raw_nodes,
                         on_verified=lambda receipt, manifest: self.add_batch(receipt, local_nodes=raw_nodes, manifest=manifest))
                     receipts.append(batch_reference(receipt))
                     group, raw_nodes, count_bytes = {}, {}, 0
-                    staging = StagingBatch(home)
                     sequence += 1
             for digest, raw in pending:
+                self.repo.check()
                 if group and (len(group) >= self.repo.limits.batch_files or count_bytes+len(raw) > self.repo.limits.batch_bytes):
                     nodes_batch()
                 name = 'n_' + digest
-                target = home / name
-                staging.stage(target, (digest, len(raw)), lambda output: output.write(raw), check=self.repo.check)
+                # The admission layer reconciles native intent/receipt/catalog
+                # before materializing any source for this exact group.
+                target = self.repo.control / ('batch-' + job + '-nodes-' + str(sequence)) / 'node-sources' / name
                 group[name] = (target, digest, len(raw))
                 raw_nodes[name] = raw
                 count_bytes += len(raw)
@@ -562,6 +619,11 @@ class Checkpoints:
                 subject='restic:'+self.repo.repository_id, artifact_id=request_body['artifact_id'], generated_at=request_body['generated_at'], sources=[
                     {'ref':'repository:namespace','revision':root or 'empty','sha256':None},
                     {'ref':'repository:checkpoint-request','revision':None,'sha256':sha(canonical_bytes(request_body))}])
+            if continuation is not None:
+                body['continuation'] = continuation
+                body['generated_object']['sources'].append({
+                    'ref':'repository:checkpoint-continuation', 'revision':None,
+                    'sha256':continuation['request_sha256']})
             # Independent traversal validates the result, not the producer's delta.
             conclusion = verify_namespace(self, body, expected=expected)
             # Health is rechecked above on every unfinished retry. Its changing
