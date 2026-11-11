@@ -4,6 +4,7 @@ The image is not a standalone disaster backup. A live permit and native writer
 reservation authorize migration; persisted metadata never grants that authority.
 """
 from contextlib import closing
+from contextlib import contextmanager
 from itertools import zip_longest
 import json
 import os
@@ -17,6 +18,71 @@ import uuid
 
 
 CONTRACT = 'LatticeLocalUpgradeRollback/1.0'
+
+
+@contextmanager
+def _bounded_reads(*connections):
+    """Use the enclosing preparation allowance, including Python iteration.
+
+    This is the existing bounded SQLite reader policy. Progress callbacks
+    interrupt SQL; the yielded check covers Python work between statements.
+    Recovery already enters an independent scope with its retained limits.
+    """
+    from lattice.migration_permit import preparation_deadline, remaining_seconds, preparation_error
+    deadline = preparation_deadline()
+    def check():
+        remaining_seconds(deadline)
+    for db in connections:
+        db.execute('PRAGMA cache_size=-2048')
+        db.execute('PRAGMA temp_store=FILE')
+        db.execute('PRAGMA mmap_size=0')
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+    try:
+        check()
+        yield check
+        check()
+    except sqlite3.Error as error:
+        converted = preparation_error(error)
+        if converted is error:
+            raise
+        raise converted from error
+    finally:
+        for db in connections:
+            db.set_progress_handler(None, 0)
+
+
+def _rows_equal(old, new, table, order, check, *, head=None, excluded=()):
+    """Exact comparison with a sequential fast path, then logical-key fallback.
+
+    SQLite backup preserves row layout, as does the restricted 17→17 reopen.
+    Physical traversal avoids random payload reads through text-key indexes.
+    Rowid is never evidence: if order differs, compare by the original keys.
+    The fallback keeps valid logical equality across rebuilt/reordered tables.
+    """
+    missing = object()
+    for traversal in ('_rowid_', order):
+        original = old.execute('SELECT * FROM "'+table+'" ORDER BY '+traversal)
+        query = 'SELECT * FROM "'+table+'"'
+        parameters = ()
+        if head is not None:
+            column, value = head
+            query += ' WHERE "'+column+'"<=?'
+            parameters = (value,)
+        actual = new.execute(query+' ORDER BY '+traversal, parameters)
+        try:
+            selected = (row for row in actual if not excluded or row['profile_id'] not in excluded)
+            for index, (left, right) in enumerate(zip_longest(original, selected, fillvalue=missing)):
+                if index % 256 == 0:
+                    check()
+                if left is missing or right is missing or tuple(left) != tuple(right):
+                    break
+            else:
+                check()
+                return True
+        finally:
+            original.close()
+            actual.close()
+    return False
 
 
 def status(i, home, phase, **extra):
@@ -139,17 +205,21 @@ def capture(i, home, target):
         _retain_unsealed(i, home, image, 'capture')
     candidate = _candidate(i, home, 'capture', 'lattice.sqlite3')
     status(i, home, 'copying-local-database', completed=[], remaining=['copy','migration','startup'])
-    started = time.monotonic()
-    from lattice.migration_permit import current_preparation_limits
-    limits = current_preparation_limits()
-    with closing(sqlite3.connect((i.DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as source, closing(sqlite3.connect(candidate)) as destination:
+    last_progress = None
+    with closing(sqlite3.connect((i.DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as source, closing(sqlite3.connect(candidate)) as destination, _bounded_reads(source, destination) as check:
         def progress(code, remaining, total):
-            if time.monotonic()-started > limits.seconds:
-                raise TimeoutError('local rollback copy deadline expired')
-            status(i, home, 'copying-local-database', active_candidate=str(candidate), pages_complete=total-remaining, pages_total=total)
+            nonlocal last_progress
+            check()
+            now = time.monotonic()
+            # Observational progress is not a reusable copy checkpoint. Keep
+            # first/final and one-second updates; never fsync every 1 MiB.
+            if last_progress is None or remaining == 0 or now-last_progress >= 1:
+                status(i, home, 'copying-local-database', active_candidate=str(candidate), pages_complete=total-remaining, pages_total=total)
+                last_progress = now
         source.backup(destination, pages=256, progress=progress)
         if destination.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
             raise OSError('local rollback image did not seal standalone')
+        status(i, home, 'checking-local-image-integrity')
         if destination.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
             raise OSError('local rollback image integrity failure')
     candidate.chmod(0o600)
@@ -220,14 +290,10 @@ def compare(i, home, *, migrated, profile_additions=None):
     value = verify(i, home)
     version = value['schema_version']
     same_schema = version == 17
-    from lattice.migration_permit import current_preparation_limits
-    deadline=time.monotonic()+current_preparation_limits().seconds
     access = object.__new__(LatticeStore)
     access.config = LatticeConfig(data_root=i.DEFAULT_DATA_ROOT, axisvi_root=None)
-    with closing(sqlite3.connect((home/'lattice.sqlite3').as_uri()+'?mode=ro&immutable=1',uri=True)) as old, access._connect(set_journal_mode=False) as new:
+    with closing(sqlite3.connect((home/'lattice.sqlite3').as_uri()+'?mode=ro&immutable=1',uri=True)) as old, access._connect(set_journal_mode=False) as new, _bounded_reads(old, new) as check:
         old.row_factory = sqlite3.Row
-        for db in (old,new):
-            db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
         new.execute('BEGIN')
         predecessor = admitted_reference(access, _schema(old), version=version)
         if [r[0] for r in old.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1, version+1)):
@@ -272,18 +338,13 @@ def compare(i, home, *, migrated, profile_additions=None):
                 raise i.RollbackSnapshotStale('profile addition change ledger coverage differs')
         examined=0
         for (table,) in old.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name!='sqlite_sequence'"):
+            check()
             status(i,home,'checking-current-rows', table=table, tables_complete=examined)
             examined+=1
             info = list(old.execute('PRAGMA table_info("'+table+'")'))
             columns = [r[1] for r in info]
-            # Primary-key traversal avoids sorting full historical payloads.
             primary = [r[1] for r in sorted(info, key=lambda r: r[5]) if r[5]]
             order = ','.join('"'+c+'"' for c in primary)
-            query = 'SELECT * FROM "'+table+'" ORDER BY '+order
-            original = old.execute(query)
-            actual = new.execute(query)
-            if table == 'provider_profiles' and additions:
-                actual = (row for row in actual if row['profile_id'] not in additions)
             # Exact suffix sizes include only the normal open receipt and the
             # specifically checked profile-insert ledger/integrity entries.
             growth = {'events': 1, 'append_integrity': 1+len(additions)}
@@ -291,15 +352,15 @@ def compare(i, home, *, migrated, profile_additions=None):
                 growth['schema_migrations'] = 1
             if additions:
                 growth['ledger_changes'] = len(additions)
+            original_head = None
             if migrated and table in growth:
                 head = old.execute('SELECT coalesce(max("'+columns[0]+'"),0) FROM "'+table+'"').fetchone()[0]
-                actual = new.execute('SELECT * FROM "'+table+'" WHERE "'+columns[0]+'"<=? ORDER BY '+order,(head,))
+                original_head = (columns[0], head)
                 if new.execute('SELECT count(*) FROM "'+table+'" WHERE "'+columns[0]+'">?',(head,)).fetchone()[0] != growth[table]:
                     raise i.RollbackSnapshotStale('restricted outcome unexpected additions: '+table)
-            missing = object()
-            for left,right in zip_longest(original,actual,fillvalue=missing):
-                if left is missing or right is missing or tuple(left)!=tuple(right):
-                    raise i.RollbackSnapshotStale('restricted outcome changed original rows: '+table)
+            if not _rows_equal(old, new, table, order, check, head=original_head,
+                               excluded=additions if table == 'provider_profiles' else ()):
+                raise i.RollbackSnapshotStale('restricted outcome changed original rows: '+table)
         if migrated:
             if [r[0] for r in new.execute('SELECT version FROM schema_migrations ORDER BY version')] != list(range(1,18)):
                 raise i.RollbackSnapshotStale('restricted outcome missing migration')
@@ -319,9 +380,17 @@ def compare(i, home, *, migrated, profile_additions=None):
                 sequences[table] = sequences.get(table, 0)+count
         if dict(new.execute('SELECT name,seq FROM sqlite_sequence')) != sequences:
             raise i.RollbackSnapshotStale('restricted outcome sequence state differs')
-        access._validate_integrity(new)
+        status(i, home, 'checking-append-integrity', tables_complete=examined)
+        check()
+        access._verify_integrity_chain(new)
+        status(i, home, 'checking-ledger-current-views')
+        check()
+        access._verify_current_views_against_change_ledger(new)
+        status(i, home, 'checking-foreign-keys')
+        check()
         if new.execute('PRAGMA foreign_key_check').fetchone() is not None:
             raise i.RollbackSnapshotStale('restricted outcome foreign keys differ')
+        status(i, home, 'comparison-complete', migrated=migrated)
 
 
 def restore(i, home):
