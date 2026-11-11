@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .canonical import canonical_bytes, generated_object, sha256_bytes, stamp, strict_json_loads, validate_generated_object_envelope
+from .durability import sync_checkpoint as _sync_checkpoint
 from .durability import sync_directory as _sync_directory
 from .durability import sync_file as _sync_file
 from .durability import sync_tree_directories as _sync_tree_directories
@@ -806,6 +807,48 @@ def temporary_restored_snapshot(snapshot_root: Path, *, limits: InventoryLimits 
         yield root
 
 
+class _RestoreBatch:
+    """Bound pending paths while amortizing hardware flushes before publication."""
+
+    # These are synchronization quanta, not inventory or file-size limits.
+    # Large files still stream individually; no payload bytes are buffered here.
+    max_files = 1024
+    max_bytes = 64 * 1024 * 1024
+    max_directories = 1024
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.files: list[Path] = []
+        self.directories: set[Path] = {root}
+        self.byte_count = 0
+
+    def flush(self) -> None:
+        if self.files:
+            _sync_checkpoint(self.root, self.files, self.directories)
+            self.files.clear()
+            self.directories = {self.root}
+            self.byte_count = 0
+
+    def copy(self, source: Path, target: Path, item: dict[str, Any]) -> None:
+        directories = set()
+        parent = target.parent
+        while parent != self.root:
+            directories.add(parent)
+            parent = parent.parent
+        if (self.byte_count + item['byte_count'] > self.max_bytes
+                or len(self.directories | directories) > self.max_directories):
+            self.flush()
+        # Keep the immediate two-sided byte proof. Only physical durability
+        # moves to the existing waited-volume / grouped-fullsync barrier.
+        _copy_regular(source, target, durable=False)
+        os.chmod(target, item['mode'])
+        self.files.append(target)
+        self.directories.update(directories)
+        self.byte_count += item['byte_count']
+        if len(self.files) >= self.max_files or self.byte_count >= self.max_bytes:
+            self.flush()
+
+
 def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool, limits: InventoryLimits = DEFAULT_LIMITS, materialize_inventory: bool = False) -> dict[str, Any]:
     snapshot_root = snapshot_root.expanduser().resolve(strict=True)
     destination = destination.expanduser().resolve()
@@ -822,11 +865,17 @@ def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool, 
     os.chmod(staging, 0o700)
     try:
         compressed = manifest.get("contract_version") in {"LatticeBackup/3.0", "LatticeBackup/4.0"}
+        batch = _RestoreBatch(staging) if durable else None
         for item in iter_snapshot_inventory(snapshot_root, manifest, limits=limits):
             if compressed and item["path"] == COMPRESSED_SNAPSHOT_DATABASE:
                 continue
-            _copy_regular(snapshot_root / item["path"], staging / item["path"], durable=durable)
-            os.chmod(staging / item["path"], item["mode"])
+            if batch is not None:
+                batch.copy(snapshot_root / item["path"], staging / item["path"], item)
+            else:
+                _copy_regular(snapshot_root / item["path"], staging / item["path"], durable=False)
+                os.chmod(staging / item["path"], item["mode"])
+        if batch is not None:
+            batch.flush()
         if compressed:
             _decompress_database(
                 snapshot_root / COMPRESSED_SNAPSHOT_DATABASE,
@@ -854,8 +903,12 @@ def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool, 
         if durable:
             _sync_directory(destination.parent)
         return result
-    except BaseException:
-        if staging.exists():
+    except BaseException as error:
+        if durable and staging.exists():
+            # A later failure must not discard already copied/durable groups.
+            # This path is retained evidence, never a completed restore receipt.
+            error.add_note(f"unpublished restore retained at {staging}")
+        elif not durable and staging.exists():
             shutil.rmtree(staging)
         raise
 
