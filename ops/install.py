@@ -1715,14 +1715,23 @@ def install_links(target: Path) -> Path | None:
     for link in (CURRENT_LINK, PREVIOUS_LINK):
         if (link.exists() or link.is_symlink()) and not link.is_symlink():
             raise RuntimeError(f"refusing to replace non-symlink runtime selector: {link}")
-    if SHIM.exists() and (SHIM.is_symlink() or not SHIM.is_file() or not managed_shim(SHIM.read_bytes())):
-        raise RuntimeError(f"refusing to replace unmanaged CLI path: {SHIM}")
+    retained = None
+    if SHIM.exists() or SHIM.is_symlink():
+        if SHIM.is_symlink() or not SHIM.is_file():
+            raise RuntimeError(f"refusing to replace unmanaged CLI path: {SHIM}")
+        content = SHIM.read_bytes()
+        from lattice.historical_cli import retained_dispatcher
+        retained = retained_dispatcher(content)
+        if retained is None and not managed_shim(content):
+            raise RuntimeError(f"refusing to replace unmanaged CLI path: {SHIM}")
     old = CURRENT_LINK.resolve() if CURRENT_LINK.is_symlink() and CURRENT_LINK.exists() else None
     if old is not None and old != target:
         replace_symlink(PREVIOUS_LINK, old)
     replace_symlink(CURRENT_LINK, target)
     SHIM.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(SHIM, shim_payload(), mode=0o755)
+    # Retain the exact qualified restore bridge while ordinary commands follow
+    # current. Replacing it before resolver qualification would strand aliases.
+    write_atomic(SHIM, retained if retained is not None else shim_payload(), mode=0o755)
     return old
 
 
