@@ -26,6 +26,9 @@ from .backup_attribution import CONTRACT, DOMAINS
 from .snapshot_index import SnapshotResourceRefusal
 
 _ACTIVE = ContextVar('backup_allocation', default=None)
+from .backup_observation import DescriptorObserverState
+
+_descriptor_state = DescriptorObserverState()
 
 
 def current():
@@ -241,11 +244,11 @@ class AllocationLedger:
         if baseline and row is None:
             self.db.execute('UPDATE totals SET base=base+? WHERE domain=?',(base,domain))
         if not baseline:
-            previous=self.db.execute('SELECT amount FROM growth WHERE dev=? AND ino=? AND birth=?',
+            previous=self.db.execute('SELECT amount,domain FROM growth WHERE dev=? AND ino=? AND birth=?',
                 (info.st_dev,info.st_ino,birth(info))).fetchone()
             delta=max(0,amount-base)-(previous[0] if previous else 0)
             if delta>0:
-                self.db.execute('UPDATE totals SET growth=growth+? WHERE domain=?',(delta,domain))
+                self.db.execute('UPDATE totals SET growth=growth+? WHERE domain=?',(delta,previous[1] if previous else domain))
             self.db.execute('''INSERT INTO growth VALUES(?,?,?,?,?) ON CONFLICT(dev,ino,birth)
                 DO UPDATE SET amount=max(amount,excluded.amount)''',
                 (domain,info.st_dev,info.st_ino,birth(info),max(0,amount-base)))
@@ -420,6 +423,33 @@ class AllocationLedger:
             if not self.busy and not self.waiting:
                 self.tick(force=len(self.pending)+len(self.pending_anonymous) >= 256)
 
+    def _charge_native(self, evidence, pgid):
+        # Keep exact native births across homes/retries in this execution. The
+        # executing stat birth representation retains named-baseline compatibility;
+        # an exact birth/generation collision refuses instead of aliasing history.
+        from .backup_observation import descriptor_allocations, descriptor_birth
+        allocations = descriptor_allocations(evidence, pgid)
+        for row in evidence['files']:
+            key = 'native-birth:'+json.dumps([row['dev'],row['ino'],descriptor_birth(row)])
+            exact = json.dumps([row['birthtime'],row['birthtimensec'],row['generation']])
+            prior = self.db.execute('SELECT v FROM state WHERE k=?',(key,)).fetchone()
+            if prior is not None and prior[0] != exact:
+                raise OSError('ambiguous native birth across allocation observations')
+            self.db.execute('INSERT OR IGNORE INTO state VALUES(?,?)',(key,exact))
+        self._charge_anonymous(allocations, 'native-temporary')
+
+    def _charge_anonymous(self, allocations, default_domain='metadata'):
+        for identity, amount in allocations.items():
+            dev, ino, born = identity
+            old = self.db.execute('SELECT domain,amount FROM growth WHERE dev=? AND ino=? AND birth=?', identity).fetchone()
+            named = self.db.execute('SELECT domain,base FROM files WHERE dev=? AND ino=? AND birth=? LIMIT 1', identity).fetchone()
+            domain = old[0] if old else named[0] if named else default_domain
+            increment = max(0, amount-(named[1] if named else 0))
+            delta = max(0, increment-(old[1] if old else 0))
+            self.db.execute('UPDATE totals SET growth=growth+? WHERE domain=?', (delta,domain))
+            self.db.execute("""INSERT INTO growth VALUES(?,?,?,?,?) ON CONFLICT(dev,ino,birth)
+                DO UPDATE SET amount=max(amount,excluded.amount)""", (domain,dev,ino,born,increment))
+
     def _flush(self):
         events, self.pending = self.pending, []
         anonymous, self.pending_anonymous = self.pending_anonymous, {}
@@ -428,15 +458,7 @@ class AllocationLedger:
                 action = event[0]
                 if action == 'anonymous':
                     _, identity, amount = event
-                    dev, ino, born = identity
-                    old = self.db.execute('SELECT domain,amount FROM growth WHERE dev=? AND ino=? AND birth=?', identity).fetchone()
-                    named = self.db.execute('SELECT domain,base FROM files WHERE dev=? AND ino=? AND birth=? LIMIT 1', identity).fetchone()
-                    domain = old[0] if old else named[0] if named else 'metadata'
-                    increment = max(0, amount-(named[1] if named else 0))
-                    delta = max(0, increment-(old[1] if old else 0))
-                    self.db.execute('UPDATE totals SET growth=growth+? WHERE domain=?', (delta,domain))
-                    self.db.execute("""INSERT INTO growth VALUES(?,?,?,?,?) ON CONFLICT(dev,ino,birth)
-                        DO UPDATE SET amount=max(amount,excluded.amount)""", (domain,dev,ino,born,increment))
+                    self._charge_anonymous({identity: amount})
                     continue
                 action, path, domain, info, tree = event
                 prefix = str(path)
@@ -552,14 +574,16 @@ class AllocationLedger:
                 if native_observer is None:
                     raise OSError('native open-unlinked observer unavailable')
                 evidence=native_observer(pgid,home)
-                if evidence.get('state') != 'observed-no-open-unlinked' or evidence.get('pgid') != pgid:
-                    raise OSError('native descriptor observation incomplete')
+                self._charge_native(evidence, pgid)
                 native.append(evidence)
+            self._flush()
+            for domain, base, growth in self.db.execute('SELECT domain,base,growth FROM totals'):
+                domains[domain]['positive_growth_bytes'] = growth + (own if domain == 'control' else 0)
             budget()
             self.db.commit()
             self.last={'contract_version':CONTRACT,'execution':self.execution,'baseline':self.baseline,
                 'state':'complete','started_monotonic':began,'finished_monotonic':time.monotonic(),
-                'native_open_unlinked':'observed-none','domains':domains,
+                'native_open_unlinked':('fully-charged' if any(row['files'] for row in native) else 'observed-none'),'domains':domains,
                 'native_descriptors':native,'child_resource_observation':peer_state,'basis':'positive per-inode high water; directory membership and explicit writer boundaries; max(logical,reported blocks), not APFS exclusive'}
             return self.last
         except BaseException:
@@ -747,24 +771,126 @@ def native_takeover_snapshot(repository, control, lease, *, execution, attempt_i
     return value
 
 
-def native_unlinked(pgid, home):
-    """Observe the actual native process group, including owned descendants.
+def native_unlinked(pgid, home, *, observer=None):
+    """Measure supported numeric FDs while retaining lsof's broader refusal.
 
-    Repository.run creates a session in the ordinary route. A guardian adapter
-    may instead join an existing owned group; os.getpgid records that group.
-    Unknown/unlinked descriptors refuse rather than pretending zero allocation.
+    Success history is observer-owned; the same two preadmitted telemetry
+    slots contain raw diagnostics only, never shared identity authority. Their
+    existing stdout inode is flocked across both censuses, including between
+    attached processes. All waiting counts against the original two seconds.
+    Fileports/mappings still refuse. A timed-out flight remains poisoned.
     """
+    from .backup_observation import (ObservationFlight, observe_group_descriptors,
+                                     descriptor_allocations, descriptor_birth,
+                                     unlinked_references)
     out, err = Path(home)/'allocation-lsof.out', Path(home)/'allocation-lsof.err'
-    with out.open('wb') as output, err.open('wb') as errors:
-        result = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-g', str(pgid),
-            '+L1', '-F', 'pftsk'], stdout=output, stderr=errors, timeout=2, check=False)
-    with out.open('rb') as stream:
-        raw = stream.read(1024**2+1)
-    if len(raw) > 1024**2 or err.stat().st_size or result.returncode not in (0,1) or (result.returncode == 1 and raw):
-        raise OSError('native descriptor observation unavailable; evidence retained at '+str(home))
-    if raw:
-        raise OSError('native open-unlinked allocation unavailable; evidence retained at '+str(home))
-    return {'state':'observed-no-open-unlinked', 'pgid':pgid, 'output':str(out)}
+    began = time.monotonic()
+    observer = _descriptor_state if observer is None else observer
+    if observer.pid != os.getpid():
+        raise OSError('native descriptor observer belongs to another process')
+    if not observer.gate.acquire(timeout=2.0):
+        raise TimeoutError('native descriptor serialization unavailable')
+    flight = None
+    output = None
+    locked = False
+    scope = (os.path.abspath(home), pgid)
+    def remaining():
+        left = 2.0-(time.monotonic()-began)
+        if left <= 0:
+            raise TimeoutError('native descriptor measurement exceeded two seconds')
+        return left
+    def census():
+        output.seek(0)
+        output.truncate()
+        with err.open('wb') as errors:
+            result = subprocess.run(['/usr/sbin/lsof','-nP','-a','-g',str(pgid),
+                                     '+L1','-F','pftDik'],stdout=output,stderr=errors,
+                                    timeout=remaining(),check=False)
+        output.flush()
+        with out.open('rb') as stream:
+            raw=stream.read(1024**2+1)
+        if (len(raw)>1024**2 or err.stat().st_size or result.returncode not in (0,1)
+                or (result.returncode == 1 and raw)):
+            raise OSError('native reference census unavailable')
+        return unlinked_references(raw),raw.decode('ascii')
+    try:
+        if pgid in observer.flights:
+            raise OSError('native descriptor observation previously timed out')
+        # Keep the inode stable: truncation happens only while this description
+        # holds flock, never by replacing the path another observer has locked.
+        output = out.open('a+b')
+        while True:
+            remaining()
+            try:
+                fcntl.flock(output, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                time.sleep(min(0.01, remaining()))
+        previous = json.loads(observer.history[scope]) if scope in observer.history else None
+        first,raw_first=census()
+        flight=ObservationFlight(lambda: observe_group_descriptors(pgid))
+        observer.flights[pgid]=flight
+        flight.start(time.monotonic())
+        if not flight.pending['ready'].wait(remaining()):
+            flight.close()
+            raise TimeoutError('native descriptor observation unavailable after two seconds')
+        _,value=flight.take()
+        if value.get('errors'):
+            raise OSError('native descriptor observation failed: '+repr(value['errors']))
+        second,raw_second=census()
+        holders=value.get('holders')
+        if not isinstance(holders,list) or first != second or second != {tuple(row) for row in holders}:
+            raise OSError('native reference coverage changed/unmeasured')
+        value.update(coverage='complete',reference_coverage='lsof-unlinked-cross-check',
+                     lsof_before=raw_first,lsof_after=raw_second,
+                     started_monotonic=began,finished_monotonic=time.monotonic())
+        descriptor_allocations(value,pgid)
+        pins={} if previous is None else dict(previous['seen_processes'])
+        births={} if previous is None else dict(previous['seen_births'])
+        for process in value['processes']:
+            key=str(process[0])
+            if key in pins and pins[key] != process:
+                raise OSError('native process PID reused across descriptor observations')
+            pins[key]=process
+        for row in value['files']:
+            key=json.dumps([row['dev'],row['ino'],descriptor_birth(row)])
+            exact=[row['birthtime'],row['birthtimensec'],row['generation']]
+            if key in births and births[key] != exact:
+                raise OSError('ambiguous native inode birth across observations')
+            births[key]=exact
+        if len(pins)>8192 or len(births)>8192:
+            raise OSError('native descriptor retained identity bound exceeded')
+        value.update(seen_processes=pins,seen_births=births)
+        encoded=json.dumps(value,sort_keys=True)
+        if len(encoded.encode())>1024**2:
+            raise OSError('native descriptor evidence byte budget exceeded')
+        # Bound all retained homes in this observer, not just the newest one.
+        retained = sum(len(raw.encode()) for k,raw in observer.history.items() if k != scope)
+        if retained + len(encoded.encode()) > 1024**2:
+            raise OSError('native descriptor observer history byte budget exceeded')
+        remaining()
+        observer.history[scope] = encoded
+        return value
+    except BaseException as error:
+        # A failed census cannot mutate any successful identity snapshot.
+        # Write only while holding the diagnostic lock; contention must not
+        # append errors into a different observer's active raw census.
+        if locked:
+            with err.open('a') as stream:
+                stream.write(type(error).__name__+': '+str(error)+'\n')
+        raise
+    finally:
+        if flight is not None:
+            pending=flight.pending
+            if pending is not None and not pending['ready'].is_set():
+                flight.close()
+            if not flight.closed:
+                observer.flights.pop(pgid,None)
+        if output is not None:
+            output.close()  # Releases flock, including on cancellation/failure.
+        observer.gate.release()
+
 
 
 @contextmanager

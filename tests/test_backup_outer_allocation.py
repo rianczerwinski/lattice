@@ -93,7 +93,7 @@ class Outer(unittest.TestCase):
                 ledger.put('native:123',json.dumps({'home':str(native),'pgid':456}))
                 calls=[]
                 def observe(group,home):
-                    calls.append((group,home));return {'state':'observed-no-open-unlinked','pgid':group}
+                    calls.append((group,home));return {'state':'observed-open-unlinked','pgid':group,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
                 ledger.native_observer=observe
                 ledger.tick(force=True);self.assertEqual(calls,[(456,native)])
                 ledger.native_observer=lambda *args: {'state':'unknown','pgid':456}

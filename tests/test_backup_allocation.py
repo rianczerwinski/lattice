@@ -270,14 +270,14 @@ def test_native_observation_failure_clears_and_publishes_unavailable(ledger_fact
     ledger.tick(force=True)
     assert json.loads(ledger.observation_path.read_bytes())["state"] == "complete"
     # Register through the writer boundary before injecting observation faults.
-    ledger.native_observer = lambda pgid, home: {"state": "observed-no-open-unlinked", "pgid": pgid}
+    ledger.native_observer = lambda pgid, home: {'state':'observed-open-unlinked','pgid':pgid,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
     ledger.native_started(123, fixture.control, pgid=456)
     if defect == "missing-observer":
         ledger.native_observer = None
     elif defect == "incomplete":
         ledger.native_observer = lambda pgid, home: {"state": "unknown", "pgid": pgid}
     elif defect == "wrong-group":
-        ledger.native_observer = lambda pgid, home: {"state": "observed-no-open-unlinked", "pgid": 999}
+        ledger.native_observer = lambda pgid, home: {'state':'observed-open-unlinked','pgid':999,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
     elif defect == "error":
         def failed_observer(pgid, home):
             raise OSError("descriptor observation failed")
@@ -296,18 +296,20 @@ def test_explicit_native_observation_binds_actual_group(ledger_factory):
     fixture = ledger_factory
     ledger = fixture.open()
     seal(ledger)
-    ledger.native_observer = lambda pgid, home: {"state": "observed-no-open-unlinked", "pgid": pgid}
+    ledger.native_observer = lambda pgid, home: {'state':'observed-open-unlinked','pgid':pgid,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
     ledger.native_started(123, fixture.control, pgid=456)
     calls = []
 
     def descriptors(pgid, home):
         calls.append((pgid, home))
-        return {"state": "observed-no-open-unlinked", "pgid": pgid}
+        return {'state':'observed-open-unlinked','pgid':pgid,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
 
     row = ledger.sample(native_observer=descriptors)
     assert calls == [(456, fixture.control)]
     assert row["native_open_unlinked"] == "observed-none"
-    assert row["native_descriptors"] == [{"state": "observed-no-open-unlinked", "pgid": 456}]
+    assert len(row["native_descriptors"]) == 1
+    assert row["native_descriptors"][0]["pgid"] == 456
+    assert row["native_descriptors"][0]["files"] == []
 
 
 def test_stale_registered_resource_observation_cannot_reuse_last_good(ledger_factory, monkeypatch):

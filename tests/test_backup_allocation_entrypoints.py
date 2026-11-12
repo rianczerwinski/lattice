@@ -56,7 +56,7 @@ class OrdinaryEntrypoints(unittest.TestCase):
         self.stack.enter_context(patch.object(native.os,'getpgid',return_value=45678))
         def descriptors(pgid,home):
             owner.groups.append(pgid)
-            return {'state':'observed-no-open-unlinked','pgid':pgid}
+            return {'state':'observed-open-unlinked','pgid':pgid,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
         self.original_unlinked=allocation.native_unlinked
         self.stack.enter_context(patch.object(allocation,'native_unlinked',descriptors))
     def tearDown(self): self.stack.close()
@@ -144,16 +144,11 @@ class OrdinaryEntrypoints(unittest.TestCase):
                     with allocation.observed_operation(self.repo,self.control,lease,execution='floor',
                             resources=JobResources(max_spool_bytes=16*1024*1024),min_free_bytes=10):pass
         self.assertEqual(self.calls,[])
-    def test_descriptor_query_targets_actual_group_and_refuses_unlinked(self):
-        def recorded(argv,**kw):
-            self.assertEqual(argv,['/usr/sbin/lsof','-nP','-a','-g','45678','+L1','-F','pftsk'])
-            kw['stdout'].write(b'p42\nf5\ntREG\ns8192\nk0\n');kw['stdout'].flush()
-            return SimpleNamespace(returncode=0)
-        # setUp substitutes native_unlinked for entrypoint tests; retrieve the
-        # function's original implementation from the patcher's saved value.
-        original=self.original_unlinked
-        with patch.object(allocation.subprocess,'run',recorded):
-            with self.assertRaisesRegex(OSError,'open-unlinked'):
-                original(45678,self.attempt)
+    def test_descriptor_observation_failure_keeps_error_evidence(self):
+        from lattice import backup_observation
+        with patch.object(backup_observation,'observe_group_descriptors',side_effect=OSError('planted descriptor denial')), patch.object(allocation.subprocess,'run',return_value=SimpleNamespace(returncode=1)):
+            with self.assertRaisesRegex(OSError,'descriptor observation'):
+                self.original_unlinked(45678,self.attempt)
+        self.assertIn('descriptor', (self.attempt/'allocation-lsof.err').read_text())
 
 if __name__=='__main__':unittest.main(verbosity=2)

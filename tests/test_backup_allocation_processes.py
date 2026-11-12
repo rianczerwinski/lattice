@@ -33,7 +33,7 @@ def integrity_phase(root,phase):
             ledger.watch(p);p.write_bytes(b'failed-and-retained'*4096);ledger.tick(force=True)
             if phase=='fail':raise OSError('planted integrity failure')
             return {'completed_batches_this_step':1,'population_bytes':1,'enrollment_complete':True}
-    with patch.object(native.subprocess,'Popen',Process),patch.object(native.os,'getpgid',return_value=456),patch.object(allocation,'native_unlinked',lambda group,home:{'state':'observed-no-open-unlinked','pgid':group}),patch.object(integrity,'Scrubber',Scrubber),patch.object(integrity,'scrub_state',return_value={'intents':{},'pending':{}}):
+    with patch.object(native.subprocess,'Popen',Process),patch.object(native.os,'getpgid',return_value=456),patch.object(allocation,'native_unlinked',lambda group,home:{'state':'observed-open-unlinked','pgid':group,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}),patch.object(integrity,'Scrubber',Scrubber),patch.object(integrity,'scrub_state',return_value={'intents':{},'pending':{}}):
         try: result=integrity.run(config)
         except OSError as error:
             if phase!='fail' or str(error)!='planted integrity failure':raise
@@ -54,7 +54,7 @@ def shared_phase(root,fd):
         ledger.tick(force=True)
         native_home=control/'recorded-native';ledger.watch(native_home,tree=True);native_home.mkdir()
         ledger.put('native:32123',json.dumps({'home':str(native_home),'pgid':456}))
-        ledger.native_observer=lambda group,home:{'state':'observed-no-open-unlinked','pgid':group}
+        ledger.native_observer=lambda group,home:{'state':'observed-open-unlinked','pgid':group,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
         (job/'child-ready').write_text(ledger.baseline)
         # Real process contention and ongoing native-style writer boundaries.
         until=time.monotonic()+.4
@@ -105,7 +105,7 @@ class Processes(unittest.TestCase):
         with operation(repo) as lease:
             with allocation.observed_operation(repo,control,lease,execution='shared',resources=JobResources(max_spool_bytes=16*1024*1024),outputs=(job,)) as ledger:
                 calls=[]
-                def observe(group,home):calls.append(group);return {'state':'observed-no-open-unlinked','pgid':group}
+                def observe(group,home):calls.append(group);return {'state':'observed-open-unlinked','pgid':group,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
                 ledger.native_observer=observe
                 with (job/'python-out').open('wb') as out,(job/'python-err').open('wb') as err:
                     child=subprocess.Popen(child_argv('shared',self.root,lease.fd),pass_fds=(lease.fd,),stdout=out,stderr=err)
