@@ -92,12 +92,12 @@ def test_native_operator_resumes_only_unfinished_units(tmp_path, monkeypatch):
     targets = {first['snapshot'], second['snapshot']}
     reads = []
     read = Repository.read_batch
-    def interrupted(self, snapshot):
+    def interrupted(self, snapshot, *, manifest=None):
         if snapshot in targets:
             reads.append(snapshot)
             if len(reads) == 2:
                 raise OSError('planted second target interruption')
-        return read(self, snapshot)
+        return read(self, snapshot, manifest=manifest)
     with reservation(tmp_path) as fd:
         with monkeypatch.context() as patch:
             patch.setattr(Repository, 'read_batch', interrupted)
@@ -113,11 +113,11 @@ def test_native_operator_resumes_only_unfinished_units(tmp_path, monkeypatch):
         resolved_bytes = json.dumps(completed, sort_keys=True)
         store.close()
         note(tmp_path, 'one-complete-one-pending', completed=completed['check_id'])
-        def observe(self, snapshot):
+        def observe(self, snapshot, *, manifest=None):
             if snapshot in targets:
                 assert snapshot != completed['snapshot'], 'completed target was replayed'
                 reads.append(snapshot)
-            return read(self, snapshot)
+            return read(self, snapshot, manifest=manifest)
         with monkeypatch.context() as patch:
             patch.setattr(Repository, 'read_batch', observe)
             assert operator.main(['integrity', '--config', str(path), '--lease-fd', str(fd)]) == 0
@@ -142,9 +142,13 @@ def test_native_operator_resumes_only_unfinished_units(tmp_path, monkeypatch):
         with pytest.raises(SnapshotResourceRefusal, match='deadline'):
             integrity.run(short, lease_fds=(fd,))
         assert integrity.status(short)['state'] == 'refused'
-        with pytest.raises(OSError, match='binding changed'):
-            integrity.run(setting, lease_fds=(fd,))
-        note(tmp_path, 'nonblocking-lease-deadline-and-binding-refusals')
+        refused = integrity.status(short)
+        assert refused['native_admission'] == 'not-started'
+        corrected = integrity.run(setting, lease_fds=(fd,))
+        assert corrected['state'] == 'complete' and not corrected['resumed']
+        assert corrected['invocation'] != refused['invocation']
+        assert request_path.read_bytes() == request_bytes
+        note(tmp_path, 'nonblocking-lease-and-pre-native-deadline-recovery')
 
 
 def load_wrapper(tmp_path, monkeypatch):
@@ -238,9 +242,9 @@ def test_native_cancel_stale_selection_and_lost_operator_ack(tmp_path, monkeypat
         atomic(pointer, previous)
         assert integrity.status(setting)['state']=='interrupted'
         read=Repository.read_batch
-        def no_replay(self, native):
+        def no_replay(self, native, *, manifest=None):
             assert native != receipt['snapshot'], 'completed native check replayed after operator ack loss'
-            return read(self,native)
+            return read(self,native,manifest=manifest)
         with monkeypatch.context() as patch:
             patch.setattr(Repository,'read_batch',no_replay)
             recovered=integrity.run(setting,lease_fds=(fd,))

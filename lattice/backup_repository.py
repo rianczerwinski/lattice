@@ -125,27 +125,37 @@ def capture(request, attempt, *, inherited_fds):
     from .backup_pressure import PhasePressure
     limits = RepositoryLimits(**backend['limits'])
     limits = replace(limits, min_free_bytes=max(limits.min_free_bytes, request['capture_limits']['min_free_bytes']))
-    pressure = PhasePressure(backend['control'],
-        growth_bytes=request['limits'].get('max_volume_growth_bytes'), min_free_bytes=limits.min_free_bytes)
-    def stopped():
-        pressure.check()
+    from .backup_allocation import observed_operation
+    from .snapshot_index import JobResources
+    from .snapshot_capture import CaptureLimits
+    import time
+    config = CaptureLimits(**request['capture_limits'])
+    def cancelled():
         return (attempt / 'cancel.json').exists()
-    repo = Repository(backend['repository'], backend['kit'], backend['control'],
-        limits=limits, cancel=stopped, inherited_fds=inherited_fds)
-    lease = OperationLease.inherited(repo.path, worker._read(attempt / 'launch.json')['operation_fd'])
-    store = Checkpoints(repo)
-    try:
-        from .payload_scratch import PayloadScratch
-        with repo.operation(lease), closing(PayloadScratch(repo.path, repo.control,
-                'backup-' + request['job_id'], payload_binding(request), lease)) as payload:
-            repo.payload_scratch = payload
-            result = _capture_owned(request, attempt, repo, store, lease)
-            pressure.check(force=True)
-            result['native_phase_pressure'] = pressure.observation
-            payload.ready(generation(request))
-            return result
-    finally:
-        store.close()
+    lease = OperationLease.inherited(backend['repository'],
+        worker._read(attempt / 'launch.json')['operation_fd'])
+    resources = JobResources(directory=attempt, max_spool_bytes=config.max_spool_bytes,
+        deadline=time.monotonic()+config.deadline_seconds, cancel=cancelled)
+    with operation(backend['repository'], borrow=lease), observed_operation(
+            backend['repository'], backend['control'], lease,
+            execution='capture-'+request['job_id'], resources=resources, outputs=(attempt.parent.parent,), min_free_bytes=limits.min_free_bytes):
+        pressure = PhasePressure(backend['control'],
+            growth_bytes=request['limits'].get('max_volume_growth_bytes'), min_free_bytes=limits.min_free_bytes)
+        def stopped():
+            pressure.check()
+            return cancelled()
+        repo = Repository(backend['repository'], backend['kit'], backend['control'],
+            limits=limits, cancel=stopped, inherited_fds=inherited_fds)
+        with repo.operation(lease), closing(Checkpoints(repo)) as store:
+            from .payload_scratch import PayloadScratch
+            with closing(PayloadScratch(repo.path, repo.control,
+                    'backup-' + request['job_id'], payload_binding(request), lease)) as payload:
+                repo.payload_scratch = payload
+                result = _capture_owned(request, attempt, repo, store, lease)
+                pressure.check(force=True)
+                result['native_phase_pressure'] = pressure.observation
+                payload.ready(generation(request))
+                return result
 
 
 def _capture_owned(request, attempt, repo, store, lease):

@@ -21,6 +21,7 @@ import subprocess
 import time
 import uuid
 
+from .backup_allocation import current as allocation_observer
 from .repository_operation import operation
 from .canonical import canonical_bytes, strict_json_loads
 from .durability import sync_checkpoint, sync_directory, sync_file
@@ -128,6 +129,9 @@ def stage_verified(path, expected, write, *, check, checkpoint=None):
     them intact; retry reconstructs only the active member. Predecessor partial
     final members are retained under the same diagnostic directory.
     """
+    observer = allocation_observer()
+    if observer is not None:
+        observer.watch(path.parent, tree=True)
     candidates = path.parent / '.staging-candidates'
     if path.exists():
         if identity(path, check) == expected:
@@ -142,6 +146,8 @@ def stage_verified(path, expected, write, *, check, checkpoint=None):
             sync_directory(path.parent)
     candidates.mkdir(mode=0o700, exist_ok=True)
     candidate = candidates / (path.name + '.' + uuid.uuid4().hex + '.tmp')
+    if observer is not None:
+        observer.watch(candidate)
     with candidate.open('xb') as outgoing:
         os.chmod(candidate, 0o600)
         write(outgoing)
@@ -150,7 +156,12 @@ def stage_verified(path, expected, write, *, check, checkpoint=None):
             sync_file(outgoing.fileno())
     if identity(candidate, check) != expected:
         raise OSError('logical admission source differs')
+    if observer is not None:
+        observer.replace(path)
     os.replace(candidate, path)
+    if observer is not None:
+        observer.settle(candidate)
+        observer.settle(path)
     if checkpoint is None:
         sync_directory(path.parent)
     else:
@@ -183,14 +194,24 @@ def identity(path, check=None):
 def atomic(path, value):
     """Preserve interrupted temporaries for diagnosis; publish only synced bytes."""
     path = Path(path)
+    observer = allocation_observer()
+    if observer is not None:
+        observer.watch(path)
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    if observer is not None:
+        observer.watch(temporary)
     with temporary.open('xb') as target:
         os.chmod(temporary, 0o600)
         target.write(canonical_bytes(value))
         target.flush()
         sync_file(target.fileno())
+    if observer is not None:
+        observer.replace(path)
     os.replace(temporary, path)
     sync_directory(path.parent)
+    if observer is not None:
+        observer.settle(path)
+        observer.settle(temporary)
 
 
 def document(path):
@@ -332,6 +353,9 @@ class Repository:
         self.commands += 1
         token = uuid.uuid4().hex
         home = self.control / ('native-' + token)
+        observer = allocation_observer()
+        if observer is not None:
+            observer.watch(home, tree=True)
         home.mkdir(mode=0o700)
         stdout, stderr = home / 'stdout', home / 'stderr'
         payload = getattr(self, 'payload_scratch', None) if arguments[0] == 'dump' else None
@@ -355,7 +379,17 @@ class Repository:
             process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                        start_new_session=True, pass_fds=descriptors)
             try:
+                if observer is not None:
+                    try:
+                        pgid = os.getpgid(process.pid)
+                    except ProcessLookupError:
+                        # An already reaped/terminated child cannot retain a new
+                        # session's descriptors; named outputs still sampled.
+                        pgid = process.pid
+                    observer.native_started(process.pid, home, pgid=pgid)
                 while True:
+                    if observer is not None:
+                        observer.tick()
                     if self.cancel is not None and self.cancel():
                         raise SnapshotCancelled('native repository command cancelled; intent retained')
                     if time.monotonic() - started > self.limits.command_seconds:
@@ -385,6 +419,8 @@ class Repository:
                         process.wait(timeout=2)
                 raise
             finally:
+                if observer is not None:
+                    observer.native_finished(process.pid, home)
                 elapsed = time.monotonic()-started
                 self.command_seconds = getattr(self, 'command_seconds', 0.0) + elapsed
                 atomic(home / 'result.json', {'returncode': process.poll(), 'elapsed_seconds': elapsed,

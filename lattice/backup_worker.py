@@ -95,17 +95,32 @@ def _input_identity(source):
     return [[p.stat().st_dev, p.stat().st_ino] for p in (source, source / 'lattice.sqlite3')]
 
 
-def _atomic(path, value, *, durable=True):
+def _atomic(path, value, *, durable=True, observe=True):
+    from .backup_allocation import current
+    observer = current() if observe else None
+    # The shared controller publication pointer is outside per-job ownership.
+    # Instrument every atomic write inside the explicitly declared owned roots.
+    if observer is not None and not any(path.is_relative_to(root) for root in observer.roots):
+        observer = None
+    if observer is not None:
+        observer.watch(path)
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    if observer is not None:
+        observer.watch(temporary)
     with temporary.open('xb') as output:
         os.chmod(temporary, 0o600)
         output.write(canonical_bytes(value))
         output.flush()
         if durable:
             sync_file(output.fileno())
+    if observer is not None:
+        observer.settle(temporary)
+        observer.replace(path)
     os.replace(temporary, path)
     if durable:
         sync_directory(path.parent)
+    if observer is not None:
+        observer.settle(path)
 
 
 def _read(path):
@@ -774,7 +789,7 @@ def _promote(root, request, receipt):
     return True
 
 
-def _refusal(observation, baseline_free, limits, capture):
+def _refusal(observation, baseline_free, limits, capture, *, allocation_binding=None):
     if observation['free_bytes'] is None or observation['wal_bytes'] is None:
         return 'required disk/WAL observation unavailable'
     if observation['free_bytes'] < capture.min_free_bytes:
@@ -793,10 +808,23 @@ def _refusal(observation, baseline_free, limits, capture):
         elif freshness['state'] == 'expired':
             return 'required RSS observation unavailable: freshness budget expired'
     if limits.max_volume_growth_bytes is not None:
-        if baseline_free is None:
-            return 'allocation baseline unavailable'
-        if baseline_free - observation['free_bytes'] > limits.max_volume_growth_bytes:
-            return 'shared-volume allocation growth budget exceeded'
+        if allocation_binding is not None:
+            from .backup_attribution import owned_growth
+            try:
+                growth = owned_growth(observation.get('owned_allocation'),
+                    execution=allocation_binding[0], baseline=allocation_binding[1],
+                    now=time.monotonic(), freshness_seconds=6.0)
+            except (OSError, ValueError, TypeError) as error:
+                return 'required owned allocation observation unavailable: '+str(error)
+            if growth > limits.max_volume_growth_bytes:
+                return 'owned allocation growth budget exceeded'
+        else:
+            # The non-repository Backup/5 path has no native allocation ledger.
+            # Preserve its legacy pressure policy without calling it job usage.
+            if baseline_free is None:
+                return 'allocation baseline unavailable'
+            if baseline_free - observation['free_bytes'] > limits.max_volume_growth_bytes:
+                return 'shared-volume allocation growth budget exceeded'
     return None
 
 
@@ -841,18 +869,48 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
     started = time.monotonic()
     failure = None
     source_lease = None
+    allocation_stack = ExitStack()
+    allocation = None
+    repository_lease = None
     try:
         if request.get('backend', {}).get('kind') == 'restic-online-v1':
             from .repository_operation import OperationLease
             if launch['operation_fd'] not in inherited_fds:
                 raise OSError('repository operation descriptor was not inherited')
-            OperationLease.inherited(request['backend']['repository'], launch['operation_fd'])
+            repository_lease = OperationLease.inherited(request['backend']['repository'], launch['operation_fd'])
         # Recovery/rollback takes EX here; ordinary SQLite writers do not.
         source_lease = os.open(Path(request['source']) / 'maintenance-writer.lock',
                                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         fcntl.flock(source_lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
         resource_fds = (lease, *inherited_fds, source_lease)
         _check_binding(request)
+        if repository_lease is not None:
+            from .backup_allocation import observed_operation
+            def baseline_check():
+                if stopping.is_set() or (attempt/'cancel.json').exists():
+                    raise SnapshotCancelled('cancelled during allocation baseline; finite inventory retained')
+                if time.monotonic()-started >= limits.wall_seconds:
+                    raise SnapshotResourceRefusal('supervisor wall-time budget exceeded during allocation baseline')
+                observed = _observe_filesystem(Path(request['source']),home)
+                observed['rss_bytes'] = None
+                # No child/native writer exists yet. Enforce global pressure
+                # independently of baseline size and before enabling writers.
+                from dataclasses import replace
+                reason = _refusal(observed,None,replace(limits,
+                    max_rss_bytes=None,max_volume_growth_bytes=None),capture_limits)
+                if reason:
+                    raise SnapshotResourceRefusal(reason)
+            state.update(phase='allocation-baseline')
+            _atomic(home/'status.json',dict(state,updated_at=stamp()))
+            resources = JobResources(directory=home/'tmp',
+                max_spool_bytes=min(capture_limits.max_spool_bytes,
+                    limits.max_volume_growth_bytes or capture_limits.max_spool_bytes),
+                deadline=started+limits.wall_seconds)
+            allocation = allocation_stack.enter_context(observed_operation(
+                request['backend']['repository'],request['backend']['control'],repository_lease,
+                execution='capture-'+request['job_id'],resources=resources,outputs=(home,),
+                min_free_bytes=capture_limits.min_free_bytes,
+                growth_bytes=limits.max_volume_growth_bytes,check=baseline_check))
         try:
             os.nice(10)  # Inherited by child; no unsafe preexec_fn in threaded service.
             state['priority'] = {'nice': os.getpriority(os.PRIO_PROCESS, 0), 'io_policy': 'OS background CPU priority; I/O throttling unqualified'}
@@ -871,6 +929,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
         # initial failed query, even when the requested poll is very slow.
         poll_seconds = (min(limits.poll_seconds, limits.rss_freshness_seconds / 3)
                         if limits.max_rss_bytes is not None else limits.poll_seconds)
+        if allocation is not None:
+            poll_seconds = min(poll_seconds,allocation.freshness/3)
         child_pid = process.pid
         observer = ObservationFlight(lambda: _observe(child_pid))
         observer.start(observation_started)
@@ -911,7 +971,15 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 # below still refuse on absence; they are not silently relaxed.
                 state['capture_observation_error'] = str(error)
                 generation, capture = state.get('generation'), state.get('capture')
-            refusal = _refusal(observations, baseline, limits, capture_limits)
+            if allocation is not None:
+                try:
+                    allocation.tick(force=True)
+                    observations['owned_allocation'] = allocation.last
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    observations['owned_allocation'] = None
+                    observations['errors']['allocation'] = str(error)
+            refusal = _refusal(observations, baseline, limits, capture_limits,
+                allocation_binding=(allocation.execution,allocation.baseline) if allocation is not None else None)
             if failure is None:
                 if (attempt / 'cancel.json').exists():
                     failure = ('cancelled', 'cancellation requested')
@@ -926,6 +994,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 process.stdin.write(b'G')
                 process.stdin.flush()
                 gate_open = True
+                if allocation is not None:
+                    allocation.required_peer = (process.pid,time.monotonic())
             # One measurement at a time. Failed RSS retries at the bounded poll cadence;
             # a hung measurement is neither joined nor multiplied into threads.
             interval = poll_seconds if observations['rss_bytes'] is None else min(
@@ -962,6 +1032,17 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
         returncode = process.wait()
         process.stdin.close()
         state['returncode'] = returncode
+        if allocation is not None:
+            allocation.required_peer = None
+            allocation.tick(force=True)  # Child result/failure/log writes after its context exit.
+            final = _observe_filesystem(Path(request['source']),home)
+            final['rss_bytes'] = None  # No live direct child remains.
+            final['owned_allocation'] = allocation.last
+            from dataclasses import replace
+            reason = _refusal(final,baseline,replace(limits,max_rss_bytes=None),capture_limits,
+                allocation_binding=(allocation.execution,allocation.baseline))
+            if reason and failure is None:
+                failure = ('refused',reason)
         try:
             child_failure = _read(attempt / 'failure.json')
         except FileNotFoundError:
@@ -983,6 +1064,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 publication = Path(receipt['path'])
                 if publication.parent != _capture_root(home, request) or _digest(publication / 'snapshot.json') != receipt['manifest_sha256']:
                     raise OSError('capture publication receipt mismatch')
+            if allocation is not None and allocation.last['native_descriptors']:
+                raise OSError('successful capture still has registered native owners')
             promoted = _promote(home.parent, request, receipt)
             state.update(state='complete', publication=receipt, failure=None,
                          publication_scope='current-source' if promoted else 'historical; source changed or newer boundary already retained')
@@ -990,7 +1073,7 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 from .backup_repository import record_success
                 record_success(request, home, attempt_id)
     except BaseException as error:
-        state.update(state='failed', failure=f'{type(error).__name__}: {error}')
+        state.update(state='cancelled' if isinstance(error,SnapshotCancelled) else 'refused' if isinstance(error,SnapshotResourceRefusal) else 'failed', failure=f'{type(error).__name__}: {error}')
         if process is not None and process.poll() is None:
             state.update(state='active', phase='stopping', termination='capture failure; awaiting proven child exit')
             try:
@@ -1022,14 +1105,38 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                     # and retries under resume/successor operation ownership.
                     _atomic(home / 'payload-retirement.json', {'state': 'pending',
                         'error': {'type': type(error).__name__, 'message': str(error)}})
+            if allocation is not None:
+                allocation.required_peer = None
+                allocation.tick(force=True)
+                from .backup_attribution import owned_growth
+                final_growth = owned_growth(allocation.last,execution=allocation.execution,
+                    baseline=allocation.baseline,now=time.monotonic(),freshness_seconds=allocation.freshness)
+                state['final_owned_growth_bytes'] = final_growth
+                if limits.max_volume_growth_bytes is not None and final_growth > limits.max_volume_growth_bytes:
+                    state.update(state='refused',failure='owned allocation growth budget exceeded during finalization')
+                _atomic(home/'status.json',state)
+                _atomic(attempt/'terminal.json',state)
+                allocation.tick(force=True)
+        except (OSError,ValueError,sqlite3.Error) as error:
+            state.update(state='refused',failure='final owned accounting unavailable: '+str(error))
+            _atomic(home/'status.json',state,observe=False)
+            _atomic(attempt/'terminal.json',state,observe=False)
         finally:
-            os.close(supervisor_lease)
-            os.close(lease)
-            for fd in inherited_fds:
-                os.close(fd)
-            for fd in (source_lease,):
-                if fd is not None:
+            try:
+                try:
+                    allocation_stack.close()
+                except (OSError,ValueError,sqlite3.Error) as error:
+                    state.update(state='refused',failure='final owned accounting unavailable: '+str(error))
+                    _atomic(home/'status.json',state,observe=False)
+                    _atomic(attempt/'terminal.json',state,observe=False)
+            finally:
+                os.close(supervisor_lease)
+                os.close(lease)
+                for fd in inherited_fds:
                     os.close(fd)
+                for fd in (source_lease,):
+                    if fd is not None:
+                        os.close(fd)
 
 
 def _capture(home, attempt_id, inherited_fds=()):

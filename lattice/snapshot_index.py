@@ -75,6 +75,7 @@ class JobResources:
         self.peak_bytes = self.samples = self.refused = self.cancelled = 0
         self.opened = self.closed = 0
         self.anonymous_error = None
+        self.anonymous_allocations = {}
         self.retained_work_bytes = 0
         self.stdio_identities = set()
         for descriptor in (0, 1, 2):
@@ -110,10 +111,21 @@ class JobResources:
         paths = [path] + ([Path(str(path) + suffix) for suffix in ('-journal', '-wal', '-shm')] if sqlite else [])
         for member in paths:
             self.paths[member] = self.paths.get(member, 0) + 1
+        from .backup_allocation import current
+        observer = current()
+        if observer is not None:
+            for member in paths:
+                observer.watch(member)
         self.opened += 1
         return paths
 
     def unregister(self, paths):
+        from .backup_allocation import current
+        observer = current()
+        if observer is not None and not observer.busy:
+            for path in paths:
+                if not Path(path).is_relative_to(observer.home):
+                    observer.settle(path)
         for path in paths:
             if self.paths[path] == 1:
                 del self.paths[path]
@@ -145,6 +157,7 @@ class JobResources:
                 logical += info.st_size
                 allocated += info.st_blocks * 512
         self.anonymous_error = None
+        self.anonymous_allocations = {}
         try:
             # Streaming descriptor enumeration, bounded independently of the
             # payload. Includes anonymous sort PMAs absent from directory trees.
@@ -161,6 +174,8 @@ class JobResources:
                     key = (info.st_dev, info.st_ino)
                     if stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and key not in identities and key not in self.stdio_identities:
                         identities.add(key)
+                        born = str(getattr(info, 'st_birthtime_ns', getattr(info, 'st_birthtime', 'unknown')))
+                        self.anonymous_allocations[(*key, born)] = max(info.st_size, info.st_blocks * 512)
                         anon += info.st_size
                         anon_allocated += info.st_blocks * 512
         except SnapshotResourceRefusal:
@@ -174,6 +189,12 @@ class JobResources:
         self.last_sample = time.monotonic()
         charge = self.retained_work_bytes + max(logical, allocated) + max(anon, anon_allocated)
         self.peak_bytes = max(self.peak_bytes, charge)
+        from .backup_allocation import current
+        observer = current()
+        if observer is not None:
+            if self.anonymous_error is None:
+                observer.record_anonymous(self.anonymous_allocations)
+            observer.tick()
         return charge
 
     def poll(self, *, force=False):

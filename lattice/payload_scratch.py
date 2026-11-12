@@ -94,7 +94,14 @@ class PayloadScratch:
         sync_directory(self.control)
 
     def close(self):
-        self.db.close()
+        from .backup_allocation import current
+        observer = current()
+        try:
+            if observer is not None:
+                for (name,) in self.db.execute('SELECT path FROM roots WHERE scope=?', (self.scope,)):
+                    observer.settle(self.control/name)
+        finally:
+            self.db.close()
 
     def relative(self, path):
         path = Path(path).absolute()
@@ -124,6 +131,10 @@ class PayloadScratch:
     def claim(self, path, kind):
         """Persist exact owned root BEFORE creation; existing bytes are legacy."""
         self.lease.validate(self.repository)
+        from .backup_allocation import current
+        observer = current()
+        if observer is not None:
+            observer.watch(path, tree=True)
         if self.db.execute('SELECT authority FROM scopes WHERE id=?',(self.scope,)).fetchone()[0] is not None:
             raise OSError('successful payload scope is closed to new allocation')
         relative = self.relative(path)
@@ -176,6 +187,10 @@ class PayloadScratch:
         self.db.commit()
 
     def ready(self, path):
+        from .backup_allocation import current
+        observer = current()
+        if observer is not None:
+            observer.settle(path)
         relative = self.relative(path)
         self.db.execute('UPDATE roots SET ready=1 WHERE scope=? AND path=? AND dev IS NOT NULL',(self.scope,relative))
         self.db.commit()

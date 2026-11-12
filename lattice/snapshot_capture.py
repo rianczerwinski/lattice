@@ -739,6 +739,10 @@ def copy_extent(source, target, expected, check, *, expected_sha=None, durable=T
     """
     if observe is not None and expected_sha is not None:
         raise ValueError('content-addressed extents cannot be reobserved')
+    from .backup_allocation import current
+    observer = current()
+    if observer is not None:
+        observer.watch(target)
     expected = [int(value) for value in expected]
     descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -792,6 +796,8 @@ def copy_extent(source, target, expected, check, *, expected_sha=None, durable=T
         return digest.hexdigest(), expected[2]
     finally:
         os.close(descriptor)
+        if observer is not None:
+            observer.settle(target)
 
 
 def _account_copy(target, size, *, cloned):

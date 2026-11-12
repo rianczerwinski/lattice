@@ -13,12 +13,12 @@ import uuid
 
 from . import backup_worker as worker
 from .backup_repository import KIND, bind
-from .canonical import generated_object
+from .canonical import canonical_bytes, generated_object
 from .repository_checkpoint import Checkpoints
 from .repository_operation import operation
 from .repository_verification import Scrubber, scrub_state, health
 from .snapshot_index import SnapshotCancelled, SnapshotResourceRefusal
-from .snapshot_repository import Repository, RepositoryLimits, atomic, document
+from .snapshot_repository import Repository, RepositoryLimits, atomic, document, sha
 
 
 def validate(value, backend):
@@ -79,48 +79,51 @@ def run(config, *, lease_fds=()):
     budget = validate(config.get('integrity'), config.get('backend', {}))
     if budget is None:
         return status(config)
-    descriptors = worker._open_descriptors(lease_fds)
-    if config['volume_reservation_required'] and not descriptors:
-        raise ValueError('integrity requires a live volume reservation descriptor')
     started, epoch = time.monotonic(), time.time()
     attempt_id = uuid.uuid4().hex
     control = Path(config['backend']['control'])
     cancel_path = control / 'scheduled-integrity-cancel.json'
     from .backup_pressure import PhasePressure
-    limits = RepositoryLimits(**config['backend'].get('limits', {}))
-    limits = replace(limits, min_free_bytes=max(limits.min_free_bytes,
-        worker.CaptureLimits(**config['capture_limits']).min_free_bytes))
-    pressure = PhasePressure(control, growth_bytes=budget['reservation_bytes'], min_free_bytes=limits.min_free_bytes)
+    pressure = None
     def stopped():
-        pressure.check()
+        if pressure is not None:
+            pressure.check()
         if cancel_path.exists() and document(cancel_path)['attempt_id'] == attempt_id:
             raise SnapshotCancelled('scheduled integrity cancelled; native units retained')
         if time.monotonic() - started >= budget['max_seconds']:
             raise SnapshotResourceRefusal('scheduled integrity deadline; native units retained')
         return False
-    # Acquisition is nonblocking. Constructor probes inherit both reservations
-    # and operation ownership, including when this operator dies unexpectedly.
+    # Contention must never replace another owner's observation.
     with operation(config['backend']['repository']) as lease:
-        backend = bind(config['backend'], Path(config['source']), operation_lease=lease, select_baseline=False)
-        backend.pop('baseline')  # Scrub has no selected checkpoint dependency.
-        binding = {'configuration': config, 'backend': backend, 'code': worker._code(),
-                   'python': {'executable': sys.executable, 'version': sys.version}}
         pointer = control / 'scheduled-integrity.json'
-        previous = document(pointer) if pointer.exists() else None
-        # A healthy zero-work deferral admitted no native intent. The next
-        # opportunity may use corrected budgets; unresolved work stays bound.
-        resume = previous is not None and previous['state'] not in {'complete', 'deferred'}
-        if resume:
-            home = control / previous['invocation']
-            request = document(home / 'request.json')
-            if request['binding'] != binding:
-                raise OSError('unfinished integrity binding changed; use retained compatible runtime/configuration')
-        else:
-            home = control / ('integrity-' + uuid.uuid4().hex)
-            home.mkdir(mode=0o700)
-            request = {'contract_version': 'ScheduledIntegrityRequest/1.0', 'binding': binding,
-                       'started_epoch': epoch, 'before_intents': None}
-            atomic(home / 'binding.json', binding)
+        pointer_owned = False
+        home, pressure, home_ready = None, None, False
+        native_may_have_started = True  # Unknown predecessors are never empty.
+        observation = {'state': 'running', 'invocation': None, 'attempt_id': attempt_id,
+            'started_epoch': epoch, 'observed_epoch': epoch, 'resumed': False,
+            'coverage': None, 'native_admission': 'unknown'}
+
+        def observe(**values):
+            observation.update(values, observed_epoch=time.time(), elapsed_seconds=time.monotonic()-started,
+                phase_pressure=pressure.observation if pressure is not None else None,
+                phase_pressure_basis='observed' if pressure is not None else 'not constructed; no pressure observation')
+            # An unreadable predecessor may be the only accepted-work reference.
+            # Until validated, report beside it without replacing its bytes.
+            errors = []
+            paths = [pointer if pointer_owned else
+                control / ('scheduled-integrity-failure-' + attempt_id + '.json')]
+            if home_ready:
+                paths.insert(0, home / 'status.json')
+                if observation['state'] not in {'running', 'complete', 'deferred', 'paused'}:
+                    paths.insert(0, home / ('failure-' + attempt_id + '.json'))
+            for path in paths:
+                try:
+                    atomic(path, observation)
+                except Exception as reporting_error:
+                    errors.append(str(path) + ': ' + type(reporting_error).__name__ + ': ' + str(reporting_error))
+            if errors:
+                raise OSError('integrity publication incomplete: ' + '; '.join(errors))
+
         def save_request():
             previous_id = request.get('generated_object', {}).get('artifact_id')
             request['generated_object'] = generated_object(kind='scheduled-integrity-request',
@@ -128,60 +131,192 @@ def run(config, *, lease_fds=()):
                 sources=[{'ref': str(home/'binding.json'), 'revision': None, 'sha256': worker._digest(home/'binding.json')}],
                 parent_artifact_id=previous_id)
             atomic(home / 'request.json', request)
-        if not resume:
-            save_request()
-        observation = {'state': 'running', 'invocation': home.name, 'attempt_id': attempt_id, 'started_epoch': epoch,
-                       'observed_epoch': epoch, 'resumed': resume, 'coverage': (previous or {}).get('coverage')}
-        def observe(**values):
-            observation.update(values, observed_epoch=time.time(), elapsed_seconds=time.monotonic()-started,
-                               phase_pressure=pressure.observation)
-            atomic(home / 'status.json', observation)
-            atomic(pointer, observation)
-        observe()
+
         try:
-            stopped()
-            repo = Repository(backend['repository'], backend['kit'], backend['control'],
-                limits=limits, cancel=stopped, inherited_fds=(*descriptors, lease.fd))
-            with repo.operation(lease), closing(Checkpoints(repo, catalog_bytes=budget['catalog_bytes'],
-                    scrub_metadata_records=budget['metadata_records'])) as store:
-                scrub = Scrubber(store)
-                state = scrub_state(store)
-                if request['before_intents'] is None:
-                    request['before_intents'] = sorted(state['intents'])
-                    # Existing unresolved checks must also be recovered. Their
-                    # exact native checker binding is enforced by recover().
-                    request['pending_at_start'] = sorted(state['pending'])
-                    save_request()
-                admitted = set(state['intents']) - set(request['before_intents'])
-                admitted.update(request.get('pending_at_start', []))
-                pending = sorted(admitted & state['pending'].keys())
-                if pending:
-                    # One recovery unit per opportunity; successful prior units
-                    # are never read again after interruption/acknowledgment loss.
-                    check = state['pending'][pending[0]]
-                    result = scrub.recover(check['check_id'], max_bytes=budget['max_bytes'],
-                        max_seconds=budget['max_seconds'], operation_lease=lease)
-                    remaining = pending[1:]
-                elif admitted:
-                    # The last resolution survived an operator acknowledgment
-                    # loss. Import its receipt, without issuing another check.
-                    health(store)
-                    scrub.retire_resolved(state)
-                    scrub.enroll(max_batches=budget['max_enroll_batches'], deadline=started+budget['max_seconds'])
-                    result, remaining = scrub.status(), []
+            pre_native_previous = None
+            pointer_present = pointer.exists()
+            previous = document(pointer) if pointer_present else None
+            if pointer_present:
+                if (not isinstance(previous, dict)
+                        or previous.get('state') not in {'running', 'complete', 'deferred', 'paused', 'failed', 'refused', 'cancelled', 'interrupted'}
+                        or not isinstance(previous.get('invocation'), str)
+                        or not previous['invocation'].startswith('integrity-')
+                        or Path(previous['invocation']).name != previous['invocation']
+                        or previous.get('coverage') is not None and not isinstance(previous['coverage'], dict)):
+                    raise OSError('integrity accepted-work state unavailable; explicit recovery required')
+            observation['coverage'] = (previous or {}).get('coverage')
+            resume = previous is not None and previous['state'] not in {'complete', 'deferred'}
+            if resume:
+                invocation = previous['invocation']
+                home = control / invocation
+                home_ready = home.is_dir()
+                observation.update(invocation=invocation, resumed=True,
+                    binding_sha256=previous.get('binding_sha256'))
+                if 'native_admission' in previous:
+                    observation['native_admission'] = previous['native_admission']
                 else:
-                    result = scrub.step(max_bytes=budget['max_bytes'], max_seconds=budget['max_seconds'],
-                        max_enroll_batches=budget['max_enroll_batches'], operation_lease=lease)
-                    if not result['completed_batches_this_step'] and (result['population_bytes'] or not result['enrollment_complete']):
-                        observe(state='deferred', coverage=result, remaining_intents=[],
-                                reason='no batch fits this opportunity; coverage remains pending, increase explicit byte/time budgets if persistent')
-                        return dict(observation)
-                    remaining = []
-                pressure.check(force=True)
-                observe(state='paused' if remaining else 'complete', coverage=result,
-                        remaining_intents=remaining, time_bound_basis='cooperative deadline; native sampling up to one second and settlement up to four seconds; metadata work separately bounded')
-                return dict(observation)
-        except Exception as error:
-            observe(state='cancelled' if isinstance(error, SnapshotCancelled) else 'refused' if isinstance(error, SnapshotResourceRefusal) else 'failed',
-                    error={'type': type(error).__name__, 'message': str(error)})
+                    # Absence identifies a legacy request until its saved
+                    # baseline classifies it; interruption must preserve that.
+                    observation.pop('native_admission')
+                pointer_owned = True
+                observe()
+                if observation.get('native_admission', 'unknown') not in {'not-started', 'possible', 'unknown'}:
+                    raise OSError('integrity admission state damaged; explicit recovery required')
+                if observation.get('native_admission') == 'not-started':
+                    # This successor publishes the admission fence before any
+                    # scrub entry. Partial setup is safe to abandon only here.
+                    resume = False
+                    pre_native_previous = previous
+                else:
+                    request = document(home / 'request.json')
+                    if (not isinstance(request, dict) or not
+                            {'contract_version', 'binding', 'before_intents'} <= request.keys()):
+                        raise OSError('integrity accepted-work request damaged; explicit recovery required')
+                    before = request['before_intents']
+                    if (request['contract_version'] != 'ScheduledIntegrityRequest/1.0'
+                            or not isinstance(request['binding'], dict)
+                            or request['binding'] != document(home / 'binding.json')
+                            or before is not None and (not isinstance(before, list)
+                                or any(not isinstance(item, str) for item in before))
+                            or before is None and 'pending_at_start' in request
+                            or before is not None and 'pending_at_start' not in request
+                            or not isinstance(request.get('pending_at_start', []), list)
+                            or any(not isinstance(item, str) for item in request.get('pending_at_start', []))):
+                        raise OSError('integrity accepted-work request damaged; explicit recovery required')
+                    if before is None:
+                        if 'native_admission' in previous:
+                            raise OSError('integrity admission fence lacks baseline; explicit recovery required')
+                        # Compatible legacy requests also saved a baseline before
+                        # entering the scrubber. Absence/unreadability proves nothing.
+                        resume = False
+                        pre_native_previous = {**previous, 'binding_sha256': sha(canonical_bytes(request['binding']))}
+            if not resume and pre_native_previous is None:
+                invocation = 'integrity-' + uuid.uuid4().hex
+                home = control / invocation
+                home_ready = False
+                observation.update(invocation=invocation, native_admission='not-started')
+            observation['resumed'] = resume
+            native_may_have_started = resume
+            if not resume:
+                observation['native_admission'] = 'not-started'
+            # Cancellation and interruption now refer to this attempt throughout
+            # read-only binding, resource setup, and observer entry.
+            pointer_owned = True
+            observe()
+            descriptors = worker._open_descriptors(lease_fds)
+            if config['volume_reservation_required'] and not descriptors:
+                raise ValueError('integrity requires a live volume reservation descriptor')
+            limits = RepositoryLimits(**config['backend'].get('limits', {}))
+            limits = replace(limits, min_free_bytes=max(limits.min_free_bytes,
+                worker.CaptureLimits(**config['capture_limits']).min_free_bytes))
+            from .backup_allocation import observed_operation
+            from .snapshot_index import JobResources
+            resources = JobResources(directory=control,
+                max_spool_bytes=budget['catalog_bytes'], deadline=started+budget['max_seconds'], cancel=lambda: cancel_path.exists() and document(cancel_path)['attempt_id'] == attempt_id)
+            backend = bind(config['backend'], Path(config['source']), operation_lease=lease, select_baseline=False)
+            backend.pop('baseline')  # Scrub has no selected checkpoint dependency.
+            binding = {'configuration': config, 'backend': backend, 'code': worker._code(),
+                       'python': {'executable': sys.executable, 'version': sys.version}}
+            if resume and request['binding'] != binding:
+                raise OSError('unfinished integrity binding changed; use retained compatible runtime/configuration')
+            binding_digest = sha(canonical_bytes(binding))
+            if pre_native_previous is not None and pre_native_previous.get('binding_sha256') != binding_digest:
+                invocation = 'integrity-' + uuid.uuid4().hex
+                home, home_ready = control / invocation, False
+                observation.update(invocation=invocation, native_admission='not-started')
+            # Exact preflight retries retain the observer's inventory/cursor.
+            # Corrected inputs get a fresh observation without discarding old work.
+            observe(binding_sha256=binding_digest)
+            with observed_operation(config['backend']['repository'], control, lease,
+                    execution=invocation, resources=resources, min_free_bytes=limits.min_free_bytes):
+                pressure = PhasePressure(control, growth_bytes=budget['reservation_bytes'],
+                    min_free_bytes=limits.min_free_bytes)
+                if not resume:
+                    home.mkdir(mode=0o700, exist_ok=True)
+                    home_ready = True
+                    atomic(home / 'binding.json', binding)
+                    request = {'contract_version': 'ScheduledIntegrityRequest/1.0', 'binding': binding,
+                               'started_epoch': epoch, 'before_intents': None}
+                    save_request()
+                observe()
+                stopped()
+                repo = Repository(backend['repository'], backend['kit'], backend['control'],
+                    limits=limits, cancel=stopped, inherited_fds=(*descriptors, lease.fd))
+                with repo.operation(lease), closing(Checkpoints(repo, catalog_bytes=budget['catalog_bytes'],
+                        scrub_metadata_records=budget['metadata_records'])) as store:
+                    scrub = Scrubber(store)
+                    state = scrub_state(store)
+                    if request['before_intents'] is None:
+                        request['before_intents'] = sorted(state['intents'])
+                        # Existing unresolved checks must also be recovered. Their
+                        # exact native checker binding is enforced by recover().
+                        request['pending_at_start'] = sorted(state['pending'])
+                        save_request()
+                    # No scrub admission/recovery may precede this durable fence.
+                    observe(native_admission='possible')
+                    native_may_have_started = True
+                    admitted = set(state['intents']) - set(request['before_intents'])
+                    admitted.update(request.get('pending_at_start', []))
+                    pending = sorted(admitted & state['pending'].keys())
+                    terminal = None
+                    if pending:
+                        # One recovery unit per opportunity; successful prior units
+                        # are never read again after interruption/acknowledgment loss.
+                        check = state['pending'][pending[0]]
+                        result = scrub.recover(check['check_id'], max_bytes=budget['max_bytes'],
+                            max_seconds=budget['max_seconds'], operation_lease=lease)
+                        remaining = pending[1:]
+                    elif admitted:
+                        # The last resolution survived an operator acknowledgment
+                        # loss. Import its receipt, without issuing another check.
+                        health(store)
+                        scrub.retire_resolved(state)
+                        scrub.enroll(max_batches=budget['max_enroll_batches'], deadline=started+budget['max_seconds'])
+                        result, remaining = scrub.status(), []
+                    else:
+                        result = scrub.step(max_bytes=budget['max_bytes'], max_seconds=budget['max_seconds'],
+                            max_enroll_batches=budget['max_enroll_batches'], operation_lease=lease)
+                        if not result['completed_batches_this_step']:
+                            observation['native_admission'] = 'not-started'
+                        if not result['completed_batches_this_step'] and (result['population_bytes'] or not result['enrollment_complete']):
+                            terminal = dict(state='deferred', coverage=result, remaining_intents=[],
+                                    reason='no batch fits this opportunity; coverage remains pending, increase explicit byte/time budgets if persistent')
+                        remaining = []
+                    # A later pressure/settlement refusal does not undo an
+                    # independently completed native result.
+                    observation.update(coverage=result, remaining_intents=remaining)
+                    pressure.check(force=True)
+                    if terminal is None:
+                        terminal = dict(state='paused' if remaining else 'complete', coverage=result,
+                            remaining_intents=remaining, time_bound_basis='cooperative deadline; native sampling up to one second and settlement up to four seconds; metadata work separately bounded')
+                    observe()
+
+            # Settlement is part of success. Never publish a terminal receipt
+            # while observer exit can still reject this attempt.
+            observe(**terminal)
+            return dict(observation)
+        except BaseException as error:
+            if not native_may_have_started:
+                # A failed fence write never entered scrub. This attempt can
+                # prove absence even if atomic replacement preceded its error.
+                observation['native_admission'] = 'not-started'
+            state = ('cancelled' if isinstance(error, SnapshotCancelled) else
+                'refused' if isinstance(error, SnapshotResourceRefusal) else
+                'failed' if isinstance(error, Exception) else 'interrupted')
+            notices = []
+            if not pointer_owned:
+                notices.append('scheduled integrity pointer unavailable; existing pointer preserved: '
+                    + type(error).__name__ + ': ' + str(error))
+            try:
+                observe(state=state, error={'type': type(error).__name__, 'message': str(error)})
+            except Exception as reporting_error:
+                notices.append('scheduled integrity failure publication incomplete: ' + str(reporting_error))
+            for note in notices:
+                error.add_note(note)
+                # Operator.main reports str(error), so notes alone are not an
+                # operator-visible signal of an unavailable status publication.
+                try:
+                    print(note, file=sys.stderr)
+                except OSError as stderr_error:
+                    error.add_note('publication warning unavailable: ' + str(stderr_error))
             raise

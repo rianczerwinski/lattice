@@ -108,7 +108,7 @@ def test_integrity_deferral_allows_backup(tmp_path, monkeypatch, failure):
     with pytest.raises(Reached): wrapper.main()
 
 
-@pytest.mark.parametrize('available,reason', [(75, 'growth budget'), (9, 'reserve')])
+@pytest.mark.parametrize('available,reason', [(75, 'pressure budget'), (9, 'reserve')])
 def test_pressure_refuses_growth_and_reserve(tmp_path, monkeypatch, available, reason):
     baseline = 20 if reason == 'reserve' else 100
     free = [baseline]
@@ -129,30 +129,49 @@ def test_pressure_resume_and_permitted_boundary(tmp_path, monkeypatch):
     assert resumed.observation['net_growth_bytes'] == 16
 
 
-def test_bridge_checks_final_growth_propagates_native_floor_and_fds(tmp_path, monkeypatch):
+@pytest.mark.parametrize('owned_breach', [False, True])
+def test_bridge_checks_final_growth_propagates_native_floor_and_fds(tmp_path, monkeypatch, owned_breach):
     _, _, _, _, config = native(tmp_path)
     request = {'backend': config['backend'], 'capture_limits': asdict(CaptureLimits(**config['capture_limits'])), 'limits': config['worker_limits']}
     request['backend']['limits'] = asdict(RepositoryLimits())
     request['job_id'] = 'a'*32
     request['backend']['repository_id'] = 'b'*64
-    attempt = tmp_path/'attempt'; attempt.mkdir(); (attempt/'launch.json').write_text('{"operation_fd":17}')
+    attempt = tmp_path/'job/attempts/first'; attempt.mkdir(parents=True)
+    request['limits']['max_volume_growth_bytes'] = 4*1024*1024
     free = [40*G]
     monkeypatch.setattr(pressure.shutil, 'disk_usage', lambda _: SimpleNamespace(free=free[0]))
     class Repo:
         def __init__(self, *args, limits, cancel, inherited_fds):
             self.path = Path(args[0]); self.control = Path(args[2]); self.cancel = cancel
-            assert limits.min_free_bytes == 10*G and inherited_fds == (17,18)
+            assert limits.min_free_bytes == 10*G and len(inherited_fds) == 2
+            for fd in inherited_fds: os.fstat(fd)
             assert cancel() is False
         def operation(self, lease): return nullcontext(lease)
     monkeypatch.setattr(bridge, 'Repository', Repo)
-    monkeypatch.setattr(bridge.OperationLease, 'inherited', lambda *a: object())
     from lattice import repository_checkpoint, payload_scratch
-    monkeypatch.setattr(payload_scratch, 'PayloadScratch', lambda *a, **k: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(payload_scratch, 'PayloadScratch', lambda *a, **k: SimpleNamespace(close=lambda: None,ready=lambda path: None))
     monkeypatch.setattr(repository_checkpoint, 'Checkpoints', lambda repo: SimpleNamespace(close=lambda: None))
-    def capture(*a): free[0] -= 25*G; return {}
+    def capture(*args):
+        from lattice.backup_allocation import current
+        assert current().baseline
+        free[0] -= 25*G  # Above the independent 10 GiB floor.
+        if owned_breach:
+            (Path(request['backend']['control'])/'owned-output').write_bytes(b'x'*(5*1024*1024))
+        return {}
     monkeypatch.setattr(bridge, '_capture_owned', capture)
-    with pytest.raises(SnapshotResourceRefusal, match='growth budget'):
-        bridge.capture(request, attempt, inherited_fds=(17,18))
+    monkeypatch.setattr(bridge, 'generation', lambda request: attempt/'generation')
+    from lattice.repository_operation import operation
+    with operation(request['backend']['repository']) as lease:
+        volume = os.open(tmp_path/'volume.lease', os.O_CREAT|os.O_RDWR, 0o600)
+        try:
+            (attempt/'launch.json').write_text(json.dumps({'operation_fd':lease.fd}))
+            if owned_breach:
+                with pytest.raises(SnapshotResourceRefusal, match='growth budget'):
+                    bridge.capture(request, attempt, inherited_fds=(lease.fd,volume))
+            else:
+                result=bridge.capture(request, attempt, inherited_fds=(lease.fd,volume))
+                assert result['native_phase_pressure']['owned_growth_bytes'] < 4*1024*1024
+        finally: os.close(volume)
 
 
 def test_integrity_guard_reaches_constructor_and_native_callback(tmp_path, monkeypatch):
@@ -160,11 +179,19 @@ def test_integrity_guard_reaches_constructor_and_native_callback(tmp_path, monke
     free = [40*G]
     monkeypatch.setattr(pressure.shutil, 'disk_usage', lambda _: SimpleNamespace(free=free[0]))
     monkeypatch.setattr(integrity, 'bind', lambda value, *a, **k: dict(value, limits=asdict(RepositoryLimits()), baseline=None))
+    config['integrity']['reservation_bytes'] = 2*1024*1024
+    config['integrity']['max_bytes'] = 1024*1024
+    config['integrity']['catalog_bytes'] = 1024*1024
     class Reached(Exception): pass
     def repo(*args, limits, cancel, inherited_fds):
         assert limits.min_free_bytes == 10*G and len(inherited_fds) == 2
         for fd in inherited_fds: os.fstat(fd)
         free[0] -= 6*G
+        assert cancel() is False  # Unrelated volume growth is not owned growth.
+        from lattice.backup_allocation import current
+        ledger=current(); assert ledger.baseline
+        (Path(config['backend']['control'])/'owned-output').write_bytes(b'x'*(3*1024*1024))
+        ledger.tick(force=True)
         later = pressure.time.monotonic() + 0.6
         monkeypatch.setattr(pressure.time, 'monotonic', lambda: later)
         with pytest.raises(SnapshotResourceRefusal, match='growth budget'): cancel()
@@ -175,7 +202,9 @@ def test_integrity_guard_reaches_constructor_and_native_callback(tmp_path, monke
         with pytest.raises(Reached): integrity.run(config, lease_fds=(fd,))
     finally: os.close(fd)
     status = json.loads((Path(config['backend']['control'])/'scheduled-integrity.json').read_text())
-    assert status['state'] == 'failed' and status['phase_pressure']['net_growth_bytes'] == 6*G
+    assert status['state'] == 'failed'
+    assert status['phase_pressure']['owned_growth_bytes'] >= 3*1024*1024
+    assert (Path(config['backend']['control'])/'owned-output').stat().st_size == 3*1024*1024
 
 
 def test_optional_integrity_preserves_next_capture_headroom(tmp_path, monkeypatch):
