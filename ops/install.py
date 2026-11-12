@@ -2634,7 +2634,7 @@ def plist_payload(label: str, *, backup: bool, runtime_id: str | None = None, ta
     selected_runtime = runtime_id or (CURRENT_LINK.resolve().name if CURRENT_LINK.is_symlink() and CURRENT_LINK.exists() else "unpublished")
     payload = {
         "Label": label,
-        "ProgramArguments": [executable, "backup", "--reason", "scheduled-daily"] if backup else [executable, "serve"],
+        "ProgramArguments": [executable, "backup", "--reason", "scheduled-daily"] if backup else [executable, "serve", "--log-directory", str(LOG_ROOT)],
         "WorkingDirectory": str(AXISVI_ROOT),
         "EnvironmentVariables": {"AXISVI_ROOT": str(AXISVI_ROOT), "LATTICE_DATA_DIR": str(DEFAULT_DATA_ROOT), "LATTICE_RUNTIME_ID": selected_runtime, "OUTPORT_BIN": str(required_binary("outport")), "PATH": runtime_path()},
         # launchd's Background class throttles work that was not directly

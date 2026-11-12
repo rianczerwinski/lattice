@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from copy import deepcopy
 from dataclasses import replace
 from contextlib import closing
 from pathlib import Path
@@ -261,9 +262,38 @@ def _write_doctor_receipt(path: Path, *, result: dict[str, Any], runtime: dict[s
     os.replace(temporary, path)
 
 
+def _service_log_config(directory: Path) -> dict[str, Any]:
+    """Configure one daemon's disposable diagnostics, never its retained history.
+
+    Each stream keeps 5 MiB active plus three archives. The directory must be
+    exclusive to this server process: RotatingFileHandler is not multi-process.
+    Raw stdout/stderr and a single oversized record remain outside this bound.
+    """
+    directory = directory.expanduser().resolve()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config = deepcopy(uvicorn.config.LOGGING_CONFIG)
+    for name, filename in (("default", "service.diagnostic.log"), ("access", "service.access.log")):
+        config["handlers"][name] = {
+            "class": "logging.handlers.RotatingFileHandler",
+            "formatter": name,
+            "filename": str(directory / filename),
+            "maxBytes": 5 * 1024 * 1024,
+            "backupCount": 3,
+            "encoding": "utf-8",
+            "errors": "backslashreplace",
+        }
+        config["formatters"][name]["use_colors"] = False
+        config["formatters"][name]["fmt"] = "%(asctime)s " + config["formatters"][name]["fmt"]
+    # Uvicorn's non-propagating loggers own their handlers; other ordinary
+    # Python diagnostics reach this handler once through the root logger.
+    config["root"] = {"handlers": ["default"], "level": "INFO"}
+    return config
+
+
 def command_serve(args: argparse.Namespace) -> int:
     config, _service_identity = _effective_config(LatticeConfig.from_environment(), explicit_port=args.port)
-    uvicorn.run(create_app(config), host=config.host, port=config.port, log_level=args.log_level, access_log=True)
+    log_config = _service_log_config(args.log_directory) if args.log_directory is not None else uvicorn.config.LOGGING_CONFIG
+    uvicorn.run(create_app(config), host=config.host, port=config.port, log_level=args.log_level, access_log=True, log_config=log_config, workers=1)
     return 0
 
 
@@ -709,6 +739,7 @@ def parser() -> argparse.ArgumentParser:
     serve = subparsers.add_parser("serve", help="run the single-origin Lattice service")
     serve.add_argument("--port", type=int)
     serve.add_argument("--log-level", default="info", choices=("critical", "error", "warning", "info", "debug", "trace"))
+    serve.add_argument("--log-directory", type=Path, help="exclusive daemon diagnostics directory; omit for console logging")
     serve.set_defaults(handler=command_serve)
 
     open_command = subparsers.add_parser("open", help="open Lattice through its Outport identity")
