@@ -7,16 +7,16 @@
       "name": "surface-validation",
       "version": 2
     },
-    "artifact_id": "artifact:c43d669e-f052-4726-b125-1a99b031f954",
-    "generated_at": "20261026T072940",
+    "artifact_id": "artifact:abba6674-11f0-49d7-81bf-0e3c91a5e415",
+    "generated_at": "20261112T111132",
     "producer": {
       "name": "surface-validator",
       "version": "2.1.0"
     },
-    "subject": "artifact:666706f7-bde4-4233-87bb-e04526827f50",
+    "subject": "artifact:5dd02086-a79b-44af-aca9-1bc16143b8ba",
     "binding": {
-      "artifact_id": "artifact:666706f7-bde4-4233-87bb-e04526827f50",
-      "sha256": "0f5a3767b109e9a1463b847747ff2f6e45f0d9eb3d253045a1548ded13b6d77c"
+      "artifact_id": "artifact:5dd02086-a79b-44af-aca9-1bc16143b8ba",
+      "sha256": "ab37e6e84eddad3ffd4e95ff39f70fde96aebb66d7983fa8521db8baf48dbdbc"
     },
     "validator": {
       "name": "surface-validator",
@@ -27,14 +27,14 @@
   "receipt_schema_version": 2,
   "validator_version": "2.1.0",
   "surface_schema_version": 2,
-  "surface_id": "surface:666706f7-bde4-4233-87bb-e04526827f50",
+  "surface_id": "surface:5dd02086-a79b-44af-aca9-1bc16143b8ba",
   "artifact_path": "/Users/rian/AXISVI/axis/chariots/lattice/SURFACE.json",
-  "artifact_sha256": "0f5a3767b109e9a1463b847747ff2f6e45f0d9eb3d253045a1548ded13b6d77c",
-  "source_revision": "95104e4caae989db509cd103391ae8677e312353",
+  "artifact_sha256": "ab37e6e84eddad3ffd4e95ff39f70fde96aebb66d7983fa8521db8baf48dbdbc",
+  "source_revision": "8cee96adb550e97c0d5d66268018025e09d47cd7",
   "external_census_matched": true,
   "evidence_census_accounted": true,
   "valid": true,
-  "parent_surface_id": "surface:f7afda6d-b834-4a06-8982-e65addf68273",
-  "parent_artifact_path": "/Users/rian/AXISVI/axis/chariots/lattice/surface-history/20261015T112712.json",
-  "parent_artifact_sha256": "5af582c828c79186294e478b9c4770da6dfec2d8860a884cea7afe5e60a9204a"
+  "parent_surface_id": "surface:666706f7-bde4-4233-87bb-e04526827f50",
+  "parent_artifact_path": "/Users/rian/AXISVI/axis/chariots/lattice/dev/maintenance-execution-20261026T023222/storage-surface-20261112T184000/lattice-surface-parent.json",
+  "parent_artifact_sha256": "0f5a3767b109e9a1463b847747ff2f6e45f0d9eb3d253045a1548ded13b6d77c"
 }
