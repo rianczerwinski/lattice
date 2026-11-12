@@ -42,6 +42,15 @@ class NativeCommandFailure(OSError):
         super().__init__(f'native restic {operation} exited {returncode}; logs: {home}')
 
 
+def native_error_record(error):
+    if error is None:
+        return None
+    value = {'type': type(error).__name__, 'message': str(error)}
+    if isinstance(error, BaseExceptionGroup):
+        value['errors'] = [native_error_record(item) for item in error.exceptions]
+    return value
+
+
 class StagingBatch:
     """Bounded caller-owned staging group; sync before admitting its receipt.
 
@@ -368,7 +377,8 @@ class Repository:
         token = uuid.uuid4().hex
         home = self.control / ('native-' + token)
         observer = allocation_observer()
-        if observer is not None:
+        native = observer.prepare_native(self.path,self.control,home,arguments) if observer is not None and hasattr(observer,'prepare_native') else None
+        if observer is not None and native is None:
             observer.watch(home, tree=True)
         home.mkdir(mode=0o700)
         stdout, stderr = home / 'stdout', home / 'stderr'
@@ -383,7 +393,10 @@ class Repository:
         env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.control), 'TMPDIR': str(home), 'LANG': 'en_US.UTF-8', 'GOMAXPROCS': '2'}
         active_operation = getattr(self, '_operation', None)
         operation_fds = (active_operation.validate(self.path),) if active_operation is not None else ()
-        descriptors = tuple(dict.fromkeys((*self.inherited_fds, *operation_fds,
+        # The concrete bridge owns validation; an arbitrary monitor attribute
+        # cannot substitute for the enclosing reservation/private descriptions.
+        bridge_fds = native.pass_fds() if native is not None else ()
+        descriptors = tuple(dict.fromkeys((*self.inherited_fds, *bridge_fds, *operation_fds,
             *((self._lock,) if getattr(self, '_lock', None) is not None else ()))))
         for fd in descriptors:
             os.fstat(fd)
@@ -391,9 +404,12 @@ class Repository:
             if payload is not None:
                 payload.created(stdout)
             process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                       start_new_session=True, pass_fds=descriptors)
+                                       start_new_session=native is None, pass_fds=descriptors)
+            command_error = settlement_error = None
             try:
-                if observer is not None:
+                if native is not None:
+                    native.started(process)
+                elif observer is not None:
                     try:
                         pgid = os.getpgid(process.pid)
                     except ProcessLookupError:
@@ -423,22 +439,41 @@ class Repository:
                     raise SnapshotResourceRefusal('native command output budget')
                 if process.returncode != 0:
                     raise NativeCommandFailure(arguments[0], process.returncode, home)
-            except BaseException:
-                if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGTERM)
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait(timeout=2)
-                raise
+            except BaseException as error:
+                command_error = error
+                try:
+                    if process.poll() is None:
+                        process.terminate() if native is not None else os.killpg(process.pid, signal.SIGTERM)
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            process.kill() if native is not None else os.killpg(process.pid, signal.SIGKILL)
+                            process.wait(timeout=2)
+                except BaseException as termination:
+                    command_error = BaseExceptionGroup('native command and termination failed', [error, termination])
             finally:
-                if observer is not None:
-                    observer.native_finished(process.pid, home)
+                try:
+                    if native is not None:
+                        native.finish(process)
+                    elif observer is not None:
+                        observer.native_finished(process.pid, home)
+                except BaseException as error:
+                    settlement_error = error
                 elapsed = time.monotonic()-started
                 self.command_seconds = getattr(self, 'command_seconds', 0.0) + elapsed
-                atomic(home / 'result.json', {'returncode': process.poll(), 'elapsed_seconds': elapsed,
-                                             'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size})
+                errors = [error for error in (command_error, settlement_error) if error is not None]
+                try:
+                    atomic(home / 'result.json', {'returncode': process.poll(), 'elapsed_seconds': elapsed,
+                        'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size,
+                        'command_error': native_error_record(command_error),
+                        'settlement_error': native_error_record(settlement_error),
+                        'settled': settlement_error is None and process.poll() is not None})
+                except BaseException as reporting:
+                    errors.append(reporting)
+                if len(errors) > 1:
+                    raise BaseExceptionGroup('native execution/completion failed; retained causes', errors) from None
+                if errors:
+                    raise errors[0]
         if payload is not None:
             payload.ready(stdout)
         return stdout
@@ -495,6 +530,11 @@ class Repository:
                 raise RepositoryIntegrityError('invalid native batch member')
             exact_id(item['sha256'])
         target = self.control / ('readback-' + uuid.uuid4().hex)
+        observer = allocation_observer()
+        if observer is not None and hasattr(observer, 'prepare_native'):
+            # Admission readback allocates before run(). Authorize this exact
+            # fresh target, snapshot and one restore launch before mkdir.
+            observer.prepare_readback(self.path, self.control, target, exact_id(snapshot))
         payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
         if payload is not None:
             payload.claim(target, 'readback')

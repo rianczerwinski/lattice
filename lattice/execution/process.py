@@ -22,6 +22,9 @@ from .journal import write_all, write_new_file
 from .provider_evidence import append_input
 
 
+# Set only by the explicitly supervised private service before startup.
+_PRIVATE_OWNED_PROCESS = None
+
 MAX_MODEL_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_PROCESS_INPUT_BYTES = 64 * 1024 * 1024
 
@@ -154,6 +157,10 @@ def terminate_process_group(proc: subprocess.Popen[object]) -> None:
 @contextmanager
 def _owned_process(command: list[str], *, has_input: bool, cwd: Path | None, env: Mapping[str, str] | None) -> Iterator[tuple[subprocess.Popen[bytes], Callable[[], None]]]:
     """Keep process ownership outside every fallible observation/setup path."""
+    if _PRIVATE_OWNED_PROCESS is not None:
+        with _PRIVATE_OWNED_PROCESS(command, has_input=has_input, cwd=cwd, env=env) as owned:
+            yield owned
+        return
     proc = subprocess.Popen(
         command,
         stdin=subprocess.PIPE if has_input else subprocess.DEVNULL,
