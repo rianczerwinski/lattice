@@ -97,6 +97,25 @@ def exclusive_available(path):
         os.close(fd)
 
 
+def assert_recovered_boundary(store, snapshot, destination, *, seal, manifest_sha256, conversation, foreground):
+    """Compare real published recovery to truth captured before cancellation."""
+    from contextlib import closing
+    import sqlite3
+    restored = store.restore(snapshot, destination)
+    assert restored['restored'] and restored['snapshot'] == snapshot, restored
+    assert worker._digest(destination/'lattice.sqlite3') == seal
+    assert worker._digest(destination/'snapshot.json') == manifest_sha256
+    with closing(sqlite3.connect((destination/'lattice.sqlite3').as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+        assert db.execute('SELECT count(*) FROM conversations WHERE conversation_id=?', (conversation,)).fetchone() == (1,)
+        assert db.execute('SELECT count(*) FROM projects WHERE project_id=?', (foreground,)).fetchone() == (0,)
+        request = db.execute('SELECT request_json,state FROM conversation_rounds WHERE conversation_id=? AND ordinal=1', (conversation,)).fetchone()
+        assert request is not None and request[1] == 'queued', request
+        assert json.loads(request[0])['prompt'] == 'Exact retained request λ'
+        answer = hashlib.sha256(b'exact opaque old answer').hexdigest()
+        assert db.execute('SELECT count(*) FROM invocations i JOIN context_blocks b ON b.block_id=i.output_block_id WHERE i.state=? AND b.content_sha256=?', ('imported', answer)).fetchone() == (1,)
+    return restored
+
+
 def test_unassembled_native_runner_refuses_without_launch(tmp_path, monkeypatch):
     for name in ('source', 'repo', 'kit', 'control'):
         (tmp_path/name).mkdir()
@@ -201,6 +220,7 @@ def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, mon
         staging = Path(live['generation'])
         seal = worker._digest(staging/'lattice.sqlite3')
         manifest = worker._read(staging/'snapshot.json')
+        manifest_sha256 = worker._digest(staging/'snapshot.json')
         before_request = (home/'request.json').read_bytes()
         # Real service-store write while bulk work owns source and volume holds.
         foreground = lattice_env['store'].create_project(ProjectCreate(title='during backup', purpose='concurrent write'))
@@ -246,7 +266,15 @@ def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, mon
         final = settled(controller, second)
         assert final['state'] == 'complete', final
         assert final['generation'] == str(staging)
-        assert worker._digest(staging/'lattice.sqlite3') == seal
+        # Success may retire staging. Recover the exact published bytes using
+        # fresh controls; the original pre-cancellation seal remains the oracle.
+        from contextlib import closing
+        recovered = tmp_path/'final-recovered'
+        recovery_repo = Repository(repo.path, repo.kit, tmp_path/'final-recovery-control', limits=repo.limits)
+        with closing(Checkpoints(recovery_repo)) as recovery_store:
+            recovery = assert_recovered_boundary(recovery_store, final['publication']['repository_snapshot'], recovered,
+                seal=seal, manifest_sha256=manifest_sha256, conversation=conversation, foreground=foreground['project_id'])
+        assert (recovered/name).read_bytes() == b'exact opaque old answer'
         assert (home/'request.json').read_bytes() == before_request
         assert [row['id'] for row in repo.snapshots(tag)] == [native_snapshot]
         assert final['publication']['sealed_epoch'] == manifest['capture']['sealed_epoch']
@@ -256,14 +284,10 @@ def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, mon
         assert not (staging/name).exists()
         assert newer['semantic_qualification']['source_conclusion']['capture_verified'] is True
         store.close()
-        import sqlite3
-        with sqlite3.connect(staging/'lattice.sqlite3') as db:
-            assert db.execute('SELECT count(*) FROM conversations WHERE conversation_id=?', (conversation,)).fetchone() == (1,)
-            assert db.execute('SELECT count(*) FROM projects WHERE project_id=?', (foreground['project_id'],)).fetchone() == (0,)
         assert operator.protection(controller.root, max_age_seconds=3600)['status'] == 'protected'
         for path in (root/'maintenance-writer.lock', root/'snapshot-maintenance.lock', reservation, repo.path):
             assert exclusive_available(path), path
-        checkpoint('warm-exact-resume', snapshot=final['publication']['repository_snapshot'], inherited_leaf=leaf)
+        checkpoint('warm-exact-resume', snapshot=final['publication']['repository_snapshot'], inherited_leaf=leaf, recovery=recovery, seal=seal)
     finally:
         active = worker._read(controller.root/'active.json')['job_id']
         (controller.home(active)/'native-release').write_text('ensure bounded fixture child exits')
