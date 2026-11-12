@@ -727,11 +727,13 @@ def _try_clone_extent(descriptor, target):
     raise OSError(error, os.strerror(error), target)
 
 
-def copy_extent(source, target, expected, check, *, expected_sha=None, durable=True, observe=None):
+def copy_extent(source, target, expected, check, *, expected_sha=None, durable=True, observe=None, require_clone=False):
     """Copy the opened finite extent; appended bytes are outside this observation.
 
     Raw files remain diagnostic even if metadata looks stable: in-place writers
     cannot be proven atomic by a stat check. CAS bytes must match their address.
+    require_clone refuses unsupported transport before writing a full-copy fallback.
+    It does not measure physical savings or bound later copy-on-write growth.
     An explicit observer selects the opened version of a replaceable diagnostic
     projection. It cannot relax a content-addressed extent's identity.
     """
@@ -766,6 +768,8 @@ def copy_extent(source, target, expected, check, *, expected_sha=None, durable=T
                 raise OSError(f'content-addressed snapshot blob changed: {source}')
             _account_copy(target, size, cloned=True)
             return digest, size
+        if require_clone:
+            raise SnapshotResourceRefusal('independent clone required; full-copy fallback not admitted')
         digest = hashlib.sha256()
         remaining = expected[2]
         with os.fdopen(descriptor, 'rb', closefd=False) as stream, target.open('xb') as output:

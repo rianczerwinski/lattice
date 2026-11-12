@@ -11,7 +11,6 @@ import os
 import resource
 import re
 from pathlib import Path
-import shutil
 import sqlite3
 import time
 import uuid
@@ -252,10 +251,14 @@ def _stage_restore(i, home, staged, digest):
         checkpoint = json.loads(ready.read_bytes())
         if checkpoint['image_sha256'] != digest:
             raise i.MaintenanceRecoveryRefused('local restore candidate differs')
+        if os.path.samefile(home/'lattice.sqlite3',home/checkpoint['candidate']):
+            raise i.MaintenanceRecoveryRefused('local restore must have an independent inode')
         _publish_image(i, home/checkpoint['candidate'], staged, digest)
         return
     if staged.exists() or staged.is_symlink():
         if not staged.is_symlink() and i.exact_sha256(staged) == digest:
+            if os.path.samefile(home/'lattice.sqlite3',staged):
+                raise i.MaintenanceRecoveryRefused('local restore must have an independent inode')
             # Exact completed staging from the previous installer is reusable.
             with staged.open('rb') as stream:
                 i.sync_file(stream.fileno())
@@ -264,7 +267,13 @@ def _stage_restore(i, home, staged, digest):
         _retain_unsealed(i, home, staged, 'restore')
     candidate = _candidate(i, home, 'restore', 'restore.sqlite3')
     status(i, home, 'staging-local-restore', active_candidate=str(candidate), completed=['copy'], remaining=['restore','prior-startup'])
-    shutil.copyfile(home/'lattice.sqlite3', candidate)
+    from lattice.snapshot_capture import copy_extent, _identity
+    from lattice.snapshot_index import check_resources
+    source = home/'lattice.sqlite3'
+    copy_extent(source, candidate, _identity(source.stat()), check_resources,
+        expected_sha=digest, require_clone=getattr(i, '_local_restore_clone_required', False))
+    if os.path.samefile(source, candidate):
+        raise i.MaintenanceRecoveryRefused('local restore must have an independent inode')
     candidate.chmod(0o600)
     if i.exact_sha256(candidate) != digest:
         raise i.MaintenanceRecoveryRefused('local restore staging differs')
