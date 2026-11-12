@@ -356,7 +356,7 @@ class BackupWorker:
             _atomic(home / 'request.json', body)
             _atomic(self.root / 'active.json', {'job_id': job_id})
             if owned is not None:
-                self._launch(home, lease, resume=None, inherited_fds=(*inherited_fds, owned.fd), operation_fd=owned.fd)
+                self._launch(home, lease, resume=None, inherited_fds=(*inherited_fds, owned.fd), operation_fd=owned.fd, operation_lease=owned)
             elif inherited_fds:
                 self._launch(home, lease, resume=None, inherited_fds=inherited_fds)
             else:
@@ -393,7 +393,7 @@ class BackupWorker:
             generation = _generation(home)
             # Keep the original request, config, sealed image and application state.
             if owned is not None:
-                self._launch(home, lease, resume=generation, inherited_fds=(*inherited_fds, owned.fd), operation_fd=owned.fd)
+                self._launch(home, lease, resume=generation, inherited_fds=(*inherited_fds, owned.fd), operation_fd=owned.fd, operation_lease=owned)
             elif inherited_fds:
                 self._launch(home, lease, resume=generation, inherited_fds=inherited_fds)
             else:
@@ -402,13 +402,23 @@ class BackupWorker:
             operations.close()
             os.close(lease)
 
-    def _launch(self, home, lease, *, resume, inherited_fds=(), operation_fd=None):
+    def _launch(self, home, lease, *, resume, inherited_fds=(), operation_fd=None, operation_lease=None):
         attempt_id = uuid.uuid4().hex
+        native_takeover = None
+        if operation_fd is not None:
+            from .backup_allocation import native_takeover_snapshot
+            request = _read(home / 'request.json')
+            if operation_lease is None or operation_lease.fd != operation_fd:
+                raise OSError('native reconciliation requires a fresh launcher operation lease')
+            native_takeover = native_takeover_snapshot(request['backend']['repository'],
+                request['backend']['control'], operation_lease,
+                execution='capture-'+request['job_id'], attempt_id=attempt_id)
         attempt = home / 'attempts' / attempt_id
         attempt.mkdir(mode=0o700)
         sync_directory(home / 'attempts')
         _atomic(attempt / 'launch.json', {'attempt_id': attempt_id, 'resume': str(resume) if resume else None, 'operation_fd': operation_fd,
-                'request_sha256': _digest(home / 'request.json'), 'started_at': stamp(), 'started_epoch': time.time()})
+                'request_sha256': _digest(home / 'request.json'), 'started_at': stamp(), 'started_epoch': time.time(),
+                'native_takeover': native_takeover})
         if resume is None:
             _atomic(home / 'generation.json', {'path': None, 'pending': True})
         _atomic(home / 'status.json', {'state': 'prepared', 'attempt_id': attempt_id, 'updated_at': stamp()})
@@ -913,7 +923,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 request['backend']['repository'],request['backend']['control'],repository_lease,
                 execution='capture-'+request['job_id'],resources=resources,outputs=(home,),
                 min_free_bytes=capture_limits.min_free_bytes,
-                growth_bytes=limits.max_volume_growth_bytes,check=accounting_check))
+                growth_bytes=limits.max_volume_growth_bytes,check=accounting_check,
+                native_takeover=launch.get('native_takeover'), attempt_id=attempt_id))
         try:
             os.nice(10)  # Inherited by child; no unsafe preexec_fn in threaded service.
             state['priority'] = {'nice': os.getpriority(os.PRIO_PROCESS, 0), 'io_policy': 'OS background CPU priority; I/O throttling unqualified'}

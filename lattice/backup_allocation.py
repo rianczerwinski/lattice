@@ -6,7 +6,7 @@ membership and explicit mutable writers; unchanged retained files are not walked
 The native backend is append-only Restic (no prune/unlock/repair). Existing
 native objects are immutable; in-place application writers must register.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 import hashlib
 import json
@@ -616,20 +616,135 @@ class AllocationLedger:
 
     @ledger_serialized
     def native_started(self, pid, home, *, pgid):
+        key = 'native:'+str(pid)
+        if self.get(key) is not None:
+            raise OSError('native PID already registered; explicit takeover required')
         self.watch(home,tree=True)
-        self.native[pid]=(Path(home),pgid)
-        self.put('native:'+str(pid),json.dumps({'home':str(home),'pgid':pgid}))
+        raw = json.dumps({'home':str(home),'pgid':pgid,
+            'execution':self.execution,'baseline':self.baseline,
+            'attempt_id':self.get('native_attempt'),'registration_id':uuid.uuid4().hex})
+        self.native[pid]=raw
+        self.put(key,raw)
         self.tick(force=True)
 
     @ledger_serialized
     def native_finished(self, pid, home):
         # Caller has reaped the exact owned process (including on refusal).
+        key = 'native:'+str(pid)
+        raw = self.get(key)
+        if raw is None or raw != self.native.get(pid) or json.loads(raw)['home'] != str(home):
+            raise OSError('native completion registration identity mismatch')
         self.tick(force=True)  # Observe descendants after direct-child reap.
-        self.native.pop(pid,None)
-        self.db.execute('DELETE FROM state WHERE k=?',('native:'+str(pid),))
-        self.db.commit()
+        native_group_absent(json.loads(raw)['pgid'])
+        # Keep ownership until ALL bounded settlement/resource checks succeed.
         self.settle(home)
         self.tick(force=True)
+        native_group_absent(json.loads(raw)['pgid'])
+        self.native.pop(pid,None)
+        self.db.execute('DELETE FROM state WHERE k=? AND v=?',(key,raw))
+        self.db.commit()
+        self.tick(force=True)
+
+    @ledger_serialized
+    def reconcile_native(self, takeover, *, attempt_id):
+        """Settle only the exact predecessor snapshot from a fresh EX launcher.
+
+        Fresh EX excludes inherited-descriptor owners even if a descendant has
+        left its original group. Group absence and lsof are additional checks,
+        neither independently supplies the takeover authority. No PID is killed.
+        """
+        self.lease.validate(self.repository)
+        if (takeover['execution'] != self.execution or takeover['attempt_id'] != attempt_id
+                or takeover['repository_identity'] != list(self.lease.identity)
+                or not takeover['acquisition']
+                or (takeover['registrations'] and takeover['baseline'] != self.baseline)):
+            raise OSError('native takeover execution/baseline/attempt identity mismatch')
+        expected = [tuple(row) for row in takeover['registrations']]
+        def unchanged():
+            actual = self.db.execute("SELECT k,v FROM state WHERE k LIKE 'native:%' ORDER BY k").fetchall()
+            if actual != expected or self.native or self.required_peer is not None:
+                raise OSError('native takeover registration scope changed')
+        unchanged()
+        began = time.monotonic()
+        def budget():
+            self.check()
+            if time.monotonic()-began >= self.freshness:
+                raise SnapshotResourceRefusal('native takeover settlement stale')
+        for key,raw in expected:
+            budget()
+            item=json.loads(raw)
+            if (item.get('execution',self.execution) != self.execution
+                    or item.get('baseline',self.baseline) != self.baseline):
+                raise OSError('native registration belongs to another execution')
+            if item.get('attempt_id') is not None and item['attempt_id'] == attempt_id:
+                raise OSError('native registration belongs to current attempt; ownership retained')
+            home=self.safe(item['home'])
+            self.domain(home)
+            native_group_absent(item['pgid'])
+            self.settle(home)
+        # Observe descriptors, resources and all positive increments while every
+        # predecessor row still governs coverage. A failed check cannot retire it.
+        self.tick(force=True)
+        for key,raw in expected:
+            budget()
+            native_group_absent(json.loads(raw)['pgid'])
+        unchanged()
+        budget()
+        if expected:
+            self.put('native-reconciled:'+takeover['acquisition'],json.dumps({
+                'execution':self.execution,'baseline':self.baseline,'attempt_id':attempt_id,
+                'registrations':expected,'observation':self.last}))
+        for key,raw in expected:
+            self.db.execute('DELETE FROM state WHERE k=? AND v=?',(key,raw))
+        self.put('native_attempt',attempt_id)
+        self.db.commit()
+        self.tick(force=True)
+
+
+def native_group_absent(pgid):
+    if type(pgid) is not int or pgid <= 1:
+        raise OSError('invalid native process group identity')
+    try:
+        os.killpg(pgid,0)
+    except ProcessLookupError:
+        return
+    raise OSError('native process group still alive; ownership retained')
+
+
+def native_takeover_snapshot(repository, control, lease, *, execution, attempt_id):
+    """Freeze a bounded registration set before launch, under NEW repository EX.
+
+    Only the worker launcher calls this, while holding newly acquired worker
+    exclusion. An inherited lease cannot mint a snapshot. No baseline traversal.
+    """
+    lease.validate(repository)
+    if not lease.takeover:
+        raise OSError('native takeover requires a newly acquired operation description')
+    path=Path(control)/('allocation-'+execution)/'ledger.sqlite3'
+    rows=[]; baseline=None; snapshot_bytes=0
+    if path.exists():
+        AllocationLedger.safe(path)
+        began=time.monotonic()
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=0.1)) as db:
+            db.set_progress_handler(lambda: int(time.monotonic()-began >= 6.0),1000)
+            config=db.execute("SELECT v FROM state WHERE k='config'").fetchone()
+            if config is None or json.loads(config[0])['execution'] != execution:
+                raise OSError('native takeover ledger execution mismatch')
+            found=db.execute("SELECT v FROM state WHERE k='baseline'").fetchone()
+            baseline=found[0] if found else None
+            for key,raw,size in db.execute("SELECT k,substr(v,1,65537),length(v) FROM state WHERE k LIKE 'native:%' ORDER BY k LIMIT 8193"):
+                if size > 65536 or len(rows) >= 8192 or time.monotonic()-began >= 6.0:
+                    raise SnapshotResourceRefusal('native takeover snapshot exceeds bounded scope')
+                snapshot_bytes += len(json.dumps((key,raw)).encode('utf-8'))
+                if snapshot_bytes > 1024**2:
+                    raise SnapshotResourceRefusal('native takeover snapshot byte budget exceeded')
+                rows.append((key,raw))
+    value={'execution':execution,'attempt_id':attempt_id,'acquisition':lease.takeover,
+        'repository_identity':list(lease.identity),'baseline':baseline,'registrations':rows}
+    if len(json.dumps(value).encode('utf-8')) > 1024**2:
+        raise SnapshotResourceRefusal('native takeover snapshot byte budget exceeded')
+    lease.takeover = None  # One prewriter snapshot per newly acquired description.
+    return value
 
 
 def native_unlinked(pgid, home):
@@ -654,7 +769,8 @@ def native_unlinked(pgid, home):
 
 @contextmanager
 def observed_operation(repository, control, lease, *, execution, resources,
-                       outputs=(), min_free_bytes=0, growth_bytes=None, check=lambda: None):
+                       outputs=(), min_free_bytes=0, growth_bytes=None, check=lambda: None,
+                       native_takeover=None, attempt_id=None):
     """Fence the pre-write baseline and observe the entire ordinary operation.
 
     Only repository/control and declared operator outputs are owned. The source
@@ -691,6 +807,8 @@ def observed_operation(repository, control, lease, *, execution, resources,
             ledger.startup_check(growth_bytes)
             ledger.native_observer = native_unlinked
             ledger.control_trees = tuple(map(Path, outputs))
+            if native_takeover is not None:
+                ledger.reconcile_native(native_takeover,attempt_id=attempt_id)
             ledger.put('writers_active','yes');ledger.db.commit()
             with ledger.activate():
                 # Operator logs/status may grow in place, without directory

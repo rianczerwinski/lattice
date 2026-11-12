@@ -10,12 +10,16 @@ import fcntl
 import os
 from pathlib import Path
 import stat
+import uuid
 
 
 class OperationLease:
     def __init__(self, repository, fd):
         self.path = Path(repository)
         self.fd = fd
+        # Only operation() after a NEW description acquires EX can mint this.
+        # inherited() validates ownership but cannot attest predecessor release.
+        self.takeover = None
         info = os.fstat(fd)
         self.identity = (info.st_dev, info.st_ino)
         self.validate(repository)
@@ -51,6 +55,8 @@ def operation(repository, *, borrow=None):
     fd = os.open(repository, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield OperationLease(repository, fd)
+        lease = OperationLease(repository, fd)
+        lease.takeover = uuid.uuid4().hex
+        yield lease
     finally:
         os.close(fd)
