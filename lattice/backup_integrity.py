@@ -39,13 +39,67 @@ def validate(value, backend):
     return value
 
 
+def _newer_accepted_observation(value, failure):
+    # A malformed pointer's timestamp cannot supersede an observed read/validation
+    # failure. Keep the legacy admission classification exactly as retained.
+    return (isinstance(value, dict)
+        and isinstance(value.get('state'), str)
+        and value.get('state') in {'running', 'complete', 'deferred', 'paused', 'failed', 'refused', 'cancelled', 'interrupted'}
+        and isinstance(value.get('invocation'), str)
+        and value['invocation'].startswith('integrity-')
+        and Path(value['invocation']).name == value['invocation']
+        and (value.get('coverage') is None or isinstance(value['coverage'], dict))
+        and type(value.get('observed_epoch')) in (int, float)
+        and math.isfinite(value['observed_epoch'])
+        and value['observed_epoch'] > failure['observed_epoch'])
+
+
 def status(config):
     if config.get('integrity') is None:
         return {'state': 'disabled', 'basis': 'no configured integrity opportunity'}
     pointer = Path(config['backend']['control']) / 'scheduled-integrity.json'
-    if not pointer.exists():
-        return {'state': 'not-started', 'oldest_age_seconds': None}
-    result = document(pointer)
+    # One fixed record exposes failures that could not safely own the pointer.
+    # Per-attempt evidence remains immutable; status never scans that history.
+    failure_path = pointer.with_name('scheduled-integrity-latest-failure.json')
+    try:
+        failure = document(failure_path)
+    except FileNotFoundError:
+        failure = None
+    except (OSError, ValueError, TypeError) as error:
+        raise OSError(f'integrity failure observation unavailable: {failure_path}: {error}') from error
+    else:
+        if (not isinstance(failure, dict)
+                or not isinstance(failure.get('state'), str)
+                or failure['state'] not in {'failed', 'refused', 'cancelled', 'interrupted'}
+                or not isinstance(failure.get('attempt_id'), str)
+                or not failure['attempt_id']
+                or type(failure.get('observed_epoch')) not in (int, float)
+                or not math.isfinite(failure['observed_epoch'])
+                or not isinstance(failure.get('error'), dict)
+                or not all(isinstance(failure['error'].get(k), str) for k in ('type', 'message'))
+                or failure.get('coverage') is not None and not isinstance(failure['coverage'], dict)):
+            raise OSError(f'integrity failure observation malformed: {failure_path}')
+        covered = (failure.get('coverage') or {}).get('oldest_verified_epoch')
+        if covered is not None and (type(covered) not in (int, float) or not math.isfinite(covered)):
+            raise OSError(f'integrity failure coverage malformed: {failure_path}')
+    pointer_error = None
+    pointer_present = pointer.exists()
+    try:
+        result = document(pointer) if pointer_present else None
+    except Exception as error:
+        if failure is None:
+            raise
+        result = None
+        pointer_error = {'type': type(error).__name__, 'message': str(error)}
+    if failure is not None and not _newer_accepted_observation(result, failure):
+        result = {**failure, 'accepted_work': result, 'accepted_work_pointer': str(pointer)}
+        if pointer_error is not None:
+            result['accepted_work_error'] = pointer_error
+        result['basis'] = 'latest failed observation; accepted-work pointer preserved separately'
+    else:
+        if not pointer_present:
+            return {'state': 'not-started', 'oldest_age_seconds': None}
+        result['basis'] = 'retained bounded opportunity; daily opportunity is not daily coverage'
     try:
         with operation(config['backend']['repository']):
             result['repository_ownership_held'] = False
@@ -60,7 +114,6 @@ def status(config):
     if native_status.exists():
         result['native_progress'] = document(native_status)
         result['native_progress_basis'] = 'repository-wide latest completed or failed native unit; may predate this opportunity'
-    result['basis'] = 'retained bounded opportunity; daily opportunity is not daily coverage'
     return result
 
 
@@ -112,6 +165,10 @@ def run(config, *, lease_fds=()):
             errors = []
             paths = [pointer if pointer_owned else
                 control / ('scheduled-integrity-failure-' + attempt_id + '.json')]
+            if not pointer_owned:
+                # Attempt both publications independently: a reporting error must
+                # not hide the primary error or prevent the latest-health signal.
+                paths.append(control / 'scheduled-integrity-latest-failure.json')
             if home_ready:
                 paths.insert(0, home / 'status.json')
                 if observation['state'] not in {'running', 'complete', 'deferred', 'paused'}:
