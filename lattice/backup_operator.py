@@ -220,6 +220,8 @@ def main(argv=None):
         command.add_argument('--config', type=Path, required=True)
         if name == 'integrity':
             command.add_argument('--lease-fd', type=int, action='append', default=[])
+            command.add_argument('--adopt-invocation', help='explicit unfinished integrity invocation')
+            command.add_argument('--expected-request-sha256', help='SHA-256 of retained original request bytes')
     for name in ('status', 'resume', 'cancel', 'protection'):
         command = commands.add_parser(name)
         command.add_argument('--control-root', type=Path, required=True)
@@ -237,7 +239,9 @@ def main(argv=None):
         elif args.command.startswith('integrity'):
             from . import backup_integrity
             _, config = configuration(args.config)
-            result = (backup_integrity.run(config, lease_fds=args.lease_fd) if args.command == 'integrity'
+            result = (backup_integrity.run(config, lease_fds=args.lease_fd,
+                        adopt_invocation=args.adopt_invocation,
+                        expected_request_sha256=args.expected_request_sha256) if args.command == 'integrity'
                       else backup_integrity.status(config) if args.command == 'integrity-status'
                       else backup_integrity.cancel(config))
         elif args.command == 'start':

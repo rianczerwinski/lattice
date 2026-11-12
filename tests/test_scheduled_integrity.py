@@ -1,4 +1,4 @@
-"""Scheduled assembly and native-unit continuation; all state is synthetic."""
+"""Scheduled assembly and native-unit continuation in private repositories."""
 from contextlib import contextmanager
 from dataclasses import asdict
 import fcntl
@@ -39,9 +39,9 @@ def reservation(tmp_path):
         yield stream.fileno()
 
 
-def native(tmp_path):
+def native(tmp_path, *, min_free_bytes=1024):
     return Repository.initialize(tmp_path/'repo', tmp_path/'kit', tmp_path/'native',
-        binary=Path('/opt/homebrew/bin/restic'), limits=RepositoryLimits(command_seconds=30, min_free_bytes=1024))
+        binary=Path('/opt/homebrew/bin/restic'), limits=RepositoryLimits(command_seconds=30, min_free_bytes=min_free_bytes))
 
 
 def note(tmp_path, phase, **value):
@@ -250,3 +250,187 @@ def test_native_cancel_stale_selection_and_lost_operator_ack(tmp_path, monkeypat
             recovered=integrity.run(setting,lease_fds=(fd,))
         assert recovered['state']=='complete' and recovered['coverage']['oldest_verified_epoch']==result['coverage']['oldest_verified_epoch']
         note(tmp_path, 'native-resolution-survives-operator-ack-loss', coverage=recovered['coverage'])
+
+
+def test_native_explicit_adoption_preserves_completed_work(tmp_path, monkeypatch, capsys):
+    """Real native receipts and CLI adoption; inject only the initial refusal.
+
+    A second admitted intent must survive a phase refusal to exercise adoption
+    of accepted work. No pressure, allocation, journal or native result is faked.
+    The successor executes a private, actually changed wrapper with the same
+    checker, rather than substituting invented code hashes into the binding.
+    """
+    from contextlib import closing
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+
+    floor = 10 * 1024**3
+    reserve = 128 * 1024**2
+    root = Path(__file__).parents[1]
+    spec = importlib.util.spec_from_file_location('adoption_storage',
+        root/'tests/fixtures/scheduled_storage/storage.py')
+    storage = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(storage)
+    assert storage.OPERATING_RESERVE == floor
+    # Default to private records; attended qualification can join the installed
+    # shared ledger. The same descriptor survives setup and both runtimes.
+    reservation_state = Path(os.environ.get('LATTICE_TEST_RESERVATION_STATE', tmp_path/'storage-state'))
+    with storage.reservation(tmp_path, reserve, owner='native-integrity-adoption',
+            state=reservation_state) as fd:
+        repo = native(tmp_path, min_free_bytes=floor)
+        repo.inherited_fds = (fd,)
+        source = tmp_path/'source'
+        source.mkdir()
+        payload = tmp_path/'payload'
+        payload.write_bytes(b'12345678')
+        files = {'payload': (payload, *identity(payload))}
+        targets = {repo.admit(unit, files)['snapshot'] for unit in ('first', 'second')}
+        assert len(targets) == 2
+        path, setting = settings(tmp_path, source, repo, max_bytes=16)
+        setting['capture_limits']['min_free_bytes'] = floor
+        path.write_text(json.dumps(setting))
+        note(tmp_path, 'adoption-ready', targets=sorted(targets), floor=floor,
+            reservation_bytes=reserve)
+
+        attempts = []
+        read = Repository.read_batch
+        def refuse_second(self, snapshot, *, manifest=None):
+            if snapshot in targets:
+                self._operation.validate(self.path)
+                assert fd in self.inherited_fds
+                attempts.append(snapshot)
+                if len(attempts) == 2:
+                    raise SnapshotResourceRefusal('planted second-target phase refusal for adoption')
+            return read(self, snapshot, manifest=manifest)
+        with monkeypatch.context() as patch:
+            patch.setattr(Repository, 'read_batch', refuse_second)
+            assert operator.main(['integrity', '--config', str(path), '--lease-fd', str(fd)]) == 1
+        initial_output = capsys.readouterr()
+        (tmp_path/'initial.stdout').write_text(initial_output.out)
+        (tmp_path/'initial.stderr').write_text(initial_output.err)
+        initial = integrity.status(setting)
+        assert initial['state'] == 'refused' and initial['native_admission'] == 'possible'
+        assert attempts == list(dict.fromkeys(attempts)) and len(attempts) == 2
+        home = repo.control/initial['invocation']
+        preserved = {name:(home/name).read_bytes() for name in ('request.json', 'binding.json')}
+        digest = hashlib.sha256(preserved['request.json']).hexdigest()
+        request = document(home/'request.json')
+        with repo.operation() as lease, repo.locked(), closing(Checkpoints(repo)) as store:
+            before = scrub_state(store)
+        assert len(before['intents']) == 2
+        assert len(before['resolved']) == len(before['pending']) == 1
+        completed_id, completed = next(iter(before['resolved'].items()))
+        pending_id, pending = next(iter(before['pending'].items()))
+        eligible = (set(before['intents']) - set(request['before_intents'])) | set(request['pending_at_start'])
+        assert eligible == {completed_id, pending_id}
+        assert completed['snapshot'] == attempts[0] and pending['snapshot'] == attempts[1]
+        completed_receipt = repo.control/('batch-scrubresult'+completed['check_id'])/'receipt.json'
+        receipt_bytes = completed_receipt.read_bytes()
+        note(tmp_path, 'accepted-partial-invocation', invocation=home.name,
+            request_sha256=digest, native_journal=before)
+
+        # Copy the original bound package, then change only an execution adapter.
+        # The child imports this copy and binds the actual files it executes.
+        runtime = tmp_path/'successor-runtime'
+        package_root = Path(integrity.worker.__file__).resolve().parent
+        for name, expected in request['binding']['code'].items():
+            original = Path(name)
+            assert identity(original)[0] == expected, 'bound source changed during fixture setup'
+            successor = runtime/'lattice'/original.relative_to(package_root)
+            successor.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, successor)
+        wrapper = runtime/'lattice/backup_integrity.py'
+        with wrapper.open('a') as stream:
+            stream.write('\n# Native regression: compatible wrapper execution correction.\n')
+        checker = runtime/'lattice/repository_verification.py'
+        assert identity(checker)[0] == completed['checker_sha256'] == pending['checker_sha256']
+        assert identity(wrapper)[0] != request['binding']['code'][str(package_root/'backup_integrity.py')]
+        setting['integrity']['max_bytes'] = 32
+        path.write_text(json.dumps(setting))
+        trace = tmp_path/'successor-target-reads.jsonl'
+        # The transparent observer records only target reads and real lease
+        # identities; metadata reads remain ordinary native operations.
+        driver = runtime/'observe_cli.py'
+        driver.write_text('''import json, os, runpy
+from pathlib import Path
+from lattice.snapshot_repository import Repository
+targets = set(json.loads(os.environ['ADOPTION_TARGETS']))
+trace = Path(os.environ['ADOPTION_TRACE'])
+fd = int(os.environ['ADOPTION_LEASE_FD'])
+read = Repository.read_batch
+def observe(self, snapshot, *, manifest=None):
+    if snapshot in targets:
+        assert fd in self.inherited_fds
+        self._operation.validate(self.path)
+        reservation = os.fstat(fd)
+        operation = os.fstat(self._operation.fd)
+        with trace.open('a') as stream:
+            stream.write(json.dumps({'snapshot': snapshot,
+                'reservation': [reservation.st_dev, reservation.st_ino],
+                'operation': [operation.st_dev, operation.st_ino]}) + '\\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+    return read(self, snapshot, manifest=manifest)
+Repository.read_batch = observe
+runpy.run_module('lattice.backup_operator', run_name='__main__')
+''')
+        environment = {**os.environ, 'PYTHONPATH': str(runtime), 'PYTHONDONTWRITEBYTECODE': '1',
+            'ADOPTION_TARGETS': json.dumps(sorted(targets)), 'ADOPTION_TRACE': str(trace),
+            'ADOPTION_LEASE_FD': str(fd)}
+        def invoke(label, expected_digest):
+            command = [sys.executable, str(driver), 'integrity', '--config', str(path),
+                '--lease-fd', str(fd), '--adopt-invocation', home.name,
+                '--expected-request-sha256', expected_digest]
+            note(tmp_path, label+'-start', command=command)
+            with (tmp_path/(label+'.stdout')).open('w') as stdout, \
+                    (tmp_path/(label+'.stderr')).open('w') as stderr:
+                result = subprocess.run(command, cwd=runtime, env=environment,
+                    pass_fds=(fd,), stdout=stdout, stderr=stderr, timeout=240)
+            note(tmp_path, label+'-exit', returncode=result.returncode)
+            return result.returncode
+
+        wrong = ('0' if digest[0] != '0' else '1') + digest[1:]
+        assert invoke('wrong-digest', wrong) == 1
+        refusal = json.loads((tmp_path/'wrong-digest.stdout').read_text())
+        assert 'original request digest differs' in refusal['message']
+        assert not trace.exists(), 'wrong request digest reread a native target'
+        assert not list(home.glob('execution-*.json'))
+        for name, raw in preserved.items():
+            assert (home/name).read_bytes() == raw
+
+        assert invoke('adopt', digest) == 0
+        result = json.loads((tmp_path/'adopt.stdout').read_text())
+        assert result['state'] == 'complete' and result['resumed']
+        assert result['invocation'] == home.name and not result['remaining_intents']
+        assert result['original_request_sha256'] == digest
+        records = list(home.glob('execution-*.json'))
+        assert len(records) == 1 and result['execution_record'] == str(records[0])
+        execution = document(records[0])
+        assert execution['execution_binding']['configuration']['integrity']['max_bytes'] == 32
+        assert execution['execution_binding']['code'][str(wrapper)] == identity(wrapper)[0]
+        assert execution['checker_sha256'] == identity(checker)[0]
+        observations = [json.loads(line) for line in trace.read_text().splitlines()]
+        assert [item['snapshot'] for item in observations] == [pending['snapshot']]
+        info, native_info = os.fstat(fd), repo.path.stat()
+        assert observations[0]['reservation'] == [info.st_dev, info.st_ino]
+        assert observations[0]['operation'] == [native_info.st_dev, native_info.st_ino]
+        for name, raw in preserved.items():
+            assert (home/name).read_bytes() == raw
+        assert completed_receipt.read_bytes() == receipt_bytes
+        with repo.operation() as lease, repo.locked(), closing(Checkpoints(repo)) as store:
+            after = scrub_state(store)
+        assert after['intents'] == before['intents'] and not after['pending']
+        assert set(after['resolved']) == eligible and after['resolved'][completed_id] == completed
+        assert after['resolved'][pending_id]['check_id'] == pending['check_id']
+        assert result['coverage']['checked_bytes'] == 16
+        assert result['coverage']['oldest_verified_epoch'] == completed['verified_epoch']
+        note(tmp_path, 'adopted-outstanding-only', result=result, native_journal=after,
+            target_reads=observations, completed_receipt_sha256=hashlib.sha256(receipt_bytes).hexdigest())
+    # Both ownership gates are released; retained files support inspection.
+    with operation(repo.path):
+        pass
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    note(tmp_path, 'adoption-leases-released')

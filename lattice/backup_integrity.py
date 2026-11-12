@@ -18,7 +18,7 @@ from .repository_checkpoint import Checkpoints
 from .repository_operation import operation
 from .repository_verification import Scrubber, scrub_state, health
 from .snapshot_index import SnapshotCancelled, SnapshotResourceRefusal
-from .snapshot_repository import Repository, RepositoryLimits, atomic, document, sha
+from .snapshot_repository import Repository, RepositoryLimits, atomic, document, exact_id, sha
 
 
 def validate(value, backend):
@@ -128,9 +128,110 @@ def cancel(config):
     return {'state': 'cancel-requested', 'status': status(config)}
 
 
-def run(config, *, lease_fds=()):
+# Whole-file identities for the calls used by scrub, not every imported module.
+# Checkpoints supplies catalog construction/close; snapshot_capture supplies
+# CaptureLimits and the copy_extent helpers used by native receipt admission.
+# Execution adapters may change; their bounds, reservation and pressure controls
+# are still validated on the normal run path. The full inventory stays retained.
+_SCRUB_MODULES = {'repository_verification.py', 'repository_listing.py',
+    'snapshot_repository.py', 'repository_checkpoint.py', 'backup_repository.py',
+    'canonical.py', 'durability.py', 'snapshot_index.py', 'repository_operation.py',
+    'payload_scratch.py', 'snapshot_capture.py', 'backup_attribution.py'}
+
+
+def _execution_compatible(previous, successor):
+    def semantic(binding):
+        config = binding['configuration']
+        # Source participates in repository/source exclusion, never scrub input.
+        # Other operator settings select capture/protection, not native checks.
+        return {key:config[key] for key in ('contract_version', 'source')}
+    if (semantic(previous) != semantic(successor)
+            or {k:v for k,v in previous['backend'].items() if k != 'limits'} !=
+               {k:v for k,v in successor['backend'].items() if k != 'limits'}):
+        raise OSError('integrity adoption repository/semantic binding differs')
+    def modules(binding):
+        code = binding['code']
+        anchors = [Path(p).parent for p in code if Path(p).name == 'repository_verification.py']
+        if len(anchors) != 1:
+            raise OSError('integrity adoption checker inventory unavailable')
+        root = anchors[0]
+        if any(not Path(p).is_relative_to(root) for p in code):
+            raise OSError('integrity adoption code inventory outside package')
+        return {Path(p).relative_to(root).as_posix(): digest for p,digest in code.items()}
+    old, new = modules(previous), modules(successor)
+    from . import repository_verification
+    checker = worker._digest(Path(repository_verification.__file__))
+    if (old.get('repository_verification.py') != checker
+            or new.get('repository_verification.py') != checker
+            or not _SCRUB_MODULES <= old.keys() or not _SCRUB_MODULES <= new.keys()
+            or any(old[name] != new[name] for name in _SCRUB_MODULES)):
+        raise OSError('integrity adoption native checker/dependencies differ; compatibility unproven')
+    return checker
+
+
+def _adopt_execution(home, request, binding, state, repo, *, expected_digest=None):
+    """Retain an immutable execution transition, never rewrite native work.
+
+    Called under repository exclusion and catalog lock after authenticated native
+    journal reconstruction. Each successor has its own record; retries reuse it
+    and later compatible corrections can retain another without a one-shot lock.
+    """
+    path = home / ('execution-' + sha(canonical_bytes(binding)) + '.json')
+    original = home / 'request.json'
+    request_digest = worker._digest(original)
+    if (original.is_symlink() or (home/'binding.json').is_symlink()
+            or document(original) != request or document(home/'binding.json') != request['binding']
+            or request['before_intents'] is None
+            or expected_digest is not None and request_digest != exact_id(expected_digest)):
+        raise OSError('integrity adoption original request differs or lacks accepted boundary')
+    checker = _execution_compatible(request['binding'], binding)
+    if repo.repository_id != binding['backend']['repository_id']:
+        raise OSError('integrity adoption actual repository differs')
+    intents = state['intents']
+    if not (set(request['before_intents']) | set(request['pending_at_start'])) <= intents.keys():
+        raise OSError('integrity adoption original native journal evidence unavailable')
+    eligible = (intents.keys() - set(request['before_intents'])) | set(request['pending_at_start'])
+    if any(intents[key]['checker_sha256'] != checker for key in eligible):
+        raise OSError('integrity adoption recorded native checker differs')
+    if state['corrupt']:
+        raise OSError('integrity adoption blocked by native corruption finding')
+    evidence = {kind: {key:sha(canonical_bytes(value)) for key,value in state[kind].items()}
+        for kind in ('intents', 'resolved')}
+    fixed = {'contract_version':'ScheduledIntegrityExecution/1.0', 'invocation':home.name,
+        'original_request_sha256':request_digest,
+        'original_binding_sha256':worker._digest(home/'binding.json'),
+        'execution_binding':binding, 'checker_sha256':checker,
+        'compatibility':'exact repository/kit/native checker and named scrub dependency modules; validated operational selections'}
+    if path.is_symlink():
+        raise OSError('redirected integrity execution record')
+    if path.exists():
+        retained = document(path)
+        if any(retained.get(k) != v for k,v in fixed.items()):
+            raise OSError('integrity execution continuation binding differs')
+        for kind in ('intents', 'resolved'):
+            if any(evidence[kind].get(k) != v for k,v in retained['native_evidence'][kind].items()):
+                raise OSError('integrity execution native evidence differs')
+    else:
+        if expected_digest is None:
+            raise OSError('integrity execution adoption requires explicit original request digest')
+        record = {**fixed, 'native_evidence':evidence}
+        record['generated_object'] = generated_object(kind='scheduled-integrity-execution',
+            schema_name='scheduled-integrity-execution', subject='lattice:integrity:' + home.name,
+            sources=[{'ref':str(original), 'revision':None, 'sha256':request_digest},
+                {'ref':str(home/'binding.json'), 'revision':None, 'sha256':fixed['original_binding_sha256']}])
+        atomic(path, record)
+    return path
+
+
+def run(config, *, lease_fds=(), adopt_invocation=None, expected_request_sha256=None):
+    if (adopt_invocation is None) != (expected_request_sha256 is None):
+        raise ValueError('integrity adoption requires invocation and expected original request digest')
+    if expected_request_sha256 is not None:
+        exact_id(expected_request_sha256)
     budget = validate(config.get('integrity'), config.get('backend', {}))
     if budget is None:
+        if adopt_invocation is not None:
+            raise ValueError('integrity adoption requires a configured opportunity')
         return status(config)
     started, epoch = time.monotonic(), time.time()
     attempt_id = uuid.uuid4().hex
@@ -247,6 +348,11 @@ def run(config, *, lease_fds=()):
                         # entering the scrubber. Absence/unreadability proves nothing.
                         resume = False
                         pre_native_previous = {**previous, 'binding_sha256': sha(canonical_bytes(request['binding']))}
+            if adopt_invocation is not None:
+                if not resume or adopt_invocation != invocation:
+                    raise OSError('integrity adoption requires exact unfinished invocation')
+                if worker._digest(home/'request.json') != expected_request_sha256:
+                    raise OSError('integrity adoption original request digest differs')
             if not resume and pre_native_previous is None:
                 invocation = 'integrity-' + uuid.uuid4().hex
                 home = control / invocation
@@ -274,9 +380,15 @@ def run(config, *, lease_fds=()):
             backend.pop('baseline')  # Scrub has no selected checkpoint dependency.
             binding = {'configuration': config, 'backend': backend, 'code': worker._code(),
                        'python': {'executable': sys.executable, 'version': sys.version}}
-            if resume and request['binding'] != binding:
-                raise OSError('unfinished integrity binding changed; use retained compatible runtime/configuration')
             binding_digest = sha(canonical_bytes(binding))
+            execution_adoption = resume and (adopt_invocation is not None or
+                (home/('execution-' + binding_digest + '.json')).exists())
+            if execution_adoption:
+                _execution_compatible(request['binding'], binding)
+                if not descriptors or not config['volume_reservation_required']:
+                    raise ValueError('integrity adoption requires live reservation enforcement')
+            elif resume and request['binding'] != binding:
+                raise OSError('unfinished integrity binding changed; use retained compatible runtime/configuration or explicit execution adoption')
             if pre_native_previous is not None and pre_native_previous.get('binding_sha256') != binding_digest:
                 invocation = 'integrity-' + uuid.uuid4().hex
                 home, home_ready = control / invocation, False
@@ -302,7 +414,15 @@ def run(config, *, lease_fds=()):
                 with repo.operation(lease), closing(Checkpoints(repo, catalog_bytes=budget['catalog_bytes'],
                         scrub_metadata_records=budget['metadata_records'])) as store:
                     scrub = Scrubber(store)
-                    state = scrub_state(store)
+                    if execution_adoption:
+                        with repo.locked():
+                            state = scrub_state(store)
+                            execution = _adopt_execution(home, request, binding, state, repo,
+                                expected_digest=expected_request_sha256)
+                        observe(execution_record=str(execution),
+                            original_request_sha256=worker._digest(home/'request.json'))
+                    else:
+                        state = scrub_state(store)
                     if request['before_intents'] is None:
                         request['before_intents'] = sorted(state['intents'])
                         # Existing unresolved checks must also be recovered. Their
