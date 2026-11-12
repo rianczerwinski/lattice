@@ -364,7 +364,7 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         from .payload_retirement import RetirementLoop
-        retirement = RetirementLoop(config.data_root, store.publication_owners, held=Maintenance(store).held)
+        retirement = RetirementLoop(config.data_root, store.publication_owners, held=Maintenance(store).held, configuration=config.retirement_configuration)
         _app.state.payload_retirement = retirement
         try:
             if await asyncio.to_thread(Maintenance(store).held):

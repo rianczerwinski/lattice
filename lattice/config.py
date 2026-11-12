@@ -53,6 +53,8 @@ class LatticeConfig:
     public_url: str | None = None
     frame_origins: tuple[str, ...] = ()
     runtime_id: str = "source"
+    # Explicit operator configuration; None retains installed source guards.
+    retirement_configuration: Path | None = None
     # Provider wall-clock execution is independent of renewable ownership.
     provider_execution_seconds: float = 900.0
 

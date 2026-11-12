@@ -56,14 +56,14 @@ def installed(home, request):
     worker._atomic(runtime/'scheduled-backup.json', receipt)
 
 
-def lifecycle(home, owners):
+def lifecycle(home, owners, configuration=None):
     """Execute the actual server lifespan body without opening a service/DB."""
     tree = ast.parse(Path(scheduling.__file__).with_name('server.py').read_text())
     create = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name=='create_app')
     body = next(n for n in create.body if isinstance(n, ast.AsyncFunctionDef) and n.name=='lifespan')
     async def nothing(): pass
     namespace = {'__package__':'lattice', 'asynccontextmanager':asynccontextmanager, 'FastAPI':object,
-        'asyncio':asyncio, 'config':SimpleNamespace(data_root=home/'missing-original-source'),
+        'asyncio':asyncio, 'config':SimpleNamespace(data_root=home/'missing-original-source', retirement_configuration=configuration),
         'store':SimpleNamespace(publication_owners=owners), 'recovery':{},
         'Maintenance':lambda store:SimpleNamespace(held=lambda:False), 'reconcile_runtime':nothing,
         'supervisor':SimpleNamespace(_ensure_recovery_worker=lambda:None, dispatch_pending=nothing, stop=nothing),
@@ -205,7 +205,7 @@ def test_shutdown_does_not_wait_for_unit_and_keeps_actual_ownership(sandbox, mon
         assert release.wait(10)
         settled.set()
         return {'state':'idle'}
-    monkeypatch.setattr(scheduling,'installed_configuration',lambda _: {})
+    monkeypatch.setattr(scheduling,'installed_configuration',lambda _, configuration=None: {})
     monkeypatch.setattr(scheduling,'advance',slow)
     async def run():
         owners=PublicationOwners(); loop=scheduling.RetirementLoop(sandbox,owners)
@@ -253,6 +253,35 @@ def test_changed_success_authority_refuses_disposal(sandbox, monkeypatch):
     monkeypatch.setattr(payload.PayloadScratch,'retire',lambda *a,**kw:pytest.fail('invalid authority retired payload'))
     result=scheduling.advance(config_for(sandbox,request))
     assert result['state']=='failed' and 'successful worker receipt differs' in result['progress']['error']
+
+
+def test_explicit_configuration_refuses_foreign_source(sandbox, monkeypatch):
+    request, job, root=prepared(sandbox)
+    config=config_for(sandbox,request)
+    path=sandbox/'operator.json';worker._atomic(path,config)
+    from lattice import scheduled_settings
+    monkeypatch.setattr(scheduled_settings,'resolve',lambda **kw:pytest.fail('private configuration read installed settings'))
+    assert scheduling.installed_configuration(Path(request['source']),path)==config
+    with pytest.raises(ValueError,match='source differs'):
+        scheduling.installed_configuration(sandbox/'foreign-source',path)
+
+
+def test_service_lifespan_routes_explicit_retirement_configuration(sandbox, monkeypatch):
+    request, job, root=prepared(sandbox)
+    config=config_for(sandbox,request)
+    path=sandbox/'operator.json';worker._atomic(path,config)
+    from lattice import scheduled_settings
+    monkeypatch.setattr(scheduled_settings,'resolve',lambda **kw:pytest.fail('private lifecycle read installed settings'))
+    observed=[];entered=threading.Event()
+    def advance(value,after):
+        observed.append(value);entered.set();return {'state':'idle'}
+    monkeypatch.setattr(scheduling,'advance',advance)
+    async def run():
+        owners=PublicationOwners();app=SimpleNamespace(state=SimpleNamespace())
+        async with lifecycle(sandbox,owners,path)(app):
+            assert await asyncio.to_thread(entered.wait,5), app.state.payload_retirement.status
+        assert observed==[config]
+    asyncio.run(run())
 
 
 if __name__=='__main__':

@@ -28,7 +28,13 @@ IDLE_SECONDS = 30
 ERROR_SECONDS = 60
 
 
-def installed_configuration(data_root):
+def installed_configuration(data_root, configuration=None):
+    if configuration is not None:
+        from .backup_operator import configuration as load
+        _, operator = load(configuration)
+        if Path(operator['source']).resolve() != Path(data_root).resolve():
+            raise ValueError('retirement configuration source differs from service root')
+        return operator
     from .scheduled_settings import resolve
     runtime = Path(sys.prefix).parent
     if not (runtime / 'scheduled-backup.json').exists() and not (runtime / 'runtime.json').exists():
@@ -111,8 +117,9 @@ def advance(config, after=''):
 
 class RetirementLoop:
     """Service lifecycle adapter; publication owners track actual thread exit."""
-    def __init__(self, data_root, owners, *, held=None):
+    def __init__(self, data_root, owners, *, held=None, configuration=None):
         self.data_root, self.owners = data_root, owners
+        self.configuration = configuration
         self.held = held
         self.status = {'state': 'starting'}
         self.task = None
@@ -142,7 +149,7 @@ class RetirementLoop:
         while True:
             try:
                 if config is None:
-                    config = await asyncio.to_thread(installed_configuration, self.data_root)
+                    config = await asyncio.to_thread(installed_configuration, self.data_root, self.configuration)
                 if config is None:
                     self.status = {'state': 'disabled'}
                 else:
