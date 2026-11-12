@@ -116,7 +116,8 @@ def _admitted_values(connection, table, column, limits, where=""):
 
 def iter_referenced_blob_digests(connection: sqlite3.Connection, blobs: Path, *,
                                  limits: InventoryLimits = DEFAULT_LIMITS,
-                                 spool_directory: Path | None = None, blob_resolver=None) -> Iterator[str]:
+                                 spool_directory: Path | None = None, blob_resolver=None,
+                                 index_path: Path | None = None) -> Iterator[str]:
     """Bounded deduplicated closure from a caller-owned sealed SQLite connection.
 
     Only recognized structured roots are interpreted. Exhaust before relying on
@@ -125,7 +126,7 @@ def iter_referenced_blob_digests(connection: sqlite3.Connection, blobs: Path, *,
     def present(table):
         return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
-    with SnapshotIndex(directory=spool_directory, limits=limits) as index:
+    with SnapshotIndex(directory=spool_directory, limits=limits, work_path=index_path) as index:
         db = index.connection
         db.execute("CREATE TABLE refs(digest TEXT PRIMARY KEY, structured INTEGER DEFAULT 0, native INTEGER DEFAULT 0)")
         def add(digest, structured=0, native=0):

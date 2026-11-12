@@ -399,7 +399,7 @@ class SnapshotIndex:
     No source data is modified, and no spool state is admitted as backup data.
     """
 
-    def __init__(self, *, directory: Path | None = None, limits: InventoryLimits = DEFAULT_LIMITS):
+    def __init__(self, *, directory: Path | None = None, limits: InventoryLimits = DEFAULT_LIMITS, work_path: Path | None = None):
         self.limits = limits
         if job := current_resources():
             # Even nested legacy callers with no explicit directory use the
@@ -408,9 +408,33 @@ class SnapshotIndex:
             if directory is None:
                 raise ValueError('snapshot resource context needs a spool directory')
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._temporary = tempfile.TemporaryDirectory(prefix="lattice-snapshot-index-", dir=directory)
+        # Explicit paths let an accounting caller commit the exact SQLite
+        # family before allocation. Such spools are retained on close; they are
+        # work state, never reusable completion or membership authority.
+        self._temporary = None
+        if work_path is None:
+            self._temporary = tempfile.TemporaryDirectory(prefix="lattice-snapshot-index-", dir=directory)
+            work_path = Path(self._temporary.name) / "work.sqlite3"
+        else:
+            work_path = Path(work_path)
+            if not work_path.is_absolute() or work_path.is_symlink() or any(p.is_symlink() for p in work_path.parents):
+                raise ValueError('explicit snapshot spool must be an absolute non-symlink path')
+            if directory is None or work_path.parent != Path(directory):
+                raise ValueError('explicit snapshot spool outside job directory')
+            if any(member.exists() or member.is_symlink() for member in (Path(str(work_path)+suffix) for suffix in ('', '-journal', '-wal', '-shm'))):
+                raise ValueError('explicit snapshot spool family already exists')
+            work_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Audit/observer checks precede even an extension's first open.
+            from .backup_allocation import current
+            if observer := current():
+                for suffix in ('', '-journal', '-wal', '-shm'):
+                    observer.watch(Path(str(work_path)+suffix))
+            # Preserve exclusive creation even if two callers select the same
+            # explicit path. Failure retains the admitted empty file.
+            descriptor = os.open(work_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            os.close(descriptor)
         try:
-            self.connection = job_connect(Path(self._temporary.name) / "work.sqlite3", spool=True)
+            self.connection = job_connect(work_path, spool=True)
             self.connection.execute("PRAGMA cache_size=-2048")
             self.connection.execute("PRAGMA temp_store=FILE")
             self.connection.execute("PRAGMA temp.cache_size=-2048")
@@ -438,7 +462,8 @@ class SnapshotIndex:
     def close(self) -> None:
         if hasattr(self, "connection"):
             self.connection.close()
-        self._temporary.cleanup()
+        if self._temporary is not None:
+            self._temporary.cleanup()
 
     def walk(self, root: Path, *, ordered: bool = False) -> Iterator[tuple[str, str]]:
         """Yield relative (path, directory/file) with no recursive Python walk.
