@@ -345,3 +345,157 @@ def test_real_client_handover_and_fresh_operator_recovery(lattice_env, monkeypat
         assert [value['action'] for value in requests] == ['drain', 'freeze', 'release']
         assert client.maintenance_status()['phase'] == 'serving'
         assert install.read_maintenance_record()['admission']['pending_request'] is None
+
+
+# Serving rows describe historical publication; fresh installer holds must bind
+# the actual local database without adopting an incompatible active hold.
+def seed_identity_history(client, monkeypatch, *, phase="serving", changed="device"):
+    import lattice.maintenance as maintenance
+
+    current = client.maintenance_status()["identity"]
+    historical = dict(current)
+    fields = ("root_device", "database_device") if changed == "device" else ("database_inode",)
+    for field in fields:
+        historical[field] += 1
+    with monkeypatch.context() as simulated_volume:
+        simulated_volume.setattr(maintenance, "identity", lambda _store, _conn: historical)
+        for action in ("drain", "freeze", "release"):
+            status = client.maintenance_status()
+            result = client.maintenance.transition(MaintenanceTransitionV1(
+                action=action, identity=historical, expected_event_id=status["event_id"],
+                maintenance_id="historical-install", owner="historical-installer", reason="fixture publication"))
+            if result["phase"] == phase:
+                break
+        if phase == "serving":
+            client.maintenance.finish_recovery(result["event_id"])
+    return current, historical
+
+
+@pytest.fixture
+def serving_boundary(lattice_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(install, "DEFAULT_DATA_ROOT", lattice_env["config"].data_root)
+    monkeypatch.setattr(install, "installed_runtime_version", lambda _target: "0.3.1")
+    return (lattice_env, LocalClient(lattice_env["store"]),
+            install.PublicationState(None, None, None, None, None, False, False), tmp_path / "candidate")
+
+
+def maintenance_history_bytes(store):
+    with store._connect() as conn:
+        return [tuple(row) for row in conn.execute(
+            "SELECT event_id,payload_json,payload_sha256 FROM events WHERE event_type='maintenance.state' ORDER BY seq")]
+
+
+@pytest.mark.parametrize("changed", ["device", "database_inode"])
+def test_serving_identity_fresh_hold_uses_current_target_preserves_history(serving_boundary, monkeypatch, changed):
+    env, client, prior, target = serving_boundary
+    current, historical = seed_identity_history(client, monkeypatch, changed=changed)
+    before = maintenance_history_bytes(env["store"])
+    status = client.maintenance_status()
+    assert status["phase"] == "serving" and status["identity_matches"] is False
+    assert status["identity"] == current and status["hold_identity"] == historical
+    control = install.AdmissionHandover.prepare(client, prior=prior, snapshot=None, target=target)
+    assert control.control["identity"] == current
+    assert control.control["initial_event_id"] == status["event_id"]
+    # Fresh operator reconstruction must preserve the same exception pre-drain.
+    frozen = reopen(client).drain_and_freeze()
+    assert frozen["identity"] == current and frozen["identity_matches"] is True
+    assert [r["action"] for r in client.requests] == ["drain", "freeze"]
+    assert client.requests[0]["expected_event_id"] == status["event_id"]
+    assert maintenance_history_bytes(env["store"])[:len(before)] == before
+    assert reopen(client).transition("release")["phase"] == "serving"
+
+
+@pytest.mark.parametrize("wrong", ["endpoint", "database"])
+def test_serving_identity_wrong_current_target_refuses_before_intent(serving_boundary, monkeypatch, tmp_path, wrong):
+    from lattice import LatticeConfig, LatticeStore
+
+    env, client, prior, target = serving_boundary
+    seed_identity_history(client, monkeypatch)
+    other = LatticeStore(LatticeConfig(data_root=tmp_path / "other", axisvi_root=None))
+    if wrong == "endpoint":
+        client = LocalClient(other)
+    else:
+        # Correct endpoint but installer bound to a different actual database.
+        monkeypatch.setattr(install, "DEFAULT_DATA_ROOT", other.config.data_root)
+    before = maintenance_history_bytes(env["store"])
+    with pytest.raises(install.MaintenanceRecoveryRefused, match="endpoint does not describe"):
+        install.AdmissionHandover.prepare(client, prior=prior, snapshot=None, target=target)
+    assert not install.maintenance_record_path().exists()
+    assert client.requests == [] and maintenance_history_bytes(env["store"]) == before
+
+
+@pytest.mark.parametrize("phase", ["draining", "frozen", "recovering"])
+def test_serving_identity_incompatible_existing_hold_refuses(serving_boundary, monkeypatch, phase):
+    env, client, prior, target = serving_boundary
+    seed_identity_history(client, monkeypatch, phase=phase)
+    before = maintenance_history_bytes(env["store"])
+    assert client.maintenance_status()["identity_matches"] is False
+    with pytest.raises(install.MaintenanceRecoveryRefused, match="already held"):
+        install.AdmissionHandover.prepare(client, prior=prior, snapshot=None, target=target)
+    assert not install.maintenance_record_path().exists()
+    assert client.requests == [] and maintenance_history_bytes(env["store"]) == before
+
+
+@pytest.mark.parametrize("timing", ["before-status", "at-dispatch"])
+def test_serving_identity_event_race_cannot_acquire_stale_hold(serving_boundary, monkeypatch, timing):
+    from lattice.store import LatticeConflict
+
+    env, client, prior, target = serving_boundary
+    seed_identity_history(client, monkeypatch)
+    control = install.AdmissionHandover.prepare(client, prior=prior, snapshot=None, target=target)
+    def competing_publication():
+        identity = client.maintenance_status()["identity"]
+        for action in ("drain", "freeze", "release"):
+            result = client.maintenance.transition(MaintenanceTransitionV1(
+                action=action, identity=identity, expected_event_id=client.maintenance_status()["event_id"],
+                maintenance_id="competing", owner="other", reason="fixture concurrent publication"))
+        client.maintenance.finish_recovery(result["event_id"])
+        return maintenance_history_bytes(env["store"])
+    if timing == "before-status":
+        before = competing_publication()
+        with pytest.raises(install.MaintenanceRecoveryRefused, match="revision changed"):
+            control.transition("drain")
+        assert client.requests == [] and maintenance_history_bytes(env["store"]) == before
+    else:
+        original = client.maintenance_transition
+        competed = []
+        def race(value):
+            competed.extend(competing_publication())
+            return original(value)
+        monkeypatch.setattr(client, "maintenance_transition", race)
+        with pytest.raises(LatticeConflict, match="revision changed"):
+            control.transition("drain")
+        assert maintenance_history_bytes(env["store"]) == competed
+        retained = install.read_maintenance_record()["admission"]["pending_request"]
+        assert retained["expected_event_id"] == control.control["initial_event_id"]
+    assert client.maintenance_status()["phase"] == "serving"
+    assert client.maintenance_status()["owner"] == "other"
+
+
+@pytest.mark.parametrize("phase", ["draining", "frozen", "recovering", "serving"])
+def test_serving_identity_existing_owned_hold_cannot_skip_adoption(serving_boundary, monkeypatch, phase):
+    import lattice.maintenance as maintenance
+
+    env, client, prior, target = serving_boundary
+    control = install.AdmissionHandover.prepare(client, prior=prior, snapshot=None, target=target)
+    control.transition("drain")
+    if phase != "draining":
+        control.transition("freeze")
+    if phase in ("recovering", "serving"):
+        result = client.maintenance.transition(MaintenanceTransitionV1(
+            action="release", identity=control.control["identity"], expected_event_id=client.maintenance_status()["event_id"],
+            maintenance_id=control.control["maintenance_id"], owner=control.control["owner"], reason="fixture release"))
+        if phase == "serving":
+            client.maintenance.finish_recovery(result["event_id"])
+    # Simulate stale historical identity even though a broken endpoint claims
+    # the current target still matches our record. This isolates the held-state
+    # identity_matches gate from the separate target equality protection.
+    status = client.maintenance_status()
+    status["hold_identity"] = {**status["identity"], "database_device": status["identity"]["database_device"] + 1}
+    status["identity_matches"] = False
+    monkeypatch.setattr(client, "maintenance_status", lambda: status)
+    before = maintenance_history_bytes(env["store"])
+    requests = len(client.requests)
+    with pytest.raises(install.MaintenanceRecoveryRefused, match="target changed"):
+        reopen(client).transition("release")
+    assert len(client.requests) == requests and maintenance_history_bytes(env["store"]) == before

@@ -2066,7 +2066,10 @@ class AdmissionHandover:
         if read_maintenance_record() is not None:
             raise MaintenanceRecoveryRefused("resolve the retained maintenance record before preparing another hold")
         status = client.maintenance_status()
-        if status.get("phase") != "serving" or status.get("identity_matches") is not True:
+        # Serving history may name a prior device or copied-image identity.
+        # A fresh hold binds the independently checked current target below;
+        # expected_event_id still excludes a concurrent maintenance successor.
+        if status.get("phase") != "serving":
             raise MaintenanceRecoveryRefused("maintenance is already held or its target identity changed")
         identity = status["identity"]
         root = DEFAULT_DATA_ROOT.resolve(strict=True)
@@ -2089,7 +2092,10 @@ class AdmissionHandover:
 
     def status(self) -> dict:
         status = self.client.maintenance_status()
-        if status.get("identity_matches") is not True or status.get("identity") != self.control["identity"]:
+        preparing = (self.control["phase"] == "prepared" and status.get("phase") == "serving"
+                     and status.get("event_id") == self.control["initial_event_id"])
+        if (status.get("identity") != self.control["identity"]
+                or (status.get("identity_matches") is not True and not preparing)):
             raise MaintenanceRecoveryRefused("maintenance target changed; retained hold requires inspection")
         if status["phase"] == "serving":
             # Either the prepared drain never landed, or this exact hold was
