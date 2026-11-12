@@ -22,6 +22,7 @@ def rig(tmp_path, monkeypatch):
     repo.control=tmp_path/'control';repo.control.mkdir()
     repo.path=tmp_path/'repository';repo.path.mkdir()
     repo.repository_id='a'*64
+    repo.binary=Path(__file__)  # Identity of this fixture's substituted native transport.
     repo.limits=sr.RepositoryLimits(batch_files=2,min_free_bytes=1)
     repo._operation=repo._lock=None;repo.fault=repo.cancel=None
     repo.commands=repo.command_seconds=0
