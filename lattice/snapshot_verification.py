@@ -1036,7 +1036,7 @@ def verified_repository_baseline(store, snapshot, *, limits: ValidationLimits = 
     # The catalog is a rebuildable cache. Compare each cached ancestor/root to
     # its exact native bytes before using its qualification or receipt epochs.
     inputs = {'checkpoint': body, 'checkpoint_sha256': digest(canonical_bytes(body)), 'native_snapshot': snapshot, 'recovery': recovery}
-    with VerifierWorkspace(store.repo, __file__, inputs, limits.spool_bytes) as work, \
+    with VerifierWorkspace(store.repo, __file__, inputs, limits.spool_bytes, recovery=recovery) as work, \
             observed_catalog(store.db), closing(work.database()) as seen:
         seen.executescript('PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;')
         seen.execute('PRAGMA max_page_count='+str(max(1,limits.spool_bytes//4096)))

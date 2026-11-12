@@ -14,6 +14,7 @@ import pytest
 from lattice.canonical import canonical_bytes, strict_json_loads
 from lattice.payload_scratch import PayloadScratch
 from lattice.repository_verification import verify_namespace
+from lattice.repository_operation import operation
 from lattice.snapshot_index import JobResources, SnapshotCancelled, SnapshotResourceRefusal, job_connect
 from lattice.snapshot_repository import Repository, RepositoryLimits, atomic, sha
 from lattice.snapshot_verification import verified_repository_baseline
@@ -54,11 +55,13 @@ class MetadataRepository:
         home = self.control / ('native-' + uuid.uuid4().hex)
         home.mkdir()
         path = home / 'stdout'
-        scratch = self.payload_scratch
-        assert scratch.claim(path, 'dump')
+        scratch = getattr(self, 'payload_scratch', None)
+        if scratch is not None:
+            assert scratch.claim(path, 'dump')
         path.write_bytes(raw)
-        scratch.created(path)
-        scratch.ready(path)
+        if scratch is not None:
+            scratch.created(path)
+            scratch.ready(path)
         return path
 
 
@@ -132,7 +135,8 @@ def test_success_retains_complete_independent_membership_and_legacy(planted):
 
 
 @pytest.mark.parametrize('wrong', ['missing', 'extra', 'native'])
-def test_failure_never_authorizes_and_preserves_workspace(planted, wrong):
+@pytest.mark.parametrize('recovery', [False, True])
+def test_failure_never_authorizes_and_preserves_workspace(planted, wrong, recovery):
     p = planted
     expected = dict(p.expected)
     if wrong == 'missing':
@@ -142,13 +146,16 @@ def test_failure_never_authorizes_and_preserves_workspace(planted, wrong):
     else:
         p.body['batches'][0]['snapshot'] = 'd' * 64
     with pytest.raises(OSError, match='independent expected membership|batch dependency missing'):
-        verify_namespace(p.store, p.body, expected=expected)
+        verify_namespace(p.store, p.body, expected=expected, recovery=recovery)
     assert not p.retired
     homes = list(p.store.repo.control.glob('verification-*/failure.json'))
     assert len(homes) == 1
     assert list(p.store.repo.control.glob('readback-*/seen.sqlite3'))
-    with closing(sqlite3.connect(p.store.repo.control/'payload-scratch.sqlite3')) as db:
-        assert db.execute('SELECT count(*) FROM scopes WHERE authority IS NOT NULL').fetchone()[0] == 0
+    if recovery:
+        assert not (p.store.repo.control/'payload-scratch.sqlite3').exists()
+    else:
+        with closing(sqlite3.connect(p.store.repo.control/'payload-scratch.sqlite3')) as db:
+            assert db.execute('SELECT count(*) FROM scopes WHERE authority IS NOT NULL').fetchone()[0] == 0
 
 
 def test_baseline_keeps_both_checks_exact_inputs_and_dumps(planted):
@@ -167,11 +174,12 @@ def test_baseline_keeps_both_checks_exact_inputs_and_dumps(planted):
     assert any(r.get('row') == [NATIVE, p.body['batches'][0]['intent_sha256'], 100.0] for r in rows)
 
 
-def test_forged_native_bytes_still_refuse(planted):
+@pytest.mark.parametrize('recovery', [False, True])
+def test_forged_native_bytes_still_refuse(planted, recovery):
     p = planted
     p.store.repo.documents[p.root, 'checkpoint.json'] = canonical_bytes({**p.body, 'namespace': None})
     with pytest.raises(OSError, match='cached root differs from exact native'):
-        verified_repository_baseline(p.store, p.root)
+        verified_repository_baseline(p.store, p.root, recovery=recovery)
     assert not p.retired
     assert list(p.store.repo.control.glob('native-*/stdout'))
 
@@ -321,7 +329,8 @@ def test_preclassification_precedes_workspace_allocation(planted, monkeypatch):
     assert len(observed) == 1
 
 
-def test_workspace_database_is_registered_and_polled_during_sql(planted):
+@pytest.mark.parametrize('recovery', [False, True])
+def test_workspace_database_is_registered_and_polled_during_sql(planted, recovery):
     state = {'progress': 0}
     job = JobResources(max_spool_bytes=8*1024*1024, cancel=lambda: state['progress'] >= 4)
     original = job.progress
@@ -332,7 +341,112 @@ def test_workspace_database_is_registered_and_polled_during_sql(planted):
     inputs = {'checkpoint': planted.body, 'checkpoint_sha256': sha(canonical_bytes(planted.body))}
     import lattice.repository_verification as module
     with job.activate(), pytest.raises(SnapshotCancelled):
-        with VerifierWorkspace(planted.store.repo, module.__file__, inputs, job.max_spool_bytes) as work, closing(work.database()) as db:
+        with VerifierWorkspace(planted.store.repo, module.__file__, inputs, job.max_spool_bytes, recovery=recovery) as work, closing(work.database()) as db:
             assert all(Path(str(work.path/'seen.sqlite3')+suffix) in job.paths for suffix in ('','-journal','-wal','-shm'))
             db.execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000000) SELECT sum(i) FROM n').fetchone()
     assert state['progress'] >= 4 and not planted.retired
+
+
+@pytest.mark.parametrize('baseline', [False, True])
+def test_recovery_beside_mutation_owner_retains_evidence(planted, monkeypatch, baseline):
+    p, repo = planted, planted.store.repo
+    # A separate open description owns the actual repository inode. The reader
+    # holds its real control catalog lock, as restore does, without that lease.
+    owner = SimpleNamespace(path=repo.path, _operation=None, _lock=None)
+    ambient = object()
+    repo.payload_scratch = ambient
+    original_dump = repo.dump
+    allocations = []
+    original_mkdir = Path.mkdir
+    def mkdir(path, *args, **kwargs):
+        if path.parent == repo.control and path.name.startswith('readback-'):
+            token = path.name.removeprefix('readback-')
+            home = repo.control/('verification-'+token)
+            request = strict_json_loads((home/'request.json').read_bytes())
+            classification = strict_json_loads((home/'classification.json').read_bytes())
+            assert request['workspace_mode'] == classification['class'] == 'retained-recovery'
+            assert request['inputs']['recovery'] is True
+            assert request['lifecycle'] == 'retained recovery evidence; no retirement authority'
+            allocations.append(path)
+        return original_mkdir(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'mkdir', mkdir)
+    def forbidden_scratch(*args, **kwargs):
+        pytest.fail('recovery constructed disposal scope')
+    import lattice.verifier_workspace as workspace
+    monkeypatch.setattr(workspace, 'PayloadScratch', forbidden_scratch)
+    with Repository.operation(owner) as lease:
+        descriptor = os.fstat(lease.fd)
+        with Repository.locked(repo):
+            catalog_fd = repo._lock
+            assert repo._operation is None
+            if baseline:
+                assert verified_repository_baseline(p.store, p.root, recovery=True) == p.body
+            else:
+                result = verify_namespace(p.store, p.body, expected=p.expected, recovery=True)
+                assert result['external_membership_compared'] and result['file_count'] == 2
+            assert repo._lock == catalog_fd and repo._operation is None
+            assert repo.payload_scratch is ambient and repo.dump == original_dump
+            # Exact retained operations cannot enter ordinary disposal, even
+            # while the mutation lease is unavailable and catalog is locked.
+            for path in allocations:
+                home = repo.control/('verification-'+path.name.removeprefix('readback-'))
+                with pytest.raises(OSError, match='retained recovery.*cannot be retired'):
+                    retire_verifier_workspace(repo, home)
+        with pytest.raises(BlockingIOError), operation(repo.path):
+            pytest.fail('ordinary contender acquired the capture inode')
+        with pytest.raises(BlockingIOError):
+            verify_namespace(p.store, p.body, expected=p.expected)
+        assert lease.validate(repo.path) == lease.fd
+        assert (os.fstat(lease.fd).st_dev, os.fstat(lease.fd).st_ino) == (descriptor.st_dev, descriptor.st_ino)
+    assert len(allocations) == (2 if baseline else 1)
+    assert not p.retired and not (repo.control/'payload-scratch.sqlite3').exists()
+    assert repo.payload_scratch is ambient and repo.dump == original_dump
+    for path in allocations:
+        home = repo.control/('verification-'+path.name.removeprefix('readback-'))
+        record = strict_json_loads((home/'conclusion.json').read_bytes())
+        assert record['outcome'] == 'success' and record['native_anchor'] is not None
+        assert record['membership']['sha256'] == sha((home/'membership.jsonl.gz').read_bytes())
+        assert record['native_inputs']['sha256'] == sha((home/'native-inputs.jsonl').read_bytes())
+        assert record['resources']['peak_charged_bytes'] > 0
+        assert record['hard_total_job_cap'] is False
+        assert strict_json_loads((home/'retirement.json').read_bytes())['state'] == 'retained'
+        assert (path/'seen.sqlite3').is_file() and evidence(home)
+    if baseline:
+        native_outputs = list(repo.control.glob('native-*/stdout'))
+        assert len(native_outputs) == 3
+        assert {strict_json_loads((repo.control/('verification-'+path.name.removeprefix('readback-'))/'conclusion.json').read_bytes())['binding']['verifier']['path'] for path in allocations} == {'repository_verification.py', 'snapshot_verification.py'}
+
+
+@pytest.mark.parametrize('wrong', ['namespace', 'native', 'cancel'])
+def test_recovery_failure_under_real_locks_restores_ambient(planted, wrong):
+    p, repo = planted, planted.store.repo
+    owner = SimpleNamespace(path=repo.path, _operation=None, _lock=None)
+    ambient = object()
+    repo.payload_scratch = ambient
+    original_dump = repo.dump
+    expected = dict(p.expected)
+    if wrong == 'namespace':
+        expected.pop('keep')
+    elif wrong == 'native':
+        repo.documents[p.root, 'checkpoint.json'] = canonical_bytes({**p.body, 'namespace': None})
+    else:
+        repo.cancel = lambda: True
+    with Repository.operation(owner) as lease, Repository.locked(repo):
+        error = SnapshotCancelled if wrong == 'cancel' else OSError
+        message = {'namespace': 'independent expected membership', 'native': 'cached root differs from exact native', 'cancel': 'streaming cancelled'}[wrong]
+        with pytest.raises(error, match=message):
+            if wrong == 'native':
+                verified_repository_baseline(p.store, p.root, recovery=True)
+            else:
+                verify_namespace(p.store, p.body, expected=expected, recovery=True)
+        assert repo._operation is None and lease.validate(repo.path) == lease.fd
+        assert repo.payload_scratch is ambient and repo.dump == original_dump
+    assert not p.retired and not (repo.control/'payload-scratch.sqlite3').exists()
+    failures = list(repo.control.glob('verification-*/failure.json'))
+    assert len(failures) == 1
+    with pytest.raises(OSError, match='retained recovery.*cannot be retired'):
+        retire_verifier_workspace(repo, failures[0].parent)
+    assert list(repo.control.glob('readback-*/seen.sqlite3'))
+    assert not list(repo.control.glob('verification-*/conclusion.json'))
+    if wrong == 'native':
+        assert list(repo.control.glob('native-*/stdout'))

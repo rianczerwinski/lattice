@@ -1,8 +1,9 @@
-"""Recomputable repository verifier work, with retained independent evidence.
+"""Repository verifier work, with retained independent evidence.
 
 The payload catalog already owns fresh readback directories and native dumps.
 Only this verifier's synchronized conclusion authorizes their retirement; an
 interrupted or failed attempt never does. This is not whole-import success.
+Recovery work is retained unconditionally and has no payload disposal authority.
 """
 from contextlib import ExitStack, contextmanager
 import base64
@@ -92,7 +93,11 @@ def retire_verifier_workspace(repo, home, *, max_seconds=10):
     for name in ('request.json', 'conclusion.json', 'membership.jsonl.gz', 'native-inputs.jsonl'):
         if (home/name).is_symlink():
             raise OSError('redirected verifier evidence')
-    request, record = document(home/'request.json'), document(home/'conclusion.json')
+    request = document(home/'request.json')
+    if (request.get('workspace_mode') == 'retained-recovery'
+            or request.get('inputs', {}).get('recovery') is True):
+        raise OSError('retained recovery verifier workspace cannot be retired')
+    record = document(home/'conclusion.json')
     if (record.get('contract_version') != 'LatticeVerifierConclusion/1.0'
             or record.get('binding') != request or record.get('outcome') != 'success'
             or request['repository_id'] != repo.repository_id
@@ -134,10 +139,11 @@ def closing_scratch(repo, token, binding):
 
 
 class VerifierWorkspace:
-    def __init__(self, repo, verifier, inputs, max_bytes):
+    def __init__(self, repo, verifier, inputs, max_bytes, *, recovery=False):
         from .snapshot_repository import identity, sha
         from . import snapshot_index, canonical, payload_scratch, snapshot_repository
         self.repo, self.verifier = repo, Path(verifier)
+        self.recovery = recovery
         self.token = uuid.uuid4().hex
         self.binding = {'contract_version': 'LatticeVerifierWorkspace/1.0',
                         'repository_id': repo.repository_id,
@@ -147,7 +153,9 @@ class VerifierWorkspace:
                         'support_sha256': {Path(module.__file__).name: identity(module.__file__)[0]
                                            for module in (canonical, payload_scratch, snapshot_repository)},
                         'native_binary_sha256': identity(repo.binary)[0],
-                        'lifecycle': 'recomputable only after synchronized complete independent conclusion',
+                        'workspace_mode': 'retained-recovery' if recovery else 'recomputable',
+                        'lifecycle': ('retained recovery evidence; no retirement authority' if recovery else
+                                      'recomputable only after synchronized complete independent conclusion'),
                         'inputs': inputs}
         self.binding['generated_object'] = object_envelope('repository-verifier-workspace', 'snapshot', sources=[
             {'ref': str(path), 'revision': None, 'sha256': identity(path)[0]}
@@ -164,25 +172,36 @@ class VerifierWorkspace:
                 job = JobResources(max_spool_bytes=self.max_bytes)
                 self.stack.enter_context(job.activate())
             self.job = job
-            # Borrow existing ownership explicitly; never acquire after a
-            # catalog lock. Ordinary installed Repository supplies operation.
-            self.stack.enter_context(self.repo.operation(getattr(self.repo, '_operation', None)))
-            self.scratch = PayloadScratch(self.repo.path, self.repo.control,
-                                          'backup-' + self.token, self.binding, self.repo._operation)
-            self.stack.callback(self.scratch.close)
-            self.stack.enter_context(observed_catalog(self.scratch.db))
+            self.scratch = None
+            if not self.recovery:
+                # Borrow existing ownership explicitly; never acquire after a
+                # catalog lock. Recovery reads need no mutation/disposal lease.
+                self.stack.enter_context(self.repo.operation(getattr(self.repo, '_operation', None)))
+                self.scratch = PayloadScratch(self.repo.path, self.repo.control,
+                                              'backup-' + self.token, self.binding, self.repo._operation)
+                self.stack.callback(self.scratch.close)
+                self.stack.enter_context(observed_catalog(self.scratch.db))
             previous = getattr(self.repo, 'payload_scratch', None)
             self.repo.payload_scratch = self.scratch
             self.stack.callback(setattr, self.repo, 'payload_scratch', previous)
             self.path = self.repo.control / ('readback-' + self.token)
-            if not self.scratch.claim(self.path, 'readback'):
+            if self.scratch is not None and not self.scratch.claim(self.path, 'readback'):
                 raise OSError('verifier workspace is pre-existing/unclassified')
             # Classification is durable before any workspace allocation.
             self.home = self.repo.control / ('verification-' + self.token)
             self.home.mkdir(mode=0o700)
             atomic(self.home / 'request.json', self.binding)
+            # The request binds retention before any readback/native contents.
+            atomic(self.home / 'classification.json', {
+                'workspace': str(self.path),
+                'class': 'retained-recovery' if self.recovery else 'recomputable-on-success',
+                'condition': ('no retirement authority' if self.recovery else
+                    'all original assertions pass; complete membership and exact native read identities synchronized before retirement authority'),
+                'failure_policy': 'retain all workspace and native outputs',
+                'regeneration': 'rerun the bound verifier against the exact checkpoint/native snapshots and independent expected input retained in membership.jsonl.gz'})
             self.path.mkdir(mode=0o700)
-            self.scratch.created(self.path)
+            if self.scratch is not None:
+                self.scratch.created(self.path)
             self.stack.enter_context(resource_file(self.home / 'native-inputs.jsonl'))
             self.native = self.stack.enter_context((self.home / 'native-inputs.jsonl').open('xb'))
             self.native_count = 0
@@ -198,11 +217,6 @@ class VerifierWorkspace:
                 return path
             self.repo.dump = dump
             self.stack.callback(setattr, self.repo, 'dump', original)
-            atomic(self.home / 'classification.json', {
-                'workspace': str(self.path), 'class': 'recomputable-on-success',
-                'condition': 'all original assertions pass; complete membership and exact native read identities synchronized before retirement authority',
-                'failure_policy': 'retain all workspace and native outputs',
-                'regeneration': 'rerun the bound verifier against the exact checkpoint/native snapshots and independent expected input retained in membership.jsonl.gz'})
             return self
         except BaseException:
             if hasattr(self, 'job'):
@@ -256,7 +270,10 @@ class VerifierWorkspace:
     def __exit__(self, kind, error, traceback):
         from .snapshot_repository import atomic, sha
         try:
-            if kind is None and hasattr(self, 'record') and self.record['native_anchor'] is not None:
+            if kind is None and self.recovery:
+                atomic(self.home / 'retirement.json', {'state': 'retained',
+                    'reason': 'recovery evidence has no retirement authority'})
+            elif kind is None and hasattr(self, 'record') and self.record['native_anchor'] is not None:
                 # Caller has closed every connection before ready/authority.
                 self.scratch.ready(self.path)
                 self.scratch.authorize({'outcome': 'success', 'binding': self.binding,

@@ -123,7 +123,7 @@ def verify_namespace(store, body, *, expected=None, recovery=False):
         raise OSError('wrong checkpoint repository')
     inputs = {'checkpoint': body, 'checkpoint_sha256': sha(canonical_bytes(body)), 'recovery': recovery,
               'external_membership_supplied': expected is not None}
-    with VerifierWorkspace(store.repo, __file__, inputs, store.catalog_bytes) as work, \
+    with VerifierWorkspace(store.repo, __file__, inputs, store.catalog_bytes, recovery=recovery) as work, \
             observed_catalog(store.db), closing(work.database()) as seen, seen:
         integrity = health(store, recovery=recovery)
         # Disk-backed sets share the existing explicit catalog bound. Native
