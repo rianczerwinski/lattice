@@ -5,6 +5,7 @@ Allocation means max(logical bytes, reported blocks), never APFS-exclusive use.
 """
 import copy
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -204,6 +205,41 @@ def test_new_owned_inode_is_charged(ledger_factory):
     before = repository_growth(ledger)
     (fixture.repository / "new").write_bytes(b"n" * 65536)
     assert repository_growth(ledger) >= before + 65536
+
+
+@pytest.mark.parametrize("baseline", [False, True])
+def test_queued_directory_retirement_preserves_charge(ledger_factory, baseline):
+    fixture = ledger_factory
+    ledger = fixture.open()
+    seal(ledger)
+    directory = fixture.control / "readback"
+    directory.mkdir()
+    replacement = fixture.control / "replacement"
+    replacement.mkdir()
+    payload = directory / "payload"
+    payload.write_bytes(b"r" * 65536)
+    before = ledger.sample()["domains"]["control"]["positive_growth_bytes"]
+    # An interrupted page leaves queued membership; retirement can finish
+    # before the next observer opens that directory. Retain its inode fence.
+    ledger.db.execute("UPDATE dirs SET scanned=0 WHERE path=?", (str(directory),))
+    row = ledger.db.execute(
+        "SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE path=?",
+        (str(directory),),
+    ).fetchone()
+    payload.unlink()
+    directory.rmdir()
+    if baseline:
+        with pytest.raises(FileNotFoundError):
+            ledger._page(row, baseline=True, deadline=time.monotonic() + 1)
+    else:
+        assert ledger._page(row, baseline=False, deadline=time.monotonic() + 1)
+    # This is positive-growth accounting: retirement never spends prior charge.
+    after = ledger.sample()["domains"]["control"]["positive_growth_bytes"]
+    assert after >= before >= 65536
+    replacement.rename(directory)
+    with pytest.raises(OSError, match="allocation directory replaced"):
+        ledger.sample()
+    directory.rmdir()
 
 
 def test_active_inode_growth_cannot_spend_retained_shrinkage(ledger_factory):

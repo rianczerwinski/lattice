@@ -262,7 +262,15 @@ class AllocationLedger:
             return True
         if not baseline:
             self._record(path,domain)
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            if baseline or name in self.roots:
+                raise
+            # Disposal may finish after this directory was queued. Keep its
+            # inode fence and all charged high waters; only finish the cursor.
+            self.db.execute('UPDATE dirs SET offset=0,skipped=0,scanned=1 WHERE path=?',(name,))
+            return True
         try:
             sig = signature(os.fstat(fd))
             if sig != (dev,ino,mtime,ctime):
