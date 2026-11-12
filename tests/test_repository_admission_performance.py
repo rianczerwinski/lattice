@@ -62,6 +62,7 @@ def repository(root, *, transport=None, batch_files=3):
     repo.control = root
     repo.path = root / 'fixture-repository'
     repo.repository_id = 'a' * 64
+    repo.binary = Path(__file__)  # Identity of the substituted transport implementation.
     repo.limits = sr.RepositoryLimits(batch_files=batch_files, min_free_bytes=1)
     repo._operation = repo._lock = None
     repo.fault = None
@@ -227,24 +228,34 @@ def test_manifest_value_is_snapshot_and_receipt_bound(tmp_path):
 
 def test_namespace_generation_barriers_and_single_fetch_per_admission(tmp_path, monkeypatch):
     repo,native=repository(tmp_path,batch_files=2)
+    repo.path.mkdir()
+    del repo.operation  # The verifier requires the real repository lease.
     data=inputs(tmp_path,5)
     store=Checkpoints(repo)
     groups=[]
     def barrier(root,files,dirs): groups.append((root,tuple(files)))
     monkeypatch.setattr(sr,'sync_checkpoint',barrier)
     old_admit=repo.admit
+    node_groups={}
     def admit(unit,files,**kw):
         if '-nodes-' in unit:
-            assert groups[-1][0]==tmp_path/'checkpoint-tree'
-            assert set(groups[-1][1])=={v[0] for v in files.values()}
+            assert set(kw['node_sources']) == set(files)
+            node_groups[tmp_path/('batch-'+unit)] = {v[0] for v in files.values()}
         return old_admit(unit,files,**kw)
     repo.admit=admit
+    old_run=repo.run
+    def run(args, **kw):
+        if args[0]=='backup' and kw['cwd'].parent in node_groups:
+            root=kw['cwd'].parent
+            assert any(g[0]==root and set(g[1])==node_groups[root] for g in groups)
+        return old_run(args, **kw)
+    repo.run=run
     observations=[('files/'+str(i),*item) for i,item in enumerate(data.values())]
     expected={name:(h,size) for name,_,h,size in observations}
     try:
         result=store.publish('tree',observations,expected=expected)
         assert result['repository_verified']
-        generated=[g for g in groups if g[0].name=='checkpoint-tree']
+        generated=[g for g in groups if g[0] in node_groups and set(g[1])==node_groups[g[0]]]
         assert len(generated)>1
         assert all(1<=len(g[1])<=2 for g in generated)
         native_backups=[c for c in native.calls if c[0]=='backup']
@@ -308,3 +319,163 @@ def test_verified_flow_does_not_hide_corrupt_imported_metadata(tmp_path):
             repo.admit('cached',data,on_verified=lambda r,m:store.add_batch(r,manifest=m))
         assert sum(c[0]=='backup' for c in native.calls)==1
     finally:store.close()
+
+
+@pytest.fixture(params=[True, False], ids=['clone', 'fallback'])
+def admission_transport(request, monkeypatch):
+    """Exercise both transport branches without invoking a native program."""
+    from lattice import snapshot_capture as capture
+    calls = []
+    def clone(descriptor, target):
+        calls.append(target)
+        if not request.param:
+            return False
+        target.write_bytes(os.pread(descriptor, os.fstat(descriptor).st_size, 0))
+        return True
+    monkeypatch.setattr(capture, '_try_clone_extent', clone)
+    return request.param, calls
+
+
+def test_admission_uses_independent_verified_transport_once(tmp_path, monkeypatch, admission_transport):
+    from lattice import snapshot_capture as capture
+    cloned, calls = admission_transport
+    repo, native = repository(tmp_path)
+    data = inputs(tmp_path, 1)
+    name, (source, digest, size) = next(iter(data.items()))
+    original_identity, original_hash = sr.identity, capture._hash
+    hashes = []
+    def identity(path, check=None):
+        assert not (path.parent.name == '.staging-candidates' and path.name.startswith(name + '.')), 'transport candidate rehashed'
+        return original_identity(path, check)
+    def hashed(path, check=None):
+        hashes.append(path)
+        return original_hash(path, check)
+    monkeypatch.setattr(sr, 'identity', identity)
+    monkeypatch.setattr(capture, '_hash', hashed)
+    monkeypatch.setattr(capture, 'sync_file', lambda *_: pytest.fail('per-payload full sync replaced group barrier'))
+    receipt = repo.admit('clone-aware', data)
+    staged = tmp_path/'batch-clone-aware'/'stage'/name
+    assert len(calls) == 1 and calls[0].name.startswith(name + '.')
+    assert len(hashes) == int(cloned)
+    assert staged.stat().st_ino != source.stat().st_ino
+    assert staged.read_bytes() == source.read_bytes()
+    source.write_bytes(b'later source edit')
+    assert sr.sha(staged.read_bytes()) == digest and staged.stat().st_size == size
+    assert receipt['snapshot'] in native.snapshots
+    assert sum(c[0] == 'restore' for c in native.calls) == 1
+    assert repo.metrics['readback_bytes'] == size
+
+
+@pytest.mark.parametrize('defect', ['oversized', 'truncated', 'corrupt'])
+def test_admission_exact_full_source_rejected_before_upload(tmp_path, admission_transport, defect):
+    repo, native = repository(tmp_path)
+    data = inputs(tmp_path, 1)
+    name, (source, _, _) = next(iter(data.items()))
+    raw = source.read_bytes()
+    source.write_bytes(raw + b'x' if defect == 'oversized' else raw[:-1] if defect == 'truncated' else b'X' * len(raw))
+    with pytest.raises(OSError, match='source differs'):
+        repo.admit('bad-full-object', data)
+    assert not (tmp_path/'batch-bad-full-object'/'stage'/name).exists()
+    assert not (tmp_path/'batch-bad-full-object'/'receipt.json').exists()
+    assert not any(c[0] == 'backup' for c in native.calls)
+
+
+@pytest.mark.parametrize('defect', ['growth', 'truncation'])
+def test_admission_rejects_source_change_during_transport(tmp_path, monkeypatch, admission_transport, defect):
+    from lattice import snapshot_capture as capture
+    repo, native = repository(tmp_path)
+    data = inputs(tmp_path, 1)
+    name, (source, _, _) = next(iter(data.items()))
+    original_clone = capture._try_clone_extent
+    def mutate(descriptor, target):
+        # Happens after copy_extent's descriptor and size observation.
+        if defect == 'growth':
+            with source.open('ab') as output:
+                output.write(b'appended after opening')
+        else:
+            source.write_bytes(b'')
+        return original_clone(descriptor, target)
+    monkeypatch.setattr(capture, '_try_clone_extent', mutate)
+    with pytest.raises(OSError, match='differs|truncated'):
+        repo.admit('changing', data)
+    stage = tmp_path/'batch-changing'/'stage'
+    assert not (stage/name).exists()
+    assert list((stage/'.staging-candidates').glob(name + '.*.tmp'))
+    assert not any(c[0] == 'backup' for c in native.calls)
+
+
+def test_clone_interruption_retains_candidate_and_reuses_completed_member(tmp_path, monkeypatch):
+    from lattice import snapshot_capture as capture
+    repo, native = repository(tmp_path)
+    data = inputs(tmp_path, 2)
+    names = list(data)
+    interrupted = []
+    def clone(descriptor, target):
+        raw = os.pread(descriptor, os.fstat(descriptor).st_size, 0)
+        if target.name.startswith(names[1] + '.'):
+            target.write_bytes(raw[:2])
+            interrupted.append(target)
+            raise InterruptedError('planted clone interruption')
+        target.write_bytes(raw)
+        return True
+    monkeypatch.setattr(capture, '_try_clone_extent', clone)
+    with pytest.raises(InterruptedError, match='clone interruption'):
+        repo.admit('partial-clone', data)
+    stage = tmp_path/'batch-partial-clone'/'stage'
+    inode = (stage/names[0]).stat().st_ino
+    assert not (stage/names[1]).exists() and interrupted[0].read_bytes() == b'pa'
+    assert not any(c[0] == 'backup' for c in native.calls)
+    data[names[0]][0].rename(tmp_path/'completed-source-unavailable')
+    monkeypatch.setattr(capture, '_try_clone_extent', lambda *_: False)
+    second, _ = repository(tmp_path, transport=native)
+    second.admit('partial-clone', data)
+    assert (stage/names[0]).stat().st_ino == inode
+    assert interrupted[0].read_bytes() == b'pa'
+    assert sum(c[0] == 'backup' for c in native.calls) == 1
+    assert sum(c[0] == 'restore' for c in native.calls) == 1
+
+
+def test_clone_staging_retains_allocation_hooks(tmp_path, monkeypatch, admission_transport):
+    from lattice import backup_allocation
+    events = []
+    class Observer:
+        def watch(self, path, **kwargs): events.append(('watch', path))
+        def replace(self, path): events.append(('replace', path))
+        def settle(self, path): events.append(('settle', path))
+    observer = Observer()
+    monkeypatch.setattr(backup_allocation, 'current', lambda: observer)
+    monkeypatch.setattr(sr, 'allocation_observer', lambda: observer)
+    source, target = tmp_path/'source', tmp_path/'payload'
+    source.write_bytes(b'owned bytes')
+    group = sr.StagingBatch(tmp_path)
+    group.stage_file(target, (sr.sha(b'owned bytes'), 11), source, check=lambda: None)
+    candidate = admission_transport[1][0]
+    assert ('watch', tmp_path) in events and ('watch', candidate) in events
+    assert events.index(('replace', target)) < events.index(('settle', target))
+    assert ('settle', candidate) in events
+    assert group.files == [target]
+    assert tmp_path/'.staging-candidates' in group.directories
+
+
+def test_admission_guard_keeps_capture_append_semantics(tmp_path, admission_transport):
+    from lattice import snapshot_capture as capture
+    source, target = tmp_path/'historical', tmp_path/'extent'
+    source.write_bytes(b'prefix')
+    planned = capture._identity(source.stat())
+    with source.open('ab') as output:
+        output.write(b'later bytes')
+    assert capture.copy_extent(source, target, planned, lambda: None,
+                               expected_sha=sr.sha(b'prefix'), durable=False) == (sr.sha(b'prefix'), 6)
+    assert target.read_bytes() == b'prefix'
+    assert target.stat().st_ino != source.stat().st_ino
+
+
+def test_admission_delta_preserves_clone_required_refusal(tmp_path, monkeypatch):
+    from lattice import snapshot_capture as capture
+    source, target = tmp_path/'sealed', tmp_path/'target'
+    source.write_bytes(b'sealed')
+    monkeypatch.setattr(capture, '_try_clone_extent', lambda *_: False)
+    with pytest.raises(capture.SnapshotResourceRefusal, match='clone required'):
+        capture.copy_extent(source, target, capture._identity(source.stat()), lambda: None,
+                            durable=False, require_clone=True, exact_object=True)
+    assert not target.exists()

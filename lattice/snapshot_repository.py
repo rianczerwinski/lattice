@@ -57,6 +57,9 @@ class StagingBatch:
     def stage(self, path, expected, write, *, check):
         stage_verified(path, expected, write, check=check, checkpoint=self)
 
+    def stage_file(self, path, expected, source, *, check):
+        stage_verified(path, expected, None, check=check, checkpoint=self, source=source)
+
     def sync(self):
         sync_checkpoint(self.root, self.files, self.directories)
 
@@ -119,7 +122,7 @@ def admission_file_list(work, intent, staging, check):
     return path
 
 
-def stage_verified(path, expected, write, *, check, checkpoint=None):
+def stage_verified(path, expected, write, *, check, checkpoint=None, source=None):
     """Only complete, verified bytes reach a reusable member name.
 
     Default callers synchronize immediately. Bounded StagingBatch callers
@@ -148,13 +151,24 @@ def stage_verified(path, expected, write, *, check, checkpoint=None):
     candidate = candidates / (path.name + '.' + uuid.uuid4().hex + '.tmp')
     if observer is not None:
         observer.watch(candidate)
-    with candidate.open('xb') as outgoing:
-        os.chmod(candidate, 0o600)
-        write(outgoing)
-        outgoing.flush()
-        if checkpoint is None:
-            sync_file(outgoing.fileno())
-    if identity(candidate, check) != expected:
+    if source is None:
+        with candidate.open('xb') as outgoing:
+            os.chmod(candidate, 0o600)
+            write(outgoing)
+            outgoing.flush()
+            if checkpoint is None:
+                sync_file(outgoing.fileno())
+        observed = identity(candidate, check)
+    else:
+        from .snapshot_capture import copy_extent, _identity
+        planned = _identity(os.stat(source, follow_symlinks=False))
+        if int(planned[2]) != expected[1]:
+            raise OSError('logical admission source differs in size')
+        # The transport hashes its independent clone (or bounded fallback).
+        # Reuse that result; native readback remains a separate oracle.
+        observed = copy_extent(source, candidate, planned, check,
+                               durable=checkpoint is None, exact_object=True)
+    if observed != expected:
         raise OSError('logical admission source differs')
     if observer is not None:
         observer.replace(path)
@@ -669,23 +683,7 @@ class Repository:
                 payload.created(stage)
             for name, (source, digest, size) in files.items():
                 target = stage / name
-                def write(outgoing):
-                    # Finite immutable caller identity is enforced before upload.
-                    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    with os.fdopen(descriptor, 'rb') as incoming:
-                        if not stat.S_ISREG(os.fstat(incoming.fileno()).st_mode):
-                            raise OSError('admission source must be regular')
-                        remaining = size
-                        while remaining:
-                            self.check()
-                            raw = incoming.read(min(1024 * 1024, remaining))
-                            if not raw:
-                                raise OSError('logical admission source truncated')
-                            remaining -= len(raw)
-                            outgoing.write(raw)
-                        if incoming.read(1):
-                            raise OSError('logical admission source grew')
-                staging.stage(target, (digest, size), write, check=self.check)
+                staging.stage_file(target, (digest, size), source, check=self.check)
             raw_intent = canonical_bytes(intent)
             staging.stage(stage / 'batch.json', (sha(raw_intent), len(raw_intent)),
                           lambda output: output.write(raw_intent), check=self.check)

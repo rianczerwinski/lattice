@@ -727,7 +727,7 @@ def _try_clone_extent(descriptor, target):
     raise OSError(error, os.strerror(error), target)
 
 
-def copy_extent(source, target, expected, check, *, expected_sha=None, durable=True, observe=None, require_clone=False):
+def copy_extent(source, target, expected, check, *, expected_sha=None, durable=True, observe=None, require_clone=False, exact_object=False):
     """Copy the opened finite extent; appended bytes are outside this observation.
 
     Raw files remain diagnostic even if metadata looks stable: in-place writers
@@ -736,6 +736,8 @@ def copy_extent(source, target, expected, check, *, expected_sha=None, durable=T
     It does not measure physical savings or bound later copy-on-write growth.
     An explicit observer selects the opened version of a replaceable diagnostic
     projection. It cannot relax a content-addressed extent's identity.
+    exact_object additionally requires the whole opened object to retain its
+    planned size and metadata through transport, rather than allowing appends.
     """
     if observe is not None and expected_sha is not None:
         raise ValueError('content-addressed extents cannot be reobserved')
@@ -753,6 +755,8 @@ def copy_extent(source, target, expected, check, *, expected_sha=None, durable=T
             observe(_identity(before))
         if not stat.S_ISREG(before.st_mode) or actual[:2] != expected[:2] or actual[2] < expected[2]:
             raise OSError(f'uncopied historical extent disappeared/replaced/truncated: {source}')
+        if exact_object and actual[2] != expected[2]:
+            raise OSError(f'logical admission source differs in size: {source}')
         # Same-length changes or shrink/regrowth before opening invalidate the planned version.
         if actual[2] == expected[2] and actual[3:] != expected[3:]:
             raise OSError(f'uncopied historical extent changed: {source}')
@@ -771,6 +775,8 @@ def copy_extent(source, target, expected, check, *, expected_sha=None, durable=T
             if expected_sha is not None and digest != expected_sha:
                 raise OSError(f'content-addressed snapshot blob changed: {source}')
             _account_copy(target, size, cloned=True)
+            if exact_object and _identity(os.fstat(descriptor)) != _identity(before):
+                raise OSError(f'logical admission source differs during transport: {source}')
             return digest, size
         if require_clone:
             raise SnapshotResourceRefusal('independent clone required; full-copy fallback not admitted')
@@ -793,6 +799,8 @@ def copy_extent(source, target, expected, check, *, expected_sha=None, durable=T
         if expected_sha is not None and digest.hexdigest() != expected_sha:
             raise OSError(f'content-addressed snapshot blob changed: {source}')
         _account_copy(target, expected[2], cloned=False)
+        if exact_object and _identity(os.fstat(descriptor)) != _identity(before):
+            raise OSError(f'logical admission source differs during transport: {source}')
         return digest.hexdigest(), expected[2]
     finally:
         os.close(descriptor)
