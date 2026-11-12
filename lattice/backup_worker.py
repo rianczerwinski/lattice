@@ -886,15 +886,18 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
         _check_binding(request)
         if repository_lease is not None:
             from .backup_allocation import observed_operation
-            def baseline_check():
-                if stopping.is_set() or (attempt/'cancel.json').exists():
+            def accounting_check():
+                # Entry must remain cancellable before any payload writer. Once
+                # entered, the child loop owns cancellation; mandatory accounting
+                # and teardown still enforce the original wall/resource bounds.
+                if allocation is None and (stopping.is_set() or (attempt/'cancel.json').exists()):
                     raise SnapshotCancelled('cancelled during allocation baseline; finite inventory retained')
                 if time.monotonic()-started >= limits.wall_seconds:
-                    raise SnapshotResourceRefusal('supervisor wall-time budget exceeded during allocation baseline')
+                    raise SnapshotResourceRefusal('supervisor wall-time budget exceeded during allocation accounting')
                 observed = _observe_filesystem(Path(request['source']),home)
                 observed['rss_bytes'] = None
-                # No child/native writer exists yet. Enforce global pressure
-                # independently of baseline size and before enabling writers.
+                # Enforce global pressure independently of baseline size and
+                # child RSS, including before enabling any payload writer.
                 from dataclasses import replace
                 reason = _refusal(observed,None,replace(limits,
                     max_rss_bytes=None,max_volume_growth_bytes=None),capture_limits)
@@ -910,7 +913,7 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 request['backend']['repository'],request['backend']['control'],repository_lease,
                 execution='capture-'+request['job_id'],resources=resources,outputs=(home,),
                 min_free_bytes=capture_limits.min_free_bytes,
-                growth_bytes=limits.max_volume_growth_bytes,check=baseline_check))
+                growth_bytes=limits.max_volume_growth_bytes,check=accounting_check))
         try:
             os.nice(10)  # Inherited by child; no unsafe preexec_fn in threaded service.
             state['priority'] = {'nice': os.getpriority(os.PRIO_PROCESS, 0), 'io_policy': 'OS background CPU priority; I/O throttling unqualified'}
