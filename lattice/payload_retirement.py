@@ -86,8 +86,13 @@ def advance(config, after=''):
                         elif scratch.status()['state'] != 'awaiting-success':
                             raise OSError('authorized payload lost its durable worker receipt')
                     elif scope.startswith('batch-'):
+                        from .backup_repository import bind
                         binding = strict_json_loads(raw)
-                        if binding['repository_id'] != backend['repository_id']:
+                        # Operator settings omit derived identity. Resolve it under
+                        # this lease without native probes or baseline selection.
+                        configured = bind(backend, Path(config['source']),
+                            operation_lease=lease, select_baseline=False)
+                        if binding['repository_id'] != configured['repository_id']:
                             raise OSError('retirement admission repository differs')
                         receipt = control / ('batch-'+binding['unit']) / 'receipt.json'
                         if receipt.exists() or scratch.status()['state'] != 'awaiting-success':
