@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -22,10 +23,11 @@ import fcntl
 import threading
 from functools import wraps
 
-from .backup_attribution import CONTRACT, DOMAINS
+from .backup_attribution import CONTRACT, DOMAINS, owned_growth
 from .snapshot_index import SnapshotResourceRefusal
 
 _ACTIVE = ContextVar('backup_allocation', default=None)
+_OBSERVATION = ContextVar('backup_allocation_observation', default=None)
 from .backup_observation import DescriptorObserverState
 
 _descriptor_state = DescriptorObserverState()
@@ -50,7 +52,7 @@ def birth(info):
 def ledger_serialized(method):
     @wraps(method)
     def call(self, *args, **kwargs):
-        with self.serialized():
+        with self.observation(), self.serialized():
             return method(self, *args, **kwargs)
     return call
 
@@ -63,7 +65,8 @@ class AllocationLedger:
     ledger is SQLite application state, not a payload disposal authority.
     """
     def __init__(self, home, *, roots, execution, lease, repository,
-                 excluded=(), freshness=6.0, max_entries=8192, check=lambda: None, volatile_roots=()):
+                 excluded=(), freshness=6.0, max_entries=8192, check=lambda: None, volatile_roots=(),
+                 max_sample_entries=8192):
         self.home, self.repository = Path(home), Path(repository)
         self.lease, self.execution, self.check = lease, execution, check
         self.roots = {str(Path(p)): d for p, d in roots.items()}
@@ -72,6 +75,10 @@ class AllocationLedger:
         self.volatile_roots = tuple(map(Path, volatile_roots))
         self.excluded = tuple(str(Path(p)) for p in excluded)
         self.freshness, self.max_entries = freshness, max_entries
+        if type(max_sample_entries) is not int or max_sample_entries < 1:
+            raise ValueError('positive allocation sampling work bound required')
+        # Inventory page size remains independent of the aggregate sample bound.
+        self.max_sample_entries = max_sample_entries
         self.native = {}
         self.native_observer = None
         self.resources = None
@@ -113,6 +120,14 @@ class AllocationLedger:
             CREATE INDEX IF NOT EXISTS mutable_files ON files(mutable) WHERE mutable=1;
             CREATE INDEX IF NOT EXISTS pending_dirs ON dirs(scanned,path);
         ''')
+        if 'recurring' not in {row[1] for row in self.db.execute('PRAGMA table_info(dirs)')}:
+            self.db.execute('ALTER TABLE dirs ADD COLUMN recurring INTEGER NOT NULL DEFAULT 1')
+        # Legacy/control membership remains active until its replacement coverage
+        # and qualified lifecycle retirement land together. No domain is disabled.
+        self.db.executescript('''
+            CREATE INDEX IF NOT EXISTS recurring_directories ON dirs(path) WHERE recurring=1;
+            CREATE INDEX IF NOT EXISTS recurring_pages ON dirs(scanned,path) WHERE recurring=1;
+        ''')
         config = json.dumps({'execution': execution, 'roots': self.roots,
             'anchors': {p: list(signature(Path(p).stat())[:2]) for p in self.roots},
             'excluded': self.excluded, 'volatile_roots': list(map(str,self.volatile_roots))}, sort_keys=True)
@@ -129,8 +144,32 @@ class AllocationLedger:
             self.db.commit()
         for domain in DOMAINS:
             self.db.execute('INSERT OR IGNORE INTO totals(domain) VALUES(?)',(domain,))
+        if self.get('repository-temp-discovery') != '1':
+            # One upgrade pass over indexed repository members; never rebase an
+            # existing inode or replay this population on recurring observations.
+            for (name,) in self.db.execute("SELECT path FROM files WHERE domain='native-repository' AND instr(path,'-tmp-')>0"):
+                if '-tmp-' in Path(name).name:
+                    self.db.execute('UPDATE files SET mutable=1 WHERE path=?',(name,))
+            self.put('repository-temp-discovery','1')
         self.db.commit()
         self.baseline = self.get('baseline')
+
+    @contextmanager
+    def observation(self, *, started=None):
+        """Retain the oldest measurement start across nested locks and writers."""
+        now = time.monotonic()
+        started = now if started is None else started
+        if (type(started) not in (int, float) or not math.isfinite(started)
+                or not 0 <= started <= now):
+            raise SnapshotResourceRefusal('allocation observation start invalid')
+        outer = _OBSERVATION.get()
+        if outer is not None and outer[0] is self:
+            started = min(started, outer[1])
+        token = _OBSERVATION.set((self, started))
+        try:
+            yield started
+        finally:
+            _OBSERVATION.reset(token)
 
     @contextmanager
     def serialized(self):
@@ -142,7 +181,8 @@ class AllocationLedger:
                 finally:
                     self._depth -= 1
                 return
-            began = time.monotonic()
+            outer = _OBSERVATION.get()
+            began = outer[1] if outer is not None and outer[0] is self else time.monotonic()
             self.waiting = True
             try:
                 while True:
@@ -256,7 +296,7 @@ class AllocationLedger:
             self.db.execute('INSERT OR IGNORE INTO dirs(path,domain,dev,ino,mtime,ctime) VALUES(?,?,?,?,?,?)',
                 (str(path),domain,*signature(info)))
 
-    def _page(self, row, *, baseline, deadline):
+    def _page(self, row, *, baseline, deadline, visit=lambda: None):
         """Use PayloadScratch's kernel-block/in-block directory cursor rule."""
         name, domain, dev, ino, mtime, ctime, offset, skipped = row
         path = self.safe(name)
@@ -287,6 +327,7 @@ class AllocationLedger:
             complete = True
             with os.scandir(fd) as entries:
                 for child in entries:
+                    visit()  # Kernel-block replay also consumes discovery work.
                     observed = os.lseek(fd, 0, os.SEEK_CUR)
                     if observed != end:
                         block,end,used = end,observed,0
@@ -297,7 +338,8 @@ class AllocationLedger:
                     self.check()
                     target = path/child.name
                     if not any(target.is_relative_to(p) for p in self.excluded):
-                        self._record(target,domain,baseline=baseline)
+                        self._record(target,domain,baseline=baseline,
+                            mutable=domain == 'native-repository' and '-tmp-' in target.name)
                     count += 1
                     if count >= self.max_entries or time.monotonic() >= deadline:
                         complete = False
@@ -391,12 +433,19 @@ class AllocationLedger:
     def settle(self, path):
         path = Path(path)
         domain = self.domain(path)
-        began = time.monotonic()
-        stack = [path]
-        while stack:
+        began = _OBSERVATION.get()[1]
+        visited = 0
+        def budget():
+            nonlocal visited
+            visited += 1
             self.check()
+            if visited > self.max_sample_entries:
+                raise SnapshotResourceRefusal('local allocation settlement work bound exceeded')
             if time.monotonic()-began >= self.freshness:
                 raise SnapshotResourceRefusal('local allocation settlement stale')
+        stack = [path]
+        while stack:
+            budget()
             member = stack.pop()
             try:
                 info = member.lstat()
@@ -405,7 +454,9 @@ class AllocationLedger:
             self._queue(('record', member, domain, info, False))
             if stat.S_ISDIR(info.st_mode):
                 with os.scandir(member) as entries:
-                    stack.extend(Path(entry.path) for entry in entries)
+                    for entry in entries:
+                        budget()
+                        stack.append(Path(entry.path))
         self._queue(('settle', path, domain, None, False))
 
     @ledger_serialized
@@ -491,29 +542,55 @@ class AllocationLedger:
         if self.busy:
             raise OSError('recursive allocation observation')
         self.busy = True
-        began = time.monotonic()
+        began = _OBSERVATION.get()[1]
+        work = {'limit':self.max_sample_entries, 'consumed':0, 'by_stage':{},
+                'complete':False, 'dropped':0, 'refusals':0}
+        self.sampling_work = work
         try:
             self.lease.validate(self.repository)
             if self.get('phase') != 'sealed':
                 raise OSError('allocation baseline incomplete')
-            self._flush()
-            def budget():
+            def budget(stage=None, amount=1):
                 self.check()
                 if time.monotonic()-began >= self.freshness:
                     raise SnapshotResourceRefusal('allocation inventory stale/incomplete')
+                if stage is not None:
+                    work['stage'] = stage
+                    if amount > self.max_sample_entries-work['consumed']:
+                        work['refusals'] += 1
+                        raise SnapshotResourceRefusal('allocation sampling work bound exceeded: '+stage)
+                    work['consumed'] += amount
+                    work['by_stage'][stage] = work['by_stage'].get(stage,0)+amount
+            budget('pending-writers',len(self.pending)+len(self.pending_anonymous))
+            self._flush()
             config=json.loads(self.get('config'))
             for root,anchor in config['anchors'].items():
+                budget('roots')
                 info=self.safe(root).stat()
                 if [info.st_dev,info.st_ino] != anchor:
                     raise OSError('allocation ownership root replaced')
-            for key, raw in self.db.execute("SELECT k,v FROM state WHERE k LIKE 'watch:%'").fetchall():
+            # Indexed ranges avoid scanning unrelated durable state/history.
+            registrations = [(key,json.loads(raw)) for key,raw in self.db.execute(
+                "SELECT k,v FROM state WHERE k>='native:' AND k<'native;' ORDER BY k LIMIT ?",
+                (self.max_sample_entries+1,))]
+            budget('native-registrations',len(registrations))
+            native_homes = {Path(item['home']) for key,item in registrations}
+            for key,raw in self.db.execute(
+                    "SELECT k,v FROM state WHERE k>='watch:' AND k<'watch;' ORDER BY k LIMIT ?",
+                    (self.max_sample_entries+1,)).fetchall():
+                budget('watches')
                 path=Path(key[6:]); item=json.loads(raw)
                 self._record(path,item['domain'],mutable=not item['tree'])
-                if item['tree'] and path.exists() and (path in getattr(self, "control_trees", ()) or any(path == Path(json.loads(raw)['home']) for (raw,) in self.db.execute("SELECT v FROM state WHERE k LIKE 'native:%'"))):
-                    self._tree_writers(path,budget)
+                if item['tree'] and path.exists():
+                    self._tree_writers(path,lambda: budget('tree-members'))
+            # A legacy unresolved registration remains authoritative even when
+            # ordinary payload/resource settlement has removed its watch.
+            for path in native_homes:
+                budget('native-scopes')
+                self._tree_writers(path,lambda: budget('native-scope-members'))
             # Stat directory signatures, never all retained file members.
-            for name,dev,ino,mtime,ctime in self.db.execute('SELECT path,dev,ino,mtime,ctime FROM dirs'):
-                budget()
+            for name,dev,ino,mtime,ctime in self.db.execute('SELECT path,dev,ino,mtime,ctime FROM dirs WHERE recurring=1'):
+                budget('directories')
                 try:
                     info=Path(name).lstat()
                 except FileNotFoundError:
@@ -522,24 +599,42 @@ class AllocationLedger:
                     raise OSError('allocation directory replaced')
                 if signature(info)!=(dev,ino,mtime,ctime):
                     self.db.execute('UPDATE dirs SET scanned=0,offset=0,skipped=0 WHERE path=?',(name,))
-            while row := self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE scanned=0 LIMIT 1').fetchone():
-                budget()
-                self._page(row,baseline=False,deadline=began+self.freshness)
-            for name,domain in self.db.execute('SELECT path,domain FROM files WHERE mutable=1').fetchall():
-                budget(); self._record(Path(name),domain,mutable=True)
+            while row := self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE recurring=1 AND scanned=0 LIMIT 1').fetchone():
+                budget('directory-pages')
+                self._page(row,baseline=False,deadline=began+self.freshness,
+                           visit=lambda: budget('membership-entries'))
+            for name,domain in self.db.execute('SELECT path,domain FROM files WHERE mutable=1 LIMIT ?',
+                                              (self.max_sample_entries+1,)).fetchall():
+                budget('mutable-writers')
+                if not Path(name).exists():
+                    self.db.execute('UPDATE files SET mutable=0 WHERE path=?',(name,))
+                else:
+                    self._record(Path(name),domain,mutable=True)
             domains={d:{'coverage':'complete','retained_baseline_bytes':0,'positive_growth_bytes':0} for d in DOMAINS}
             for domain,base,growth in self.db.execute('SELECT domain,base,growth FROM totals'):
                 domains[domain]['retained_baseline_bytes']=base
                 domains[domain]['positive_growth_bytes']=growth
             # The ledger and its journal are newly owned control allocations.
-            own=max(int(self.get('control_highwater') or 0), sum(allocation(p.stat()) for p in self.home.iterdir() if p.is_file()))
+            measured_control = 0
+            for path in self.home.iterdir():
+                budget('ledger-controls')
+                if path.is_file():
+                    measured_control += allocation(path.stat())
+            own=max(int(self.get('control_highwater') or 0), measured_control)
             self.put('control_highwater', str(own))
             domains['control']['positive_growth_bytes']+=own
             from .snapshot_index import current_resources
             jobs = {job for job in (resources, self._primary_resources, current_resources()) if job is not None}
             for job in jobs:
                 # sample() does not invoke cancellation; caller already polls.
+                resource_began = time.monotonic()
+                budget('resource-paths',len(job.paths))
                 job.sample()
+                resource_start = getattr(job,'observed_start',resource_began)
+                if (type(resource_start) not in (int,float) or not math.isfinite(resource_start)
+                        or not 0 <= resource_start <= time.monotonic()):
+                    raise OSError('registered resource observation start unavailable/stale')
+                began = min(began,resource_began,resource_start)
                 for path in tuple(job.paths):
                     if not Path(path).is_relative_to(self.home):
                         self._record(Path(path), self.domain(path), mutable=True)
@@ -552,41 +647,56 @@ class AllocationLedger:
                 raise OSError('active allocation observer requires JobResources')
             key = 'resources:'+str(os.getpid())
             self._flush()
-            self.put(key, json.dumps({'sampled_monotonic':time.monotonic()}))
+            self.put(key, json.dumps({'started_monotonic':began,'sampled_monotonic':time.monotonic()}))
             peer_state = 'not-required'
             if self.required_peer is not None:
                 pid, launched = self.required_peer
                 raw = self.get('resources:'+str(pid))
                 peer_state = 'initializing' if raw is None else 'observed'
-                since = launched if raw is None else json.loads(raw)['sampled_monotonic']
-                if not 0 <= time.monotonic()-since < self.freshness:
+                peer = None if raw is None else json.loads(raw)
+                since = launched if peer is None else peer.get('started_monotonic')
+                finished = since if peer is None else peer.get('sampled_monotonic')
+                if (any(type(v) not in (int,float) or not math.isfinite(v) for v in (since,finished))
+                        or not 0 <= since <= finished <= time.monotonic()
+                        or time.monotonic()-since >= self.freshness):
                     raise OSError('capture child resource accounting stale/unavailable')
+                began = min(began,since)
             # Registered writers may have updated the persisted high-water rows.
             for domain,base,growth in self.db.execute('SELECT domain,base,growth FROM totals'):
                 domains[domain]['positive_growth_bytes'] = growth + (own if domain == 'control' else 0)
             native=[]
             # State is shared under ledger.lock. Parent queries actual native
             # groups independently, including while the child waits in Restic.
-            registrations = [(key, json.loads(raw)) for key,raw in self.db.execute(
-                "SELECT k,v FROM state WHERE k LIKE 'native:%'")]
             for key,item in registrations:
                 pid,home,pgid = int(key[7:]),Path(item['home']),item['pgid']
                 if native_observer is None:
                     raise OSError('native open-unlinked observer unavailable')
+                budget('native-censuses')
                 evidence=native_observer(pgid,home)
                 self._charge_native(evidence, pgid)
+                began = min(began,evidence['started_monotonic'])
                 native.append(evidence)
+                # The descriptor observer writes diagnostics after named-tree
+                # discovery. Charge those closed writes in this same sample.
+                for name in ('allocation-lsof.out','allocation-lsof.err'):
+                    budget('native-diagnostics')
+                    self._record(home/name,self.domain(home/name))
             self._flush()
             for domain, base, growth in self.db.execute('SELECT domain,base,growth FROM totals'):
                 domains[domain]['positive_growth_bytes'] = growth + (own if domain == 'control' else 0)
             budget()
             self.db.commit()
+            budget()
+            work['complete'] = True
             self.last={'contract_version':CONTRACT,'execution':self.execution,'baseline':self.baseline,
                 'state':'complete','started_monotonic':began,'finished_monotonic':time.monotonic(),
                 'native_open_unlinked':('fully-charged' if any(row['files'] for row in native) else 'observed-none'),'domains':domains,
-                'native_descriptors':native,'child_resource_observation':peer_state,'basis':'positive per-inode high water; directory membership and explicit writer boundaries; max(logical,reported blocks), not APFS exclusive'}
+                'native_descriptors':native,'sampling_work':work,'child_resource_observation':peer_state,'basis':'positive per-inode high water; directory membership and explicit writer boundaries; max(logical,reported blocks), not APFS exclusive'}
             return self.last
-        except BaseException:
+        except BaseException as error:
+            work['error'] = {'type':type(error).__name__,'message':str(error)}
+            pending = self.db.execute('SELECT path FROM dirs WHERE recurring=1 AND scanned=0 LIMIT 1').fetchone()
+            work['pending_directory'] = pending[0] if pending else None
             self.last=None
             self.db.commit()  # Preserve observed increments, including interrupted samples.
             raise
@@ -610,32 +720,44 @@ class AllocationLedger:
     def tick(self, *, force=False):
         # Check before serialized(): wait-time resource callbacks must not
         # recursively acquire the process lock and restart its freshness timer.
-        with self._serial:
+        with self.observation(), self._serial:
             if self.busy or self.waiting or getattr(self, "publishing", False) or not self.baseline or (not force and time.monotonic()-self.last_tick < 0.5):
                 return
-            with self.serialized():
-                try:
+            try:
+                with self.serialized():
                     value=self.sample(native_observer=self.native_observer, resources=self.resources)
-                except BaseException as error:
-                    self.publish({'contract_version':CONTRACT,'execution':self.execution,
-                        'baseline':self.baseline,'state':'unavailable',
-                        'error':{'type':type(error).__name__,'message':str(error)}})
-                    raise
-                self.publish(value)
+                    self.publish(value)
                 self.last_tick=time.monotonic()
+            except BaseException as error:
+                self.last = None
+                self.publish({'contract_version':CONTRACT,'execution':self.execution,
+                    'baseline':self.baseline,'state':'unavailable',
+                    'sampling_work':getattr(self,'sampling_work',None),
+                    'error':{'type':type(error).__name__,'message':str(error)}})
+                raise
 
     def publish(self, value):
         # Do not invoke the instrumented application atomic() recursively.
         self.publishing = True
-        path=self.observation_path
-        temporary=path.with_suffix('.next')
-        with temporary.open('w') as stream:
-            json.dump(value,stream,sort_keys=True);stream.flush();os.fsync(stream.fileno())
-        os.replace(temporary,path)
-        fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try: os.fsync(fd)
+        def fresh():
+            if value.get('state') == 'complete':
+                owned_growth(value, execution=self.execution, baseline=self.baseline,
+                    now=time.monotonic(), freshness_seconds=self.freshness)
+        try:
+            fresh()
+            path=self.observation_path
+            temporary=path.with_suffix('.next')
+            with temporary.open('w') as stream:
+                json.dump(value,stream,sort_keys=True);stream.flush();os.fsync(stream.fileno())
+            os.replace(temporary,path)
+            fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+            fresh()  # Publication and fsync never renew the measurement start.
+        except BaseException:
+            self.last = None
+            raise
         finally:
-            os.close(fd)
             self.publishing = False
 
     @ledger_serialized

@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import nullcontext, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,6 +71,7 @@ class JobResources:
         self.suspended = False
         self.pending_error = None
         self.last_sample = 0.0
+        self.observed_start = None
         self.known_bytes = self.known_allocated_bytes = self.anonymous_bytes = self.anonymous_allocated_bytes = 0
         self.peak_bytes = self.samples = self.refused = self.cancelled = 0
         self.opened = self.closed = 0
@@ -144,6 +145,24 @@ class JobResources:
             self.unregister(paths)
 
     def sample(self):
+        from .backup_allocation import current
+        observer = current()
+        started = time.monotonic()
+        context = observer.observation(started=started) if observer is not None else nullcontext(started)
+        with context as began:
+            self.observed_start = began
+            try:
+                charge = self._sample()
+                # The enclosing ledger owns accumulated gate age. Preserve it
+                # for consumers while this check bounds the sampler's own work.
+                if observer is not None and time.monotonic()-started >= observer.freshness:
+                    raise SnapshotResourceRefusal('registered resource observation stale on completion')
+                return charge
+            except BaseException:
+                self.observed_start = None
+                raise
+
+    def _sample(self):
         logical = allocated = anon = anon_allocated = 0
         identities = set()
         for path in self.paths:
@@ -198,6 +217,12 @@ class JobResources:
         return charge
 
     def poll(self, *, force=False):
+        from .backup_allocation import current
+        observer = current()
+        with observer.observation() if observer is not None else nullcontext():
+            self._poll(force=force)
+
+    def _poll(self, *, force=False):
         if self.suspended:
             return
         if self.cancel is not None and self.cancel():
