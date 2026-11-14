@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,12 +32,14 @@ class Endpoint(LocalClient):
 
     def _request(self, method, path, **_kwargs):
         assert (method, path) == ('GET', '/api/health')
-        return dict(runtime_id=self.target.name, version='0.3.1', data_root=str(self.maintenance.store.config.data_root))
+        return dict(runtime_id=self.target.name, version='0.3.1', data_root=str(self.maintenance.store.config.data_root),
+                    port=self.maintenance.store.config.port, startup_recovery={'state': 'held'}, startup_recovery_failures=[])
 
 
 def publication_seams(monkeypatch, target, *, loaded=True):
     from installer_publication_fixture import bind_publication_paths
     bind_publication_paths(install, target.parent / 'publication', monkeypatch=monkeypatch)
+    monkeypatch.setattr('lattice.outport.resolve_lattice_service', lambda root: SimpleNamespace(port=9010))
     prior = install.PublicationState(target.parent/'prior' if loaded else None, None,
         install.FileState(b'exact prior shim', 0o700), None, None, loaded, loaded)
     state = [prior]
@@ -44,7 +47,9 @@ def publication_seams(monkeypatch, target, *, loaded=True):
     monkeypatch.setattr(install, 'capture_publication_state', lambda: state[0])
     monkeypatch.setattr(install, 'unload_job', lambda label: actions.append(('stop', label)))
     monkeypatch.setattr(install, 'install_links', lambda path: actions.append(('links', path)))
-    monkeypatch.setattr(install, 'install_launchd', lambda path: actions.append(('start', path)))
+    def start(path, *, preserved=None, provider_execution_seconds=None):
+        actions.append(('start', path))
+    monkeypatch.setattr(install, 'install_launchd', start)
     monkeypatch.setattr(install, 'restore_publication_state', lambda value: (actions.append(('restore', value)), state.__setitem__(0, value)))
     monkeypatch.setattr(install, 'verify_live_service', lambda *args, **kwargs: actions.append(('healthy', args[0])))
     return prior, actions
@@ -226,7 +231,7 @@ prior=install.PublicationState(None,None,None,None,None,False,False)
 install.capture_publication_state=lambda:prior
 install.unload_job=lambda _:None
 install.install_links=lambda _:None
-def die(_):
+def die(_, *, preserved=None, provider_execution_seconds=None):
  if sys.argv[3]=='True':
   LatticeStore(LatticeConfig(data_root=root,axisvi_root=None)).create_project(ProjectCreate(title='candidate work must survive'))
  os._exit(91)

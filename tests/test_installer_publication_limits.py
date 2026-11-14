@@ -29,7 +29,7 @@ def test_publication_retains_identity_after_resource_scope_closes(tmp_path, monk
             observed.append(install.read_maintenance_record())
             job.deadline = 0  # Publication must not inherit this closed budget.
         monkeypatch.setattr(install, 'install_links', links)
-        monkeypatch.setattr(install, 'install_launchd', lambda _: None)
+        monkeypatch.setattr(install, 'install_launchd', lambda _, **_settings: None)
         monkeypatch.setattr(install, 'verify_live_service', lambda *_: None)
         install.publish_runtime(target, prior=prior, record=True, finish_preparation=scope.close)
     assert observed[0]['phase'] == 'launching'
@@ -57,10 +57,10 @@ def test_same_schema_entry_publishes_with_selected_identity(isolated, monkeypatc
     monkeypatch.setattr(install, 'installer_maintenance_client', lambda: client)
     selected = PreparationLimits(files=900000, seconds=1200)
     start = install.install_launchd
-    def startup(path):
+    def startup(path, **settings):
         assert current_resources() is None
         assert install.read_maintenance_record()['preparation'] == selected.identity()
-        start(path)
+        start(path, **settings)
     monkeypatch.setattr(install, 'install_launchd', startup)
     for name in ('backup_before_upgrade', 'qualify_candidate_migration', 'verify_candidate_backup'):
         monkeypatch.setattr(install, name, lambda *a: pytest.fail('archive work in same-schema hold'))

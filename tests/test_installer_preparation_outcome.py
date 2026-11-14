@@ -66,7 +66,7 @@ def test_preparation_deadline_ownership(request, monkeypatch, route, boundary):
         if boundary == 'preparation':
             job.deadline = 0
 
-    def start(path):
+    def start(path, **_settings):
         actions.append(('start', path))
         startup_jobs.append(current_resources())
         # Expiry occurs after every migration/outcome check, at real startup.
