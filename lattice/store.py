@@ -663,6 +663,16 @@ CHANGE_TABLES = (
     "runs", "run_attempts", "run_units", "run_artifacts",
 ) + CONVERSATION_TABLES
 
+# These are the unconditional mutation prohibitions in the canonical DDL.
+# A valid hash chain proves which changes occurred, not that those changes were
+# permitted. Check their history even when a later insert restores the row.
+HISTORY_FORBIDDEN_OPERATIONS = {
+    'update': frozenset(('provider_profiles', 'provider_qualifications', 'historical_execution_imports',
+                         'conversation_mutations', 'conversation_executions', 'conversation_checkpoints')),
+    'delete': frozenset(('provider_profiles', 'provider_qualifications', 'historical_execution_imports',
+                         'conversation_mutations', 'conversation_executions', 'conversation_checkpoints', 'conversation_rounds')),
+}
+
 
 class LatticeConflict(RuntimeError):
     pass
@@ -1366,6 +1376,8 @@ class LatticeStore:
             if chain["stream"] == "event":
                 source = tuple(chain[key] for key in ("event_seq", "event_id", "event_project_id", "event_type", "subject_type", "subject_id", "payload_json", "payload_sha256", "event_occurred_at"))
             else:
+                if chain['table_name'] in HISTORY_FORBIDDEN_OPERATIONS.get(chain['operation'], ()):
+                    raise OSError(f"Lattice append history contains forbidden {chain['operation']} of immutable/retained {chain['table_name']}")
                 source = tuple(chain[key] for key in ("change_seq", "change_id", "table_name", "operation", "primary_key_json", "row_json", "change_occurred_at"))
             expected_hash = cls._integrity_hash(chain["stream"], previous, *source)
             if chain["entry_sha256"] != expected_hash:
