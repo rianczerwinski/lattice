@@ -123,6 +123,10 @@ class JobResources:
     def unregister(self, paths):
         from .backup_allocation import current
         observer = current()
+        if observer is not None and not observer.busy and hasattr(observer, 'retire_resource_paths'):
+            observer.retire_resource_paths(paths, self)
+            self.closed += 1
+            return
         if observer is not None and not observer.busy:
             for path in paths:
                 if not Path(path).is_relative_to(observer.home):

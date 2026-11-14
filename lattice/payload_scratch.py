@@ -73,7 +73,7 @@ def prepare_settlement_index(db, check=None):
 
 
 class PayloadScratch:
-    def __init__(self, repository, control, scope, binding, lease):
+    def __init__(self, repository, control, scope, binding, lease, *, retirement=None):
         lease.validate(repository)
         if not re.fullmatch(r'(backup|scrub|batch|import)-[a-zA-Z0-9]{1,64}', scope):
             raise ValueError('exact payload scope required')
@@ -81,11 +81,16 @@ class PayloadScratch:
         self.path = self.control / 'payload-scratch.sqlite3'
         if self.path.is_symlink():
             raise OSError('redirected payload catalog')
-        self.db = job_connect(self.path, spool=True)
-        self.db.executescript('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048;'+SCHEMA)
-        _settlement_column(self.db)
+        self.retirement = retirement
+        self.db = retirement.connect() if retirement is not None else job_connect(self.path, spool=True)
+        if retirement is None:
+            self.db.executescript('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048;'+SCHEMA)
+            _settlement_column(self.db)
         raw = canonical_bytes(binding)
         found = self.db.execute('SELECT binding FROM scopes WHERE id=?',(scope,)).fetchone()
+        if retirement is not None and found is None:
+            self.db.close()
+            raise OSError('retirement cannot create a missing payload scope')
         if found and found[0] != raw:
             self.db.close()
             raise OSError('payload scope binding differs')
@@ -381,8 +386,13 @@ class PayloadScratch:
         replacements refuse. No recursive delete and no symlink traversal occur.
         """
         self.lease.validate(self.repository)
-        if self.db.execute('SELECT authority FROM scopes WHERE id=?',(self.scope,)).fetchone()[0] is None:
+        if self.retirement is not None:
+            self.retirement.check()
+        authority = self.db.execute('SELECT authority FROM scopes WHERE id=?',(self.scope,)).fetchone()[0]
+        if authority is None:
             raise OSError('payload has no durable successful owner receipt')
+        if strict_json_loads(authority).get('managed_finalization') and self.retirement is None:
+            raise OSError('managed payload requires its accounted retirement owner')
         if self.scope.startswith('batch-'):
             self.authorize_admission()  # Revalidate durable authority on every restart.
         started, consumed = time.monotonic(), 0
@@ -391,9 +401,14 @@ class PayloadScratch:
         for root,kind,dev,ino in self.db.execute('SELECT path,kind,dev,ino FROM roots WHERE scope=? AND ready=1 AND planned=0',(self.scope,)).fetchall():
             if time.monotonic() >= deadline or not self._plan(root,kind,dev,ino,deadline,budget):
                 break
-        rows = self.db.execute('SELECT path,dev,ino,size,mtime,directory FROM paths WHERE scope=? AND done=0 AND root IN (SELECT path FROM roots WHERE scope=? AND planned=1) ORDER BY directory,length(path) DESC,path',(self.scope,self.scope))
+        sql = 'SELECT path,dev,ino,size,mtime,directory FROM paths WHERE scope=? AND done=0 AND root IN (SELECT path FROM roots WHERE scope=? AND planned=1) ORDER BY directory,length(path) DESC,path'
+        if self.retirement is not None:
+            sql += ' LIMIT '+str(max_paths)
+        rows = self.db.execute(sql,(self.scope,self.scope))
         dirty = set()
+        checkpointed = 0
         def checkpoint():
+            nonlocal checkpointed
             for parent in dirty:
                 candidate = self.control / parent
                 while not candidate.exists():
@@ -401,29 +416,47 @@ class PayloadScratch:
                 sync_directory(candidate)
             dirty.clear()
             self.db.commit()
+            if self.retirement is not None:
+                self.retirement.after_checkpoint(consumed-checkpointed)
+            checkpointed = consumed
         for name,dev,ino,size,mtime,directory in rows:
             if consumed >= max_paths or time.monotonic()-started >= max_seconds:
                 break
+            if self.retirement is not None:
+                self.retirement.before_effect(name)
+            located = False
             try:
                 with self.parent(name) as (fd,leaf):
                     info = os.stat(leaf,dir_fd=fd,follow_symlinks=False)
+                    located = True
                     if (info.st_dev,info.st_ino) != (dev,ino) or (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)) is not True:
                         raise OSError('planned payload replaced or redirected')
                     if not directory and (info.st_size,info.st_mtime_ns) != (size,mtime):
                         raise OSError('planned payload changed')
+                    if self.retirement is not None:
+                        self.retirement.check()
                     if directory and any((self.control/name).iterdir()):
                         # Metadata and failure evidence keep their containing dirs.
                         pass
                     elif dispose is not None:
+                        if self.retirement is not None:
+                            self.retirement.effect_ready()
                         dispose(self.control/name, bool(directory))
                     else:
+                        if self.retirement is not None:
+                            self.retirement.effect_ready()
                         if directory:
                             os.rmdir(leaf,dir_fd=fd)
                         else:
                             os.unlink(leaf,dir_fd=fd)
                         dirty.add(str(Path(name).parent))
             except FileNotFoundError:
-                pass  # Exact preplanned missing entry, never an inferred tree.
+                if located:
+                    raise  # Missing authority/effect inputs are not a missing payload.
+                # A prior owner may have unlinked before its catalog commit.
+                # Flush that namespace (or its surviving ancestor) before the
+                # recovered done row can become durable in checkpoint().
+                dirty.add(str(Path(name).parent))
             self.db.execute('UPDATE paths SET done=1 WHERE scope=? AND path=?',(self.scope,name))
             consumed += 1
             if consumed % 256 == 0:
@@ -452,10 +485,13 @@ def drain(repository, control, lease, *, max_seconds=10):
     lease.validate(repository)
     started, results = time.monotonic(), []
     with closing(job_connect(path, spool=True)) as db:
-        scopes = db.execute('''SELECT id,binding FROM scopes WHERE authority IS NOT NULL AND
+        scopes = db.execute('''SELECT id,binding,authority FROM scopes WHERE authority IS NOT NULL AND
             (EXISTS(SELECT 1 FROM roots WHERE scope=id AND ready=1 AND planned=0) OR
              EXISTS(SELECT 1 FROM paths WHERE scope=id AND done=0)) ORDER BY rowid''').fetchall()
-    for scope, binding in scopes:
+    for scope, binding, authority in scopes:
+        if strict_json_loads(authority).get('managed_finalization'):
+            results.append(dict(scope=scope,state='deferred',reason='accounted-managed-owner-required'))
+            continue
         remaining = max_seconds-(time.monotonic()-started)
         if remaining <= 0:
             break

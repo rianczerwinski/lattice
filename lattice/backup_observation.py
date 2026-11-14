@@ -140,10 +140,13 @@ class ObservationFlight:
         def run():
             try:
                 slot['result'] = self.observe()
+            except DescriptorTopologyInvalidation as error:
+                slot['result'] = {'topology_invalidation': error}
             except Exception as error:
                 slot['result'] = {'rss_bytes': None, 'cpu_seconds': None,
                     'free_bytes': None, 'wal_bytes': None,
-                    'errors': {'observation': f'{type(error).__name__}: {error}'}}
+                    'errors': {'observation': f'{type(error).__name__}: {error}'},
+                    'partial_measurement': getattr(error, 'partial_measurement', None)}
             finally:
                 ready.set()
 
@@ -270,11 +273,25 @@ class DarwinDescriptors:
                 raise OSError('empty native census contradicts live group')
         return set(pids)
 
+    def exited(self, pid):
+        # A missing group member can still be alive in another group. Signal 0
+        # checks existence only; permission errors and live PIDs never mean exit.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
     def process(self, pid, pgid):
         value = _BSDInfo()
+        ctypes.set_errno(0)
         count = self.lib.proc_pidinfo(pid, 3, 0, ctypes.byref(value), ctypes.sizeof(value))
         if count != ctypes.sizeof(value):
-            raise OSError('native process identity unavailable')
+            error = ctypes.get_errno()
+            if count != 0 or error != 3:  # ESRCH only, never denial or short data.
+                raise OSError(error, f'native process identity unavailable/short: pid={pid}, bytes={count}')
+            raise DescriptorReadUnavailable(error,
+                f'native process identity unavailable: pid={pid}, bytes={count}/{ctypes.sizeof(value)}')
         if value.pid != pid or value.pgid != pgid or value.start_sec <= 0 or value.start_usec >= 1000000:
             raise OSError('native process identity changed')
         return [pid, pgid, int(value.start_sec), int(value.start_usec)]
@@ -285,7 +302,12 @@ class DarwinDescriptors:
         count = self.lib.proc_pidinfo(pid, 1, 0, values, ctypes.sizeof(values))  # PROC_PIDLISTFDS
         # A zero response may mean denial/exit, not an empty list. BSD identity
         # and an exact second enumeration do not disambiguate every API error.
-        if count <= 0 or count >= ctypes.sizeof(values) or count % ctypes.sizeof(_FDInfo):
+        if count <= 0:
+            if count != 0 or ctypes.get_errno() != 3:
+                raise OSError(ctypes.get_errno(), f'native FD enumeration denied/invalid: pid={pid}, bytes={count}')
+            raise DescriptorReadUnavailable(ctypes.get_errno(),
+                f'native FD enumeration unavailable: pid={pid}, bytes={count}')
+        if count >= ctypes.sizeof(values) or count % ctypes.sizeof(_FDInfo):
             raise OSError('native FD enumeration unavailable/short/saturated')
         rows = [(int(v.fd), int(v.kind)) for v in values[:count // ctypes.sizeof(_FDInfo)]]
         if any(fd < 0 for fd, _ in rows) or len({fd for fd, _ in rows}) != len(rows):
@@ -294,9 +316,14 @@ class DarwinDescriptors:
 
     def vnode(self, pid, fd):
         value = _VnodeFDInfo()
+        ctypes.set_errno(0)
         count = self.lib.proc_pidfdinfo(pid, fd, 1, ctypes.byref(value), ctypes.sizeof(value))
         if count != ctypes.sizeof(value):
-            raise OSError('native vnode metadata unavailable/short')
+            error = ctypes.get_errno()
+            if count != 0 or error not in (3, 9):  # ESRCH / EBADF require confirmation below.
+                raise OSError(error, f'native vnode metadata unavailable/short: pid={pid}, fd={fd}, bytes={count}')
+            raise DescriptorReadUnavailable(error,
+                f'native vnode metadata unavailable/short: pid={pid}, fd={fd}, bytes={count}/{ctypes.sizeof(value)}')
         info = value.vnode.stat
         row = {name: int(getattr(info, name)) for name in (
             'dev', 'ino', 'mode', 'nlink', 'birthtime', 'birthtimensec',
@@ -332,12 +359,14 @@ def _descriptor_key(row):
     return (row['dev'], row['ino'], row['birthtime'], row['birthtimensec'], row['generation'])
 
 
-def observe_group_descriptors(pgid, *, query=None, clock=None):
+def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=()):
     """A bounded sampled set, not an atomic kernel snapshot or a hard cap.
 
     Every PID/start, FD set and vnode identity is checked twice. An exit/reuse
     race invalidates this reading; a later stable empty group is explicit data.
     No error, short buffer or missing field is interpreted as zero allocation.
+    An unavailable read with independently confirmed group departure invalidates
+    the whole round; the wrapper retains metadata and the original retry clock.
     """
     import stat
     import time
@@ -350,52 +379,105 @@ def observe_group_descriptors(pgid, *, query=None, clock=None):
         if clock() - began >= 2.0:
             raise TimeoutError('native descriptor measurement exceeded two seconds')
     pids = query.group(pgid)
+    # lsof may have seen a member before our initial group census. Its absence
+    # from that census alone cannot convert a live group escape into departure.
+    if any(not query.exited(pid) for pid in set(expected_pids)-pids):
+        raise OSError('native group departure without confirmed exit')
     processes, files, holders = [], {}, []
-    for pid in sorted(pids):
+    before, first = None, {}
+    def partial_files():
+        partial = list(files.values())
+        for row in first.values():
+            if stat.S_ISREG(row['mode']) and row['nlink'] == 0:
+                partial.append(dict(row, logical_bytes=row['size'],
+                                    allocated_bytes=row['blocks'] * 512))
+        return partial
+    def read(call, *args):
         budget()
-        before = query.process(pid, pgid)
-        descriptors = query.descriptors(pid)
-        first = {}
-        for fd, kind in descriptors.items():
+        try:
+            return call(*args)
+        except DescriptorReadUnavailable as error:
             budget()
-            if kind == 1:  # SDK PROX_FDTYPE_VNODE, not an executable whitelist.
-                first[fd] = query.vnode(pid, fd)
-        if query.descriptors(pid) != descriptors:
-            raise OSError('native descriptor set changed')
-        for fd, old in first.items():
+            observed = query.group(pgid)
             budget()
-            row = query.vnode(pid, fd)
-            if _descriptor_key(old) != _descriptor_key(row) or old['mode'] != row['mode']:
-                raise OSError('native descriptor identity changed')
-            if not stat.S_ISREG(row['mode']) or (old['nlink'] != 0 and row['nlink'] != 0):
-                continue
-            if row['nlink'] != 0:
-                raise OSError('native unlink state changed')
-            if (row['ino'] <= 0 or row['birthtime'] <= 0 or not 0 <= row['birthtimensec'] < 1000000000
-                    or min(old['size'], row['size'], old['blocks'], row['blocks']) < 0):
-                raise OSError('native descriptor allocation unavailable')
-            # sys/stat.h S_BLKSIZE=512; vinfo_stat is a fixed-width stat64 copy.
-            observed = dict(row, logical_bytes=max(old['size'], row['size']),
-                            allocated_bytes=max(old['blocks'], row['blocks']) * 512)
-            key = _descriptor_key(row)
-            previous = files.get(key)
-            if previous is not None:
-                observed['logical_bytes'] = max(previous['logical_bytes'], observed['logical_bytes'])
-                observed['allocated_bytes'] = max(previous['allocated_bytes'], observed['allocated_bytes'])
-            files[key] = observed
-            holders.append([pid, fd, row['dev'], row['ino']])
-            if len(holders) > 8192:
-                raise OSError('native descriptor aggregate bound exceeded')
-        if query.process(pid, pgid) != before:
-            raise OSError('native process incarnation changed')
-        processes.append(before)
-    if query.group(pgid) != pids:
-        raise OSError('native group membership changed')
-    budget()
-    return {'state': 'observed-open-unlinked', 'pgid': pgid, 'coverage': 'numeric-fds-only',
-            'holders': holders, 'processes': processes, 'files': list(files.values()),
-            'started_monotonic': began, 'finished_monotonic': clock(),
-            'basis': 'reported st_blocks * 512, separate logical bytes; not APFS exclusive'}
+            if error.errno not in (3, 9):
+                raise
+            if pid in observed:
+                # A numeric vnode can close before sizing while its owner lives.
+                if (call != query.vnode or before is None or args[1] in query.descriptors(pid)
+                        or query.process(pid, pgid) != before):
+                    raise
+            elif not query.exited(pid):
+                raise OSError('native group departure without confirmed exit') from error
+            raise DescriptorTopologyInvalidation('native group member departed during descriptor read',
+                diagnostic=dict(pid=pid, process=before, cause=str(error),
+                                before=sorted(pids), after=sorted(observed)),
+                files=partial_files(), processes=[*processes, *([] if before is None else [before])]) from error
+    try:
+        for pid in sorted(pids):
+            budget()
+            before, first = None, {}
+            before = read(query.process, pid, pgid)
+            descriptors = read(query.descriptors, pid)
+            for fd, kind in descriptors.items():
+                budget()
+                if kind == 1:  # SDK PROX_FDTYPE_VNODE, not an executable whitelist.
+                    first[fd] = read(query.vnode, pid, fd)
+            after = read(query.descriptors, pid)
+            if after != descriptors:
+                # Keep all-FD sensitivity, including pipes/sockets. Retrying the
+                # entire broader census is safer than filtering only one FD list.
+                raise DescriptorTopologyInvalidation('native descriptor set changed',
+                    diagnostic=dict(pid=pid, process=before,
+                        added=[[fd,after[fd]] for fd in sorted(after.keys()-descriptors.keys())],
+                        removed=[[fd,descriptors[fd]] for fd in sorted(descriptors.keys()-after.keys())],
+                        kind_changed=[[fd,descriptors[fd],after[fd]] for fd in sorted(descriptors.keys() & after.keys())
+                                      if descriptors[fd] != after[fd]]),
+                    files=partial_files(), processes=[*processes,before])
+            for fd, old in first.items():
+                budget()
+                row = read(query.vnode, pid, fd)
+                if _descriptor_key(old) != _descriptor_key(row) or old['mode'] != row['mode']:
+                    raise OSError('native descriptor identity changed')
+                if not stat.S_ISREG(row['mode']) or (old['nlink'] != 0 and row['nlink'] != 0):
+                    continue
+                if row['nlink'] != 0:
+                    raise OSError('native unlink state changed')
+                if (row['ino'] <= 0 or row['birthtime'] <= 0 or not 0 <= row['birthtimensec'] < 1000000000
+                        or min(old['size'], row['size'], old['blocks'], row['blocks']) < 0):
+                    raise OSError('native descriptor allocation unavailable')
+                # sys/stat.h S_BLKSIZE=512; vinfo_stat is a fixed-width stat64 copy.
+                observed = dict(row, logical_bytes=max(old['size'], row['size']),
+                                allocated_bytes=max(old['blocks'], row['blocks']) * 512)
+                key = _descriptor_key(row)
+                previous = files.get(key)
+                if previous is not None:
+                    observed['logical_bytes'] = max(previous['logical_bytes'], observed['logical_bytes'])
+                    observed['allocated_bytes'] = max(previous['allocated_bytes'], observed['allocated_bytes'])
+                files[key] = observed
+                holders.append([pid, fd, row['dev'], row['ino']])
+                if len(holders) > 8192:
+                    raise OSError('native descriptor aggregate bound exceeded')
+            if read(query.process, pid, pgid) != before:
+                raise OSError('native process incarnation changed')
+            processes.append(before)
+        observed = query.group(pgid)
+        if observed != pids:
+            if any(not query.exited(pid) for pid in pids-observed):
+                raise OSError('native group departure without confirmed exit')
+            raise DescriptorTopologyInvalidation('native group membership changed',
+                diagnostic=dict(before=sorted(pids), after=sorted(observed)),
+                files=list(files.values()), processes=processes)
+        budget()
+        return {'state': 'observed-open-unlinked', 'pgid': pgid, 'coverage': 'numeric-fds-only',
+                'holders': holders, 'processes': processes, 'files': list(files.values()),
+                'started_monotonic': began, 'finished_monotonic': clock(),
+                'basis': 'reported st_blocks * 512, separate logical bytes; not APFS exclusive'}
+
+    except Exception as error:
+        error.partial_measurement = dict(files=partial_files(),
+            processes=[*processes, *([] if before is None or before in processes else [before])])
+        raise
 
 
 def descriptor_allocations(evidence, pgid, *, now=None):
@@ -409,41 +491,7 @@ def descriptor_allocations(evidence, pgid, *, now=None):
             or evidence.get('pgid') != pgid or evidence.get('coverage') != 'complete'
             or evidence.get('reference_coverage') != 'lsof-unlinked-cross-check'):
         refuse()
-    began, end = evidence.get('started_monotonic'), evidence.get('finished_monotonic')
-    if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (began, end, now))
-            or not 0 <= began <= end <= now or now-began >= 6.0):
-        refuse()
-    processes, files = evidence.get('processes'), evidence.get('files')
-    if not isinstance(processes, list) or not isinstance(files, list) or len(processes) > 4096 or len(files) > 8192:
-        refuse()
-    seen = set()
-    for item in processes:
-        if (not isinstance(item, list) or len(item) != 4 or any(type(v) is not int for v in item)
-                or item[0] <= 0 or item[0] in seen or item[1] != pgid or item[2] <= 0 or not 0 <= item[3] < 1000000):
-            refuse()
-        seen.add(item[0])
-    if files and not processes:
-        refuse()
-    allocations, identities = {}, {}
-    for row in files:
-        fields = ('dev','ino','mode','nlink','birthtime','birthtimensec','generation',
-                  'logical_bytes','allocated_bytes','size','blocks','mtime','mtimensec')
-        if (not isinstance(row, dict) or any(type(row.get(k)) is not int or (row[k] < 0 and k != 'dev') for k in fields)
-                or row['ino'] <= 0 or row['birthtime'] <= 0 or row['birthtimensec'] >= 1000000000
-                or row['allocated_bytes'] % 512 or row['nlink'] != 0
-                or not -(2**31) <= row['dev'] < 2**31 or row['mtimensec'] >= 10**9
-                or row['logical_bytes'] < row['size'] or row['allocated_bytes'] < row['blocks'] * 512):
-            refuse()
-        import stat
-        if not stat.S_ISREG(row['mode']):
-            refuse()
-        key = (row['dev'], row['ino'], descriptor_birth(row))
-        exact = _descriptor_key(row)
-        if key in identities and identities[key] != exact:
-            raise OSError('ambiguous native birth identity')
-        identities[key] = exact
-        allocations[key] = max(allocations.get(key, 0), row['logical_bytes'], row['allocated_bytes'])
-    return allocations
+    return descriptor_measurements(evidence, pgid, now=now, complete=True)
 
 
 def unlinked_references(raw):
@@ -498,3 +546,78 @@ def unlinked_references(raw):
     if lines and not result:
         raise OSError('native reference census incomplete')
     return result
+
+
+class DescriptorTopologyInvalidation(Exception):
+    """A completed sampled round lost topology, never a successful zero read.
+
+    Only this type may retry. Metadata already seen remains a lower bound that
+    the wrapper must carry into a complete round or refuse to publish.
+    """
+    def __init__(self, reason, *, diagnostic, files, processes):
+        super().__init__(reason)
+        self.diagnostic = diagnostic
+        self.files = files
+        self.processes = processes
+
+
+class DescriptorReadUnavailable(OSError):
+    """A syscall supplied no usable metadata, not an incarnation mismatch.
+
+    The caller may classify this as turnover only after a separate census
+    confirms exit, or an exact descriptor is confirmed closed in the same
+    process incarnation. Group absence alone never establishes exit.
+    """
+
+
+def descriptor_measurements(evidence, pgid, *, now=None, complete=False):
+    """Validate byte lower bounds without asserting current reference coverage.
+
+    Original timing and process identities travel with every partial batch.
+    Historical charges can be retained after this evidence ceases to be fresh;
+    admission of a new batch, unlike reading an established charge, is timed.
+    """
+    import math
+    import time
+    now = time.monotonic() if now is None else now
+    def refuse():
+        raise OSError('native descriptor measurement incomplete/invalid/stale')
+    if (not isinstance(evidence, dict) or evidence.get('pgid') != pgid
+            or evidence.get('state') != 'observed-open-unlinked'
+            or evidence.get('coverage') != ('complete' if complete else 'partial-measurement')):
+        refuse()
+    began, end = evidence.get('started_monotonic'), evidence.get('finished_monotonic')
+    if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (began, end, now))
+            or not 0 <= began <= end <= now or now-began >= 6.0):
+        refuse()
+    processes, files = evidence.get('processes'), evidence.get('files')
+    if not isinstance(processes, list) or not isinstance(files, list) or len(processes) > 4096 or len(files) > 8192:
+        refuse()
+    seen = set()
+    for item in processes:
+        if (not isinstance(item, list) or len(item) != 4 or any(type(v) is not int for v in item)
+                or item[0] <= 0 or item[0] in seen or item[1] != pgid or item[2] <= 0 or not 0 <= item[3] < 1000000):
+            refuse()
+        seen.add(item[0])
+    if files and not processes:
+        refuse()
+    allocations, identities = {}, {}
+    for row in files:
+        fields = ('dev','ino','mode','nlink','birthtime','birthtimensec','generation',
+                  'logical_bytes','allocated_bytes','size','blocks','mtime','mtimensec')
+        if (not isinstance(row, dict) or any(type(row.get(k)) is not int or (row[k] < 0 and k != 'dev') for k in fields)
+                or row['ino'] <= 0 or row['birthtime'] <= 0 or row['birthtimensec'] >= 1000000000
+                or row['allocated_bytes'] % 512 or row['nlink'] != 0
+                or not -(2**31) <= row['dev'] < 2**31 or row['mtimensec'] >= 10**9
+                or row['logical_bytes'] < row['size'] or row['allocated_bytes'] < row['blocks'] * 512):
+            refuse()
+        import stat
+        if not stat.S_ISREG(row['mode']):
+            refuse()
+        key = (row['dev'], row['ino'], descriptor_birth(row))
+        exact = _descriptor_key(row)
+        if key in identities and identities[key] != exact:
+            raise OSError('ambiguous native birth identity')
+        identities[key] = exact
+        allocations[key] = max(allocations.get(key, 0), row['logical_bytes'], row['allocated_bytes'])
+    return allocations

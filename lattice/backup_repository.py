@@ -118,7 +118,7 @@ def progress(request, staging, sampled):
     return result
 
 
-def capture(request, attempt, *, inherited_fds):
+def capture(request, attempt, *, inherited_fds, managed_operation_fd=None):
     from . import backup_worker as worker
     from .repository_checkpoint import Checkpoints
     backend = request['backend']
@@ -132,20 +132,30 @@ def capture(request, attempt, *, inherited_fds):
     config = CaptureLimits(**request['capture_limits'])
     def cancelled():
         return (attempt / 'cancel.json').exists()
+    launch = worker._read(attempt/'launch.json')
+    managed = launch.get('lifetime_route') == 'launchd-foreground-v1'
+    if managed != (managed_operation_fd is not None):
+        raise OSError('managed capture requires transferred repository description')
+    if managed and managed_operation_fd not in inherited_fds:
+        raise OSError('managed repository description not inherited')
     lease = OperationLease.inherited(backend['repository'],
-        worker._read(attempt / 'launch.json')['operation_fd'])
+        managed_operation_fd if managed else launch['operation_fd'])
     resources = JobResources(directory=attempt, max_spool_bytes=config.max_spool_bytes,
         deadline=time.monotonic()+config.deadline_seconds, cancel=cancelled)
     with operation(backend['repository'], borrow=lease), observed_operation(
             backend['repository'], backend['control'], lease,
-            execution='capture-'+request['job_id'], resources=resources, outputs=(attempt.parent.parent,), min_free_bytes=limits.min_free_bytes):
+            execution='capture-'+request['job_id'], resources=resources, outputs=(attempt.parent.parent,), min_free_bytes=limits.min_free_bytes) as ledger:
+        if managed:
+            from .launchd_backup import guardian
+            authority = guardian(ledger, attempt, inherited_fds)
+            ledger.bind_native_guardian(authority)
         pressure = PhasePressure(backend['control'],
             growth_bytes=request['limits'].get('max_volume_growth_bytes'), min_free_bytes=limits.min_free_bytes)
         def stopped():
             pressure.check()
             return cancelled()
         repo = Repository(backend['repository'], backend['kit'], backend['control'],
-            limits=limits, cancel=stopped, inherited_fds=inherited_fds)
+            limits=limits, cancel=stopped, inherited_fds=inherited_fds, native_route_required=managed)
         with repo.operation(lease), closing(Checkpoints(repo)) as store:
             from .payload_scratch import PayloadScratch
             with closing(PayloadScratch(repo.path, repo.control,
@@ -222,12 +232,23 @@ def record_success(request, home, attempt_id):
         'receipt_sha256': worker._digest(attempt / 'result.json'), 'attempt_id': attempt_id,
         'repository_id': request['backend']['repository_id'], 'snapshot': receipt['repository_snapshot'],
         'checkpoint_sha256': receipt['checkpoint_sha256']}
+    launch = worker._read(attempt/'launch.json')
+    if launch.get('lifetime_route') == 'launchd-foreground-v1':
+        from .finalization_tail import current
+        tail = current()
+        if tail is None or tail.body['phase'] != 'publishing':
+            raise OSError('managed success requires accounted independent finalizer')
+        success['managed_finalization'] = dict(home=str(home), attempt_id=attempt_id)
     worker._atomic(home / 'native-success.json', success)
     return success
 
 
 def successful_receipt(request, home):
-    """Read-only completion authority independent of retired capture payload."""
+    """Acknowledge durable completion independently of retired capture payload.
+
+    Managed completion idempotently flushes its accepted finalizer pair under
+    the finalizer gate. It never writes records or accepts provisional bytes.
+    """
     from . import backup_worker as worker
     path = home / 'native-success.json'
     if not path.exists():
@@ -236,6 +257,15 @@ def successful_receipt(request, home):
     attempt = success['attempt_id']
     if not isinstance(attempt, str) or len(attempt) != 32 or any(c not in '0123456789abcdef' for c in attempt):
         raise OSError('invalid successful worker attempt')
+    launch = worker._read(home/'attempts'/attempt/'launch.json')
+    if launch.get('lifetime_route') == 'launchd-foreground-v1':
+        from .finalization_tail import completed
+        tail = completed(home, attempt)
+        if tail is None or not tail['result'].get('success_published'):
+            return None  # Visible success bytes alone never authorize disposal.
+        if (tail['result']['success'] != worker._digest(path)
+                or tail['result']['receipt'] != worker._digest(home/'attempts'/attempt/'result.json')):
+            raise OSError('managed success differs from committed finalizer tail')
     result = home / 'attempts' / attempt / 'result.json'
     receipt = worker._read(result)
     verify_receipt(request, receipt)
@@ -249,20 +279,26 @@ def successful_receipt(request, home):
     return success, receipt
 
 
-def retire_success(request, home, lease):
-    from . import backup_worker as worker
-    from .payload_scratch import PayloadScratch, drain
+def retire_success(request, home, lease, *, worker_fd=None, resume=False):
     found = successful_receipt(request, home)
     if found is None:
         return None  # Awaiting worker acknowledgment; no disposal authority.
-    success, receipt = found
-    backend = request['backend']
-    with closing(PayloadScratch(backend['repository'], backend['control'],
-            'backup-' + request['job_id'], payload_binding(request), lease)) as scratch:
-        scratch.authorize(success)
-    drain(backend['repository'], backend['control'], lease)
-    with closing(PayloadScratch(backend['repository'], backend['control'],
-            'backup-' + request['job_id'], payload_binding(request), lease)) as scratch:
-        result = scratch.status()
-    worker._atomic(home / 'payload-retirement.json', result)
-    return result
+    from . import backup_worker as worker
+    launch = worker._read(home/'attempts'/found[0]['attempt_id']/'launch.json')
+    if launch.get('lifetime_route') != 'launchd-foreground-v1':
+        from .payload_scratch import PayloadScratch, drain
+        success, receipt = found
+        backend = request['backend']
+        with closing(PayloadScratch(backend['repository'], backend['control'],
+                'backup-' + request['job_id'], payload_binding(request), lease)) as scratch:
+            scratch.authorize(success)
+        drain(backend['repository'], backend['control'], lease)
+        with closing(PayloadScratch(backend['repository'], backend['control'],
+                'backup-' + request['job_id'], payload_binding(request), lease)) as scratch:
+            result = scratch.status()
+        worker._atomic(home / 'payload-retirement.json', result)
+        return result
+    if worker_fd is None:
+        raise OSError('payload retirement requires live worker exclusion')
+    from .payload_retirement import retire
+    return retire(request, home, lease, worker_fd=worker_fd, resume=resume)

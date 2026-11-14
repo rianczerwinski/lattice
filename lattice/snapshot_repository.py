@@ -160,23 +160,32 @@ def stage_verified(path, expected, write, *, check, checkpoint=None, source=None
     candidate = candidates / (path.name + '.' + uuid.uuid4().hex + '.tmp')
     if observer is not None:
         observer.watch(candidate)
-    if source is None:
-        with candidate.open('xb') as outgoing:
-            os.chmod(candidate, 0o600)
-            write(outgoing)
-            outgoing.flush()
-            if checkpoint is None:
-                sync_file(outgoing.fileno())
-        observed = identity(candidate, check)
-    else:
-        from .snapshot_capture import copy_extent, _identity
-        planned = _identity(os.stat(source, follow_symlinks=False))
-        if int(planned[2]) != expected[1]:
-            raise OSError('logical admission source differs in size')
-        # The transport hashes its independent clone (or bounded fallback).
-        # Reuse that result; native readback remains a separate oracle.
-        observed = copy_extent(source, candidate, planned, check,
-                               durable=checkpoint is None, exact_object=True)
+    try:
+        if source is None:
+            with candidate.open('xb') as outgoing:
+                os.chmod(candidate, 0o600)
+                write(outgoing)
+                outgoing.flush()
+                if checkpoint is None:
+                    sync_file(outgoing.fileno())
+            observed = identity(candidate, check)
+        else:
+            from .snapshot_capture import copy_extent, _identity
+            planned = _identity(os.stat(source, follow_symlinks=False))
+            if int(planned[2]) != expected[1]:
+                raise OSError('logical admission source differs in size')
+            # The transport hashes its independent clone (or bounded fallback).
+            # Reuse that result; native readback remains a separate oracle.
+            observed = copy_extent(source, candidate, planned, check,
+                                   durable=checkpoint is None, exact_object=True)
+    except BaseException as error:
+        if observer is not None:
+            try:
+                observer.settle(candidate)
+            except BaseException as accounting:
+                raise BaseExceptionGroup('staging write and closed allocation measurement failed',
+                    [error, accounting]) from None
+        raise
     if observed != expected:
         raise OSError('logical admission source differs')
     if observer is not None:
@@ -277,10 +286,11 @@ class RepositoryLimits:
 
 
 class Repository:
-    def __init__(self, repository, kit, control, *, limits=RepositoryLimits(), cancel=None, fault=None, inherited_fds=()):
+    def __init__(self, repository, kit, control, *, limits=RepositoryLimits(), cancel=None, fault=None, inherited_fds=(), native_route_required=False):
         # Borrow live open descriptions from the enclosing owner. The owner
         # keeps them open for this instance's lifetime; children retain their
         # copies even when capture or supervisor exits abruptly.
+        self.native_route_required = native_route_required
         self.inherited_fds = tuple(dict.fromkeys(inherited_fds))
         for fd in self.inherited_fds:
             os.fstat(fd)
@@ -332,6 +342,7 @@ class Repository:
         item.binary, item.limits = kit / 'restic', limits
         item.cancel, item.commands = None, 0
         item.inherited_fds = ()
+        item.native_route_required = False
         item.run(['init', '--repository-version', '2'])
         config = strict_json_loads(item.run(['cat', 'config']).read_bytes())
         atomic(kit / 'recovery.json', {'contract_version': 'LatticeRepositoryRecovery/1.0',
@@ -378,6 +389,8 @@ class Repository:
         home = self.control / ('native-' + token)
         observer = allocation_observer()
         native = observer.prepare_native(self.path,self.control,home,arguments) if observer is not None and hasattr(observer,'prepare_native') else None
+        if self.native_route_required and native is None:
+            raise OSError('managed native route missing concrete lifecycle bridge; dispatch refused')
         if observer is not None and native is None:
             observer.watch(home, tree=True)
         home.mkdir(mode=0o700)
@@ -400,80 +413,96 @@ class Repository:
             *((self._lock,) if getattr(self, '_lock', None) is not None else ()))))
         for fd in descriptors:
             os.fstat(fd)
-        with stdout.open('xb') as out, stderr.open('xb') as err:
-            if payload is not None:
-                payload.created(stdout)
-            process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                       start_new_session=native is None, pass_fds=descriptors)
-            command_error = settlement_error = None
-            try:
-                if native is not None:
-                    native.started(process)
-                elif observer is not None:
-                    try:
-                        pgid = os.getpgid(process.pid)
-                    except ProcessLookupError:
-                        # An already reaped/terminated child cannot retain a new
-                        # session's descriptors; named outputs still sampled.
-                        pgid = process.pid
-                    observer.native_started(process.pid, home, pgid=pgid)
-                while True:
-                    if observer is not None:
-                        observer.tick()
-                    if self.cancel is not None and self.cancel():
-                        raise SnapshotCancelled('native repository command cancelled; intent retained')
-                    if time.monotonic() - started > self.limits.command_seconds:
-                        raise SnapshotResourceRefusal('native command deadline; intent retained')
-                    if stdout.stat().st_size > limit or stderr.stat().st_size > self.limits.command_output_bytes:
-                        raise SnapshotResourceRefusal('native command output budget')
-                    if shutil.disk_usage(self.control).free < self.limits.min_free_bytes:
-                        raise SnapshotResourceRefusal('native command free space budget')
-                    try:
-                        process.wait(timeout=1.0)
-                        break
-                    except subprocess.TimeoutExpired:
-                        atomic(home / 'progress.json', {'pid': process.pid, 'elapsed_seconds': time.monotonic()-started,
-                               'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size,
-                               'cpu_seconds': None, 'rss_bytes': None, 'resource_basis': 'sampled output/free space; native CPU/RSS unknown'})
-                if stdout.stat().st_size > limit or stderr.stat().st_size > self.limits.command_output_bytes:
-                    raise SnapshotResourceRefusal('native command output budget')
-                if process.returncode != 0:
-                    raise NativeCommandFailure(arguments[0], process.returncode, home)
-            except BaseException as error:
-                command_error = error
-                try:
-                    if process.poll() is None:
-                        process.terminate() if native is not None else os.killpg(process.pid, signal.SIGTERM)
-                        try:
-                            process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            process.kill() if native is not None else os.killpg(process.pid, signal.SIGKILL)
-                            process.wait(timeout=2)
-                except BaseException as termination:
-                    command_error = BaseExceptionGroup('native command and termination failed', [error, termination])
-            finally:
+        out = err = None
+        execution_error = None
+        try:
+            with stdout.open('xb') as out, stderr.open('xb') as err:
+                if payload is not None:
+                    payload.created(stdout)
+                process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                           start_new_session=native is None, pass_fds=descriptors)
+                command_error = settlement_error = None
                 try:
                     if native is not None:
-                        native.finish(process)
+                        native.started(process)
                     elif observer is not None:
-                        observer.native_finished(process.pid, home)
+                        try:
+                            pgid = os.getpgid(process.pid)
+                        except ProcessLookupError:
+                            # An already reaped/terminated child cannot retain a new
+                            # session's descriptors; named outputs still sampled.
+                            pgid = process.pid
+                        observer.native_started(process.pid, home, pgid=pgid)
+                    while True:
+                        if observer is not None:
+                            observer.tick()
+                        if self.cancel is not None and self.cancel():
+                            raise SnapshotCancelled('native repository command cancelled; intent retained')
+                        if time.monotonic() - started > self.limits.command_seconds:
+                            raise SnapshotResourceRefusal('native command deadline; intent retained')
+                        if stdout.stat().st_size > limit or stderr.stat().st_size > self.limits.command_output_bytes:
+                            raise SnapshotResourceRefusal('native command output budget')
+                        if shutil.disk_usage(self.control).free < self.limits.min_free_bytes:
+                            raise SnapshotResourceRefusal('native command free space budget')
+                        try:
+                            process.wait(timeout=1.0)
+                            break
+                        except subprocess.TimeoutExpired:
+                            atomic(home / 'progress.json', {'pid': process.pid, 'elapsed_seconds': time.monotonic()-started,
+                                   'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size,
+                                   'cpu_seconds': None, 'rss_bytes': None, 'resource_basis': 'sampled output/free space; native CPU/RSS unknown'})
+                    if stdout.stat().st_size > limit or stderr.stat().st_size > self.limits.command_output_bytes:
+                        raise SnapshotResourceRefusal('native command output budget')
+                    if process.returncode != 0:
+                        raise NativeCommandFailure(arguments[0], process.returncode, home)
                 except BaseException as error:
-                    settlement_error = error
-                elapsed = time.monotonic()-started
-                self.command_seconds = getattr(self, 'command_seconds', 0.0) + elapsed
-                errors = [error for error in (command_error, settlement_error) if error is not None]
+                    command_error = error
+                    try:
+                        if process.poll() is None:
+                            process.terminate() if native is not None else os.killpg(process.pid, signal.SIGTERM)
+                            try:
+                                process.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                process.kill() if native is not None else os.killpg(process.pid, signal.SIGKILL)
+                                process.wait(timeout=2)
+                    except BaseException as termination:
+                        command_error = BaseExceptionGroup('native command and termination failed', [error, termination])
+                finally:
+                    try:
+                        if native is not None:
+                            native.finish(process)
+                        elif observer is not None:
+                            observer.native_finished(process.pid, home)
+                    except BaseException as error:
+                        settlement_error = error
+                    elapsed = time.monotonic()-started
+                    self.command_seconds = getattr(self, 'command_seconds', 0.0) + elapsed
+                    errors = [error for error in (command_error, settlement_error) if error is not None]
+                    try:
+                        atomic(home / 'result.json', {'returncode': process.poll(), 'elapsed_seconds': elapsed,
+                            'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size,
+                            'command_error': native_error_record(command_error),
+                            'settlement_error': native_error_record(settlement_error),
+                            'settled': settlement_error is None and process.poll() is not None and not hasattr(native, 'completed'),
+                            'scope_completion_authority': 'allocation-ledger' if hasattr(native, 'completed') else 'runner'})
+                    except BaseException as reporting:
+                        errors.append(reporting)
+                    if len(errors) > 1:
+                        raise BaseExceptionGroup('native execution/completion failed; retained causes', errors) from None
+                    if errors:
+                        raise errors[0]
+        except BaseException as error:
+            execution_error = error
+            raise
+        finally:
+            if native is not None and hasattr(native, 'completed') and out is not None and err is not None:
                 try:
-                    atomic(home / 'result.json', {'returncode': process.poll(), 'elapsed_seconds': elapsed,
-                        'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size,
-                        'command_error': native_error_record(command_error),
-                        'settlement_error': native_error_record(settlement_error),
-                        'settled': settlement_error is None and process.poll() is not None})
-                except BaseException as reporting:
-                    errors.append(reporting)
-                if len(errors) > 1:
-                    raise BaseExceptionGroup('native execution/completion failed; retained causes', errors) from None
-                if errors:
-                    raise errors[0]
+                    native.completed((out, err))
+                except BaseException as completion:
+                    if execution_error is not None:
+                        raise BaseExceptionGroup('native execution and closed-scope completion failed',
+                            [execution_error, completion]) from None
+                    raise
         if payload is not None:
             payload.ready(stdout)
         return stdout

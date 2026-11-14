@@ -127,7 +127,7 @@ def test_legacy_unresolved_home_survives_settle_and_reopen(ledger_factory):
     assert charge(resumed, member) == amount(member)
     assert resumed.get('native:123') == registration
     # This unit must never retire registrations or synthesize command history.
-    assert resumed.db.execute("SELECT name FROM sqlite_master WHERE name='command_history'").fetchone() is None
+    assert resumed.db.execute('SELECT count(*) FROM command_history').fetchone() == (0,)
 
 
 def test_changed_directory_fence_restarts_before_complete(ledger_factory, monkeypatch):

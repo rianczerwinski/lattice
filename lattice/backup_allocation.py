@@ -66,7 +66,8 @@ class AllocationLedger:
     """
     def __init__(self, home, *, roots, execution, lease, repository,
                  excluded=(), freshness=6.0, max_entries=8192, check=lambda: None, volatile_roots=(),
-                 max_sample_entries=8192):
+                 max_sample_entries=8192, persistent_journal=False):
+        self.persistent_journal = persistent_journal
         self.home, self.repository = Path(home), Path(repository)
         self.lease, self.execution, self.check = lease, execution, check
         self.roots = {str(Path(p)): d for p, d in roots.items()}
@@ -80,6 +81,7 @@ class AllocationLedger:
         # Inventory page size remains independent of the aggregate sample bound.
         self.max_sample_entries = max_sample_entries
         self.native = {}
+        self.native_guardian = None
         self.native_observer = None
         self.resources = None
         self.observation_path = self.home / "observation.json"
@@ -109,7 +111,9 @@ class AllocationLedger:
         self.db = sqlite3.connect(self.home/'ledger.sqlite3')
         self._registered = None
         self._primary_resources = None
-        self.db.executescript('''PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+        mode = 'PERSIST' if self.persistent_journal else 'DELETE'
+        self.db.execute('PRAGMA journal_mode='+mode)
+        self.db.executescript('''PRAGMA synchronous=FULL;
             PRAGMA fullfsync=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY;
             CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v TEXT);
             CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,domain TEXT,dev INTEGER,ino INTEGER,birth TEXT,base INTEGER,amount INTEGER,mutable INTEGER DEFAULT 0);
@@ -151,6 +155,7 @@ class AllocationLedger:
                 if '-tmp-' in Path(name).name:
                     self.db.execute('UPDATE files SET mutable=1 WHERE path=?',(name,))
             self.put('repository-temp-discovery','1')
+        self.db.execute('CREATE TABLE IF NOT EXISTS command_history(id TEXT PRIMARY KEY,attempt TEXT,record TEXT NOT NULL)')
         self.db.commit()
         self.baseline = self.get('baseline')
 
@@ -235,6 +240,51 @@ class AllocationLedger:
             finally:
                 self.busy = previous
         self.db.set_progress_handler(progress, 1000)
+
+    def prepare_native(self, repository, control, home, arguments):
+        if self.native_guardian is None:
+            return None
+        from .native_lifecycle import NativeCommand
+        return NativeCommand(self, repository, control, home, arguments)
+
+    def prepare_readback(self, repository, control, target, snapshot):
+        # Preserve pre-mkdir ownership checks on both ordinary and explicit
+        # guardian routes. The restore command independently retains this scope.
+        if Path(repository) != self.repository:
+            raise OSError('readback repository differs from allocation owner')
+        self.domain(target)
+        self.watch(target, tree=True)
+
+    @ledger_serialized
+    def retire_resource_paths(self, paths, resources):
+        """Close final resource references and membership in one ledger gate.
+
+        Ordinary JobResources has active refcounts, without rehearsal pins.
+        Overlapping unresolved command scopes retain independent H2 authority.
+        """
+        paths = tuple(map(Path, paths))
+        before = {path: resources.paths[path] for path in paths}
+        retiring = [path for path, count in before.items()
+                    if count == 1 and not path.is_relative_to(self.home)]
+        self._closed_measurement(retiring)
+        self.tick(force=True)
+        try:
+            self.db.execute('BEGIN IMMEDIATE')
+            self._retire_membership(retiring)
+            for path, count in before.items():
+                if resources.paths.get(path) != count:
+                    raise OSError('resource references changed during closure')
+                if count == 1:
+                    del resources.paths[path]
+                else:
+                    resources.paths[path] = count - 1
+            if time.monotonic()-_OBSERVATION.get()[1] >= self.freshness:
+                raise SnapshotResourceRefusal('resource retirement stale')
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            resources.paths.update(before)
+            raise
 
     @staticmethod
     def safe(path):
@@ -480,13 +530,7 @@ class AllocationLedger:
         # an exact birth/generation collision refuses instead of aliasing history.
         from .backup_observation import descriptor_allocations, descriptor_birth
         allocations = descriptor_allocations(evidence, pgid)
-        for row in evidence['files']:
-            key = 'native-birth:'+json.dumps([row['dev'],row['ino'],descriptor_birth(row)])
-            exact = json.dumps([row['birthtime'],row['birthtimensec'],row['generation']])
-            prior = self.db.execute('SELECT v FROM state WHERE k=?',(key,)).fetchone()
-            if prior is not None and prior[0] != exact:
-                raise OSError('ambiguous native birth across allocation observations')
-            self.db.execute('INSERT OR IGNORE INTO state VALUES(?,?)',(key,exact))
+        self._native_births(evidence['files'])
         self._charge_anonymous(allocations, 'native-temporary')
 
     def _charge_anonymous(self, allocations, default_domain='metadata'):
@@ -561,7 +605,7 @@ class AllocationLedger:
                         raise SnapshotResourceRefusal('allocation sampling work bound exceeded: '+stage)
                     work['consumed'] += amount
                     work['by_stage'][stage] = work['by_stage'].get(stage,0)+amount
-            budget('pending-writers',len(self.pending)+len(self.pending_anonymous))
+            budget('pending-writers', len(self.pending)+len(self.pending_anonymous))
             self._flush()
             config=json.loads(self.get('config'))
             for root,anchor in config['anchors'].items():
@@ -569,47 +613,45 @@ class AllocationLedger:
                 info=self.safe(root).stat()
                 if [info.st_dev,info.st_ino] != anchor:
                     raise OSError('allocation ownership root replaced')
-            # Indexed ranges avoid scanning unrelated durable state/history.
-            registrations = [(key,json.loads(raw)) for key,raw in self.db.execute(
-                "SELECT k,v FROM state WHERE k>='native:' AND k<'native;' ORDER BY k LIMIT ?",
-                (self.max_sample_entries+1,))]
-            budget('native-registrations',len(registrations))
+                self._record(Path(root),self.roots[root],info=info)
+            # BINARY prefix ranges use state.k's index even when native-birth
+            # history grows. Default SQLite LIKE need not use that index.
+            # Read a bounded registration population once, not once per watch.
+            registrations = [(key, json.loads(raw)) for key,raw in self.db.execute(
+                "SELECT k,v FROM state WHERE k>='native:' AND k<'native;' ORDER BY k LIMIT ?", (self.max_sample_entries+1,))]
+            budget('native-registrations', len(registrations))
             native_homes = {Path(item['home']) for key,item in registrations}
-            for key,raw in self.db.execute(
-                    "SELECT k,v FROM state WHERE k>='watch:' AND k<'watch;' ORDER BY k LIMIT ?",
-                    (self.max_sample_entries+1,)).fetchall():
+            guardian_homes = {}
+            for key,item in registrations:
+                if item.get('guardian') is not None:
+                    scope = json.dumps(item['guardian'],sort_keys=True)
+                    guardian_homes.setdefault(scope,set()).add(Path(item['home']))
+            # Unresolved command intent is coverage authority independently of
+            # ordinary payload settlement and closed-resource watch retirement.
+            # Only transactional command retirement removes this authority.
+            command_scopes = set()
+            for key,item in registrations:
+                for name in item.get('scopes', ()):
+                    budget('command-scope-references')
+                    path = Path(name)
+                    if path not in command_scopes:
+                        command_scopes.add(path)
+                        self._tree_writers(path,lambda: budget('command-scope-members'))
+            for key, raw in self.db.execute("SELECT k,v FROM state WHERE k>='watch:' AND k<'watch;' ORDER BY k LIMIT ?", (self.max_sample_entries+1,)).fetchall():
                 budget('watches')
                 path=Path(key[6:]); item=json.loads(raw)
+                if item['tree'] and path in command_scopes:
+                    continue  # Already measured from the independent authority.
                 self._record(path,item['domain'],mutable=not item['tree'])
                 if item['tree'] and path.exists():
                     self._tree_writers(path,lambda: budget('tree-members'))
-            # A legacy unresolved registration remains authoritative even when
-            # ordinary payload/resource settlement has removed its watch.
-            for path in native_homes:
-                budget('native-scopes')
-                self._tree_writers(path,lambda: budget('native-scope-members'))
-            # Stat directory signatures, never all retained file members.
-            for name,dev,ino,mtime,ctime in self.db.execute('SELECT path,dev,ino,mtime,ctime FROM dirs WHERE recurring=1'):
-                budget('directories')
-                try:
-                    info=Path(name).lstat()
-                except FileNotFoundError:
-                    continue  # Qualified disposal grants no credit.
-                if not stat.S_ISDIR(info.st_mode) or (info.st_dev,info.st_ino)!=(dev,ino):
-                    raise OSError('allocation directory replaced')
-                if signature(info)!=(dev,ino,mtime,ctime):
-                    self.db.execute('UPDATE dirs SET scanned=0,offset=0,skipped=0 WHERE path=?',(name,))
-            while row := self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE recurring=1 AND scanned=0 LIMIT 1').fetchone():
-                budget('directory-pages')
-                self._page(row,baseline=False,deadline=began+self.freshness,
-                           visit=lambda: budget('membership-entries'))
-            for name,domain in self.db.execute('SELECT path,domain FROM files WHERE mutable=1 LIMIT ?',
-                                              (self.max_sample_entries+1,)).fetchall():
-                budget('mutable-writers')
-                if not Path(name).exists():
-                    self.db.execute('UPDATE files SET mutable=0 WHERE path=?',(name,))
-                else:
-                    self._record(Path(name),domain,mutable=True)
+            # Legacy numeric registrations have no explicit scopes. Preserve
+            # their independent coverage after generic watch removal.
+            for key, item in registrations:
+                if not item.get('scopes') and item.get('command_state') != 'guardian':
+                    budget('legacy-native-scopes')
+                    self._tree_writers(Path(item['home']), lambda: budget('legacy-native-members'))
+            self._sample_membership(budget, began)
             domains={d:{'coverage':'complete','retained_baseline_bytes':0,'positive_growth_bytes':0} for d in DOMAINS}
             for domain,base,growth in self.db.execute('SELECT domain,base,growth FROM totals'):
                 domains[domain]['retained_baseline_bytes']=base
@@ -628,13 +670,15 @@ class AllocationLedger:
             for job in jobs:
                 # sample() does not invoke cancellation; caller already polls.
                 resource_began = time.monotonic()
-                budget('resource-paths',len(job.paths))
+                # JobResources.sample walks this set before returning. Refuse
+                # an over-bound pinned history before entering that walk.
+                budget('resource-paths', len(job.paths))
                 job.sample()
-                resource_start = getattr(job,'observed_start',resource_began)
-                if (type(resource_start) not in (int,float) or not math.isfinite(resource_start)
+                resource_start = getattr(job, 'observed_start', resource_began)
+                if (type(resource_start) not in (int, float) or not math.isfinite(resource_start)
                         or not 0 <= resource_start <= time.monotonic()):
                     raise OSError('registered resource observation start unavailable/stale')
-                began = min(began,resource_began,resource_start)
+                began = min(began, resource_began, resource_start)
                 for path in tuple(job.paths):
                     if not Path(path).is_relative_to(self.home):
                         self._record(Path(path), self.domain(path), mutable=True)
@@ -647,7 +691,7 @@ class AllocationLedger:
                 raise OSError('active allocation observer requires JobResources')
             key = 'resources:'+str(os.getpid())
             self._flush()
-            self.put(key, json.dumps({'started_monotonic':began,'sampled_monotonic':time.monotonic()}))
+            self.put(key, json.dumps({'started_monotonic':began, 'sampled_monotonic':time.monotonic()}))
             peer_state = 'not-required'
             if self.required_peer is not None:
                 pid, launched = self.required_peer
@@ -656,28 +700,54 @@ class AllocationLedger:
                 peer = None if raw is None else json.loads(raw)
                 since = launched if peer is None else peer.get('started_monotonic')
                 finished = since if peer is None else peer.get('sampled_monotonic')
-                if (any(type(v) not in (int,float) or not math.isfinite(v) for v in (since,finished))
+                if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (since, finished))
                         or not 0 <= since <= finished <= time.monotonic()
                         or time.monotonic()-since >= self.freshness):
                     raise OSError('capture child resource accounting stale/unavailable')
-                began = min(began,since)
+                began = min(began, since)
             # Registered writers may have updated the persisted high-water rows.
             for domain,base,growth in self.db.execute('SELECT domain,base,growth FROM totals'):
                 domains[domain]['positive_growth_bytes'] = growth + (own if domain == 'control' else 0)
             native=[]
             # State is shared under ledger.lock. Parent queries actual native
             # groups independently, including while the child waits in Restic.
+            observed_guardians = set()
             for key,item in registrations:
-                pid,home,pgid = int(key[7:]),Path(item['home']),item['pgid']
+                home,pgid = Path(item['home']),item['pgid']
+                if pgid is None:
+                    raise OSError('native pre-dispatch scope awaits PID attachment')
+                guardian = item.get('guardian')
+                if guardian is not None:
+                    scope = json.dumps(guardian,sort_keys=True)
+                    if (guardian.get('pgid') != pgid or guardian.get('execution') != self.execution
+                            or guardian.get('baseline') != self.baseline):
+                        raise OSError('native census guardian registration differs')
+                    if scope in observed_guardians:
+                        continue  # All row authorities still validated above.
+                    anchor = self.get('native-census:'+guardian['settlement_id'])
+                    # Legacy rows keep their original per-home census. Only
+                    # explicit registration can mint a shared observer anchor.
+                    if anchor is not None:
+                        anchor = json.loads(anchor)
+                        if anchor['guardian'] != guardian or Path(anchor['home']) not in guardian_homes[scope]:
+                            raise OSError('native census anchor outside retained guardian coverage')
+                        observed_guardians.add(scope)
+                        home = Path(anchor['home'])
                 if native_observer is None:
                     raise OSError('native open-unlinked observer unavailable')
                 budget('native-censuses')
-                evidence=native_observer(pgid,home)
+                if native_observer is native_unlinked:
+                    evidence = native_observer(pgid, home, retain=lambda batch: self._retain_native(batch, pgid))
+                else:
+                    # Legacy injected observers retain their two-argument API.
+                    evidence = native_observer(pgid, home)
+                    for batch in evidence.get('measurements', ()):
+                        self._retain_native(batch, pgid)
                 self._charge_native(evidence, pgid)
-                began = min(began,evidence['started_monotonic'])
+                began = min(began, evidence['started_monotonic'])
                 native.append(evidence)
-                # The descriptor observer writes diagnostics after named-tree
-                # discovery. Charge those closed writes in this same sample.
+                # Observer telemetry is written and closed by the census itself;
+                # charge its final bytes in this observation, including takeover.
                 for name in ('allocation-lsof.out','allocation-lsof.err'):
                     budget('native-diagnostics')
                     self._record(home/name,self.domain(home/name))
@@ -691,17 +761,43 @@ class AllocationLedger:
             self.last={'contract_version':CONTRACT,'execution':self.execution,'baseline':self.baseline,
                 'state':'complete','started_monotonic':began,'finished_monotonic':time.monotonic(),
                 'native_open_unlinked':('fully-charged' if any(row['files'] for row in native) else 'observed-none'),'domains':domains,
-                'native_descriptors':native,'sampling_work':work,'child_resource_observation':peer_state,'basis':'positive per-inode high water; directory membership and explicit writer boundaries; max(logical,reported blocks), not APFS exclusive'}
+                'native_descriptors':native,'native_registration_count':len(registrations),
+                'native_census_count':len(native),'sampling_work':work,
+                'child_resource_observation':peer_state,'basis':'positive per-inode high water; directory membership and explicit writer boundaries; max(logical,reported blocks), not APFS exclusive'}
             return self.last
         except BaseException as error:
-            work['error'] = {'type':type(error).__name__,'message':str(error)}
-            pending = self.db.execute('SELECT path FROM dirs WHERE recurring=1 AND scanned=0 LIMIT 1').fetchone()
+            work['error'] = {'type':type(error).__name__, 'message':str(error)}
+            pending = self.db.execute('SELECT path FROM dirs WHERE scanned=0 LIMIT 1').fetchone()
             work['pending_directory'] = pending[0] if pending else None
             self.last=None
             self.db.commit()  # Preserve observed increments, including interrupted samples.
             raise
         finally:
             self.busy=False
+
+    def _sample_membership(self, budget, began):
+        """Shared filesystem-only sampler; never implies process/RSS coverage."""
+        # Stat directory signatures, never all retained file members.
+        for name,dev,ino,mtime,ctime in self.db.execute('SELECT path,dev,ino,mtime,ctime FROM dirs WHERE recurring=1'):
+            budget('directories')
+            try:
+                info=Path(name).lstat()
+            except FileNotFoundError:
+                continue  # Qualified disposal grants no credit.
+            if not stat.S_ISDIR(info.st_mode) or (info.st_dev,info.st_ino)!=(dev,ino):
+                raise OSError('allocation directory replaced')
+            if signature(info)!=(dev,ino,mtime,ctime):
+                self.db.execute('UPDATE dirs SET scanned=0,offset=0,skipped=0 WHERE path=?',(name,))
+        while row := self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE recurring=1 AND scanned=0 LIMIT 1').fetchone():
+            budget('directory-pages')
+            self._page(row,baseline=False,deadline=began+self.freshness,
+                       visit=lambda: budget('membership-entries'))
+        for name,domain in self.db.execute('SELECT path,domain FROM files WHERE mutable=1 LIMIT ?', (self.max_sample_entries+1,)).fetchall():
+            budget('mutable-writers')
+            if not Path(name).exists():
+                self.db.execute('UPDATE files SET mutable=0 WHERE path=?',(name,))
+            else:
+                self._record(Path(name),domain,mutable=True)
 
     def _tree_writers(self, path, budget):
         stack=[path]
@@ -761,25 +857,83 @@ class AllocationLedger:
             self.publishing = False
 
     @ledger_serialized
-    def native_started(self, pid, home, *, pgid):
-        key = 'native:'+str(pid)
+    def native_started(self, pid, home, *, pgid, intent=None):
+        if intent is not None:
+            key='native:command:'+intent
+            raw=self.get(key)
+            item=json.loads(raw) if raw is not None else {}
+            if (item.get('command_state')!='intent' or item.get('home')!=str(home)
+                    or pid in self.native or (item.get('guardian') is not None and pgid!=item['guardian']['pgid'])):
+                raise OSError('native PID attachment requires exact pre-dispatch intent')
+            item.update(pid=pid,pgid=pgid,command_state='attached')
+            raw=json.dumps(item);self.put(key,raw);self.db.commit();self.native[pid]=raw
+            self.tick(force=True)
+            return
+
+        registration = uuid.uuid4().hex
+        guardian = self.native_guardian
+        if guardian is not None and pgid != guardian['pgid']:
+            raise OSError('native command left registered guardian group')
+        # Completed guardian rows remain covered; numeric PID reuse must not
+        # overwrite them. Ordinary native keys retain their existing contract.
+        key = 'native:'+str(pid)+((':'+registration) if guardian is not None else '')
         if self.get(key) is not None:
             raise OSError('native PID already registered; explicit takeover required')
-        self.watch(home,tree=True)
-        raw = json.dumps({'home':str(home),'pgid':pgid,
+        if pid in self.native:
+            raise OSError('native PID still has an active registration')
+        if self.get('phase') != 'sealed':
+            raise OSError('native registration requires sealed baseline')
+        domain = self.domain(home)
+        item = {'home':str(home),'pgid':pgid,
             'execution':self.execution,'baseline':self.baseline,
-            'attempt_id':self.get('native_attempt'),'registration_id':uuid.uuid4().hex})
+            'attempt_id':self.get('native_attempt'),'registration_id':registration}
+        if guardian is not None:
+            item.update(guardian=guardian, command_state='registered', pid=pid)
+            census = 'native-census:'+guardian['settlement_id']
+            anchor = self.get(census)
+            if anchor is not None and json.loads(anchor)['guardian'] != guardian:
+                raise OSError('native census anchor authority differs')
+        raw = json.dumps(item)
         self.native[pid]=raw
         self.put(key,raw)
+        if guardian is not None and anchor is None:
+            self.put(census,json.dumps({'guardian':guardian,'home':str(home)}))
+        # watch() itself may tick. Persist both scope and tree coverage before
+        # any sampling/callback can interrupt registration of a spawned child.
+        self.db.execute('INSERT OR IGNORE INTO state VALUES(?,?)',
+            ('watch:'+str(home),json.dumps({'domain':domain,'tree':True})))
+        self.db.commit()  # Registration survives interruption of its first sample.
+        self.watch(home,tree=True)
         self.tick(force=True)
 
     @ledger_serialized
-    def native_finished(self, pid, home):
+    def native_finished(self, pid, home, *, returncode=None):
         # Caller has reaped the exact owned process (including on refusal).
-        key = 'native:'+str(pid)
+        local = self.native.get(pid)
+        item = json.loads(local) if local is not None else {}
+        guardian = item.get('guardian')
+        if item.get('active_history_version') == 1:
+            key='native:command:'+item['registration_id']
+            if self.get(key)!=local or item['home']!=str(home) or type(returncode) is not int:
+                raise OSError('native completion registration identity mismatch')
+            item.update(command_state='reaped',returncode=returncode)
+            self.put(key,json.dumps(item));self.db.commit();self.native.pop(pid)
+            return
+        key = 'native:'+str(pid)+((':'+item['registration_id']) if guardian is not None else '')
         raw = self.get(key)
-        if raw is None or raw != self.native.get(pid) or json.loads(raw)['home'] != str(home):
+        if raw is None or raw != local or item['home'] != str(home):
             raise OSError('native completion registration identity mismatch')
+        if guardian is not None:
+            if guardian != self.native_guardian or type(returncode) is not int:
+                raise OSError('native guardian command must be reaped by its registered importer')
+            item.update(command_state='reaped', returncode=returncode)
+            self.put(key, json.dumps(item))
+            self.db.commit()
+            self.native.pop(pid)
+            # No group-absence claim and no watch retirement: parent sampling
+            # still covers guardian, importer and all surviving descendants.
+            self.tick(force=True)
+            return
         self.tick(force=True)  # Observe descendants after direct-child reap.
         native_group_absent(json.loads(raw)['pgid'])
         # Keep ownership until ALL bounded settlement/resource checks succeed.
@@ -792,7 +946,7 @@ class AllocationLedger:
         self.tick(force=True)
 
     @ledger_serialized
-    def reconcile_native(self, takeover, *, attempt_id):
+    def reconcile_native(self, takeover, *, attempt_id, guardian=None, final_check=None, settlement_context=None):
         """Settle only the exact predecessor snapshot from a fresh EX launcher.
 
         Fresh EX excludes inherited-descriptor owners even if a descendant has
@@ -800,6 +954,14 @@ class AllocationLedger:
         neither independently supplies the takeover authority. No PID is killed.
         """
         self.lease.validate(self.repository)
+        if guardian is not None and (
+                takeover.get('ledger_home') != str(self.home)
+                or getattr(self.lease, '_native_snapshot', None) != json.dumps(takeover, sort_keys=True)
+                or guardian.get('execution') != self.execution
+                or guardian.get('baseline') != self.baseline
+                or guardian.get('contract_version') != 'LatticeImportGuardian/1.0'
+                or not guardian.get('settlement_id')):
+            raise OSError('guardian settlement requires exact fresh-EX snapshot and explicit authority')
         if (takeover['execution'] != self.execution or takeover['attempt_id'] != attempt_id
                 or takeover['repository_identity'] != list(self.lease.identity)
                 or not takeover['acquisition']
@@ -807,11 +969,14 @@ class AllocationLedger:
             raise OSError('native takeover execution/baseline/attempt identity mismatch')
         expected = [tuple(row) for row in takeover['registrations']]
         def unchanged():
-            actual = self.db.execute("SELECT k,v FROM state WHERE k LIKE 'native:%' ORDER BY k").fetchall()
+            actual = self.db.execute("SELECT k,v FROM state WHERE k>='native:' AND k<'native;' ORDER BY k").fetchall()
+            lineage=takeover.get('command_lineage')
+            if lineage is not None and self._lineage(lineage['attempt'])!=lineage:
+                raise OSError('completed command lineage changed after takeover snapshot')
             if actual != expected or self.native or self.required_peer is not None:
                 raise OSError('native takeover registration scope changed')
         unchanged()
-        began = time.monotonic()
+        began = _OBSERVATION.get()[1]
         def budget():
             self.check()
             if time.monotonic()-began >= self.freshness:
@@ -819,6 +984,8 @@ class AllocationLedger:
         for key,raw in expected:
             budget()
             item=json.loads(raw)
+            if item.get('guardian') != guardian:
+                raise OSError('native registration route/settlement authority mismatch')
             if (item.get('execution',self.execution) != self.execution
                     or item.get('baseline',self.baseline) != self.baseline):
                 raise OSError('native registration belongs to another execution')
@@ -826,25 +993,309 @@ class AllocationLedger:
                 raise OSError('native registration belongs to current attempt; ownership retained')
             home=self.safe(item['home'])
             self.domain(home)
-            native_group_absent(item['pgid'])
-            self.settle(home)
+            if item['pgid'] is not None: native_group_absent(item['pgid'])
+            for scope in item.get('scopes',[str(home)]): self.settle(scope)
         # Observe descriptors, resources and all positive increments while every
         # predecessor row still governs coverage. A failed check cannot retire it.
         self.tick(force=True)
         for key,raw in expected:
             budget()
-            native_group_absent(json.loads(raw)['pgid'])
+            pgid=json.loads(raw)['pgid']
+            if pgid is not None: native_group_absent(pgid)
         unchanged()
         budget()
-        if expected:
-            self.put('native-reconciled:'+takeover['acquisition'],json.dumps({
-                'execution':self.execution,'baseline':self.baseline,'attempt_id':attempt_id,
-                'registrations':expected,'observation':self.last}))
-        for key,raw in expected:
-            self.db.execute('DELETE FROM state WHERE k=? AND v=?',(key,raw))
-        self.put('native_attempt',attempt_id)
+        policy_observation = None
+        if final_check is not None:
+            policy_observation = final_check(self.last)  # Parent accepts the still-covered epoch.
+            budget()
+        accepted = time.monotonic()
+        record = None
+        if guardian is not None:
+            from .native_settlement import retirement_record, digest, canonical
+            if final_check is None:
+                raise OSError('durable guardian settlement requires final policy acceptance')
+            record = retirement_record(self, takeover, guardian, settlement_context, self.last, accepted, policy_observation)
+            lookup = canonical(dict(acquisition=takeover['acquisition'], record_sha256=digest(record))).decode('utf-8')
+        budget()
+        # sample()/tick() have already committed conservative highwaters. No
+        # callback may run inside this unit: a resource callback can sample and
+        # commit. Roll back a partial retirement before generic close() can save it.
+        try:
+            self.db.execute('BEGIN IMMEDIATE')
+            unchanged()
+            key = 'native-reconciled:'+takeover['acquisition']
+            if record is not None:
+                stable = 'native-settlement:'+guardian['settlement_id']
+                if self.get(stable) is not None or self.get(key) is not None:
+                    raise OSError('settlement ID/acquisition already committed; use acknowledgment recovery')
+                self.put(key, record.decode('utf-8'))
+                self.put(stable, lookup)
+            elif expected:
+                self.put(key,json.dumps({'execution':self.execution,'baseline':self.baseline,
+                    'attempt_id':attempt_id,'registrations':expected,'observation':self.last}))
+            for key,raw in expected:
+                if self.db.execute('DELETE FROM state WHERE k=? AND v=?',(key,raw)).rowcount != 1:
+                    raise OSError('native retirement exact registration deletion differs')
+            self.put('native_attempt',attempt_id)
+            if time.monotonic()-began >= self.freshness:
+                raise SnapshotResourceRefusal('native retirement transaction stale')
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        if guardian is not None:
+            self.lease._native_snapshot = None
+        else:
+            self.tick(force=True)
+        return record
+
+
+    @ledger_serialized
+    def bind_native_guardian(self, authority):
+        """Explicit import or launchd route, bound to its live capture owner.
+
+        A persisted PID is never signal or takeover authority. A new importer
+        must settle predecessor rows under fresh EX before binding its route.
+        """
+        if authority.get('contract_version') == 'LatticeLaunchdGuardian/1.0':
+            from .launchd_backup import validate_guardian
+            validate_guardian(authority, self)
+        elif (authority.get('contract_version') != 'LatticeImportGuardian/1.0'
+                or authority.get('execution') != self.execution
+                or authority.get('baseline') != self.baseline
+                or not authority.get('settlement_id')
+                or authority.get('importer_pid') != os.getpid()
+                or authority.get('pgid') != os.getpgrp()
+                or authority['pgid'] != os.getppid() or authority['pgid'] <= 1
+                or authority.get('parent_pid') in (None, os.getpid(), authority['pgid'])):
+            raise OSError('native guardian route/live importer identity mismatch')
+        if self.db.execute("SELECT 1 FROM state WHERE k>='native:' AND k<'native;' LIMIT 1").fetchone():
+            raise OSError('interrupted native registrations require explicit takeover')
+        self.native_guardian = dict(authority)
+        self.put('native_attempt', authority['settlement_id'])
         self.db.commit()
+
+
+    def _lineage(self, attempt):
+        raw = self.get('command-lineage:'+attempt)
+        return json.loads(raw) if raw is not None else dict(attempt=attempt, count=0, head=None)
+
+
+    @ledger_serialized
+    def native_intent(self, home, *, command, scopes=()):
+        """Commit named coverage BEFORE dispatch; a PID is attached afterward.
+
+        Interrupted intents and closed commands awaiting descendant quiescence
+        remain in the same bounded active set, never an unbounded pending queue.
+        """
+        if self.native_guardian is None:
+            raise OSError('active command intent requires explicit guardian route')
+        self._finish_commands()
+        guardian = self.native_guardian
+        attempt = guardian['settlement_id']
+        anchor_key = 'native:guardian:'+attempt
+        # The first command admits two active rows. Reserve both before
+        # creating the persistent observer or any command-scope coverage.
+        required = 1 + (self.get(anchor_key) is None)
+        active = self.db.execute("SELECT count(*) FROM (SELECT 1 FROM state WHERE k>='native:' AND k<'native;' LIMIT ?)",
+                                 (self.max_sample_entries,)).fetchone()[0]
+        if active + required > self.max_sample_entries:
+            raise SnapshotResourceRefusal('native pending completion capacity exhausted')
+        if self.get('phase') != 'sealed':
+            raise OSError('native intent requires sealed baseline')
+        home = self.safe(home)
+        members = list(dict.fromkeys(map(str,(home,*map(self.safe,scopes)))))
+        for name in members:
+            self.domain(name)
+        if guardian is not None:
+            # Dedicated observer telemetry never retires with a command home.
+            key = anchor_key
+            if self.get(key) is None:
+                telemetry = self.safe(Path(guardian['supervision']).parent/'native-observer')
+                self.domain(telemetry)
+                telemetry.mkdir(mode=0o700, exist_ok=True)
+                anchor = dict(home=str(telemetry),pgid=guardian['pgid'],guardian=guardian,
+                    execution=self.execution,baseline=self.baseline,attempt_id=attempt,
+                    command_state='guardian',registration_id=attempt)
+                self.put(key,json.dumps(anchor))
+                self.put('native-census:'+attempt,json.dumps(dict(guardian=guardian,home=str(telemetry))))
+                self.db.execute('INSERT OR IGNORE INTO state VALUES(?,?)',
+                    ('watch:'+str(telemetry),json.dumps(dict(domain=self.domain(telemetry),tree=True))))
+        token = uuid.uuid4().hex
+        item = dict(home=str(home),scopes=members,command=command,command_state='intent',
+                    execution=self.execution,baseline=self.baseline,attempt_id=attempt,
+                    registration_id=token,guardian=guardian,pid=None,
+                    pgid=guardian['pgid'] if guardian else None,active_history_version=1)
+        self.db.commit()  # The persistent guardian anchor precedes dispatch.
+        # No callback/tick can commit half an intent.
+        try:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.put('native:command:'+token,json.dumps(item))
+            self.put('command-lineage:'+attempt,json.dumps(self._lineage(attempt)))
+            for name in members:
+                self.db.execute('INSERT OR IGNORE INTO state VALUES(?,?)',
+                    ('watch:'+name,json.dumps(dict(domain=self.domain(name),tree=True))))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        return token
+
+
+    @ledger_serialized
+    def native_completed(self, pid, home, *, intent, handles):
+        """The runner calls this only after result publication and handle close."""
+        key = 'native:command:'+intent
+        raw = self.get(key)
+        item = json.loads(raw) if raw is not None else {}
+        if (item.get('pid') != pid or item.get('home') != str(home)
+                or item.get('command_state') != 'reaped'
+                or len(handles) != 2 or not all(handle.closed for handle in handles)):
+            raise OSError('native scope completion requires exact reap and closed output handles')
+        result = Path(home)/'result.json'
+        from .native_settlement import bounded_read, digest
+        result_raw = bounded_read(result)
+        if json.loads(result_raw)['returncode'] != item['returncode']:
+            raise OSError('native late result differs from reaped outcome')
+        item.update(command_state='closed',result_sha256=digest(result_raw))
+        self.put(key,json.dumps(item));self.db.commit()
+        self._finish_commands()
+
+
+    def _closed_measurement(self, paths):
+        """Independent stat oracle, bounded across the ENTIRE completion delta."""
+        began = _OBSERVATION.get()[1]
+        stack = list(map(Path,paths));seen=set();chain=hashlib.sha256()
+        while stack:
+            self.check()
+            if time.monotonic()-began >= self.freshness:
+                raise SnapshotResourceRefusal('closed scope settlement stale')
+            if len(seen)+len(stack)>self.max_sample_entries:
+                raise SnapshotResourceRefusal('closed scope settlement work bound exceeded')
+            path=stack.pop()
+            if path in seen: continue
+            seen.add(path)
+            try: info=path.lstat()
+            except FileNotFoundError: continue
+            self._record(path,self.domain(path),info=info)
+            chain.update(json.dumps([str(path),info.st_dev,info.st_ino,birth(info),allocation(info)],
+                                    separators=(',',':')).encode()+b'\n')
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        if len(seen)+len(stack)>=self.max_sample_entries:
+                            raise SnapshotResourceRefusal('closed scope settlement work bound exceeded')
+                        stack.append(path/entry.name)
+        self.db.commit()  # Positive increments survive any later refusal.
+        return dict(members=len(seen),sha256=chain.hexdigest())
+
+
+    def _retire_membership(self, paths):
+        for path in map(str,paths):
+            self.db.execute('UPDATE files SET mutable=0 WHERE path=? OR (path>=? AND path<?)',
+                            (path,path+'/',path+'0'))
+            self.db.execute('UPDATE dirs SET recurring=0,scanned=1 WHERE path=? OR (path>=? AND path<?)',
+                            (path,path+'/',path+'0'))
+            self.db.execute('DELETE FROM state WHERE k=? OR (k>=? AND k<?)',
+                            ('watch:'+path,'watch:'+path+'/','watch:'+path+'0'))
+
+
+    def _finish_commands(self):
+        rows = self.db.execute("SELECT k,v FROM state WHERE k>='native:command:' AND k<'native:command;' ORDER BY k LIMIT ?",
+                               (self.max_sample_entries+1,)).fetchall()
+        if len(rows)>self.max_sample_entries:
+            raise SnapshotResourceRefusal('native pending completion work bound exceeded')
+        closed=[(key,raw,json.loads(raw)) for key,raw in rows if json.loads(raw)['command_state']=='closed']
+        if not closed: return
         self.tick(force=True)
+        # A shared group can outlive the direct child. Its independent census
+        # must contain only the explicit guardian/importer before ANY scope retires.
+        for key,raw,item in closed:
+            guardian=item['guardian']
+            if guardian is not None:
+                evidence=[row for row in self.last['native_descriptors'] if row['pgid']==guardian['pgid']]
+                if (len(evidence)!=1 or any(row[0] not in (guardian['pgid'],guardian['importer_pid'])
+                                           for row in evidence[0]['processes'])):
+                    continue
+            else:
+                native_group_absent(item['pgid'])
+            measured=self._closed_measurement(item['scopes'])
+            # A fresh full observation accepts the still-covered closed delta.
+            self.tick(force=True)
+            if guardian is not None:
+                evidence=[row for row in self.last['native_descriptors'] if row['pgid']==guardian['pgid']]
+                if (len(evidence)!=1 or any(row[0] not in (guardian['pgid'],guardian['importer_pid'])
+                                           for row in evidence[0]['processes'])):
+                    continue
+            else:
+                native_group_absent(item['pgid'])
+            old=self._lineage(item['attempt_id'])
+            record=dict(command=item,measurement=measured,previous=old,
+                        observation_started_monotonic=self.last['started_monotonic'])
+            encoded=json.dumps(record,sort_keys=True,separators=(',',':'))
+            lineage=dict(attempt=item['attempt_id'],count=old['count']+1,
+                         head=hashlib.sha256(encoded.encode()).hexdigest())
+            try:
+                self.db.execute('BEGIN IMMEDIATE')
+                if self.get(key)!=raw: raise OSError('closed command membership changed')
+                self.db.execute('INSERT INTO command_history VALUES(?,?,?)',
+                                (item['registration_id'],item['attempt_id'],encoded))
+                self.put('command-lineage:'+item['attempt_id'],json.dumps(lineage))
+                self._retire_membership(item['scopes'])
+                self.db.execute('DELETE FROM state WHERE k=? AND v=?',(key,raw))
+                if time.monotonic()-_OBSERVATION.get()[1]>=self.freshness:
+                    raise SnapshotResourceRefusal('closed scope retirement stale')
+                self.db.commit()
+            except BaseException:
+                self.db.rollback();raise
+
+
+    def _retain_native(self, batch, pgid):
+        from .backup_observation import descriptor_measurements
+        allocations = descriptor_measurements(batch, pgid)
+        with self.serialized():
+            self.db.execute('SAVEPOINT native_measurement')
+            try:
+                self._native_processes(batch,pgid)
+                self._native_births(batch['files'])
+                self._charge_anonymous(allocations, 'native-temporary')
+            except BaseException:
+                self.db.execute('ROLLBACK TO native_measurement')
+                self.db.execute('RELEASE native_measurement')
+                raise
+            self.db.execute('RELEASE native_measurement')
+            self.db.commit()  # No failed later coverage can erase this increment.
+
+
+    def _native_processes(self, batch, pgid):
+        # A sampled identity is a conflict fence, never process ownership.
+        for process in batch['processes']:
+            key = 'observed-process:'+str(process[0])
+            prior = self.get(key)
+            if prior is not None and json.loads(prior) != process:
+                raise OSError('native process incarnation changed across measurements')
+            registration = self.get('native:'+str(process[0]))
+            if registration is not None:
+                registered = json.loads(registration).get('identity')
+                if registered is not None and registered != process:
+                    raise OSError('native registered process incarnation changed')
+        count = self.db.execute("SELECT count(*) FROM state WHERE k LIKE 'observed-process:%'").fetchone()[0]
+        added = sum(self.get('observed-process:'+str(p[0])) is None for p in batch['processes'])
+        if count+added > 8192:
+            raise OSError('native retained process identity bound exceeded')
+        for process in batch['processes']:
+            self.put('observed-process:'+str(process[0]), json.dumps(process))
+
+
+    def _native_births(self, rows):
+        from .backup_observation import descriptor_birth
+        for row in rows:
+            key = 'native-birth:'+json.dumps([row['dev'],row['ino'],descriptor_birth(row)])
+            exact = json.dumps([row['birthtime'],row['birthtimensec'],row['generation']])
+            prior = self.db.execute('SELECT v FROM state WHERE k=?',(key,)).fetchone()
+            if prior is not None and prior[0] != exact:
+                raise OSError('ambiguous native birth across allocation observations')
+            self.db.execute('INSERT OR IGNORE INTO state VALUES(?,?)',(key,exact))
 
 
 def native_group_absent(pgid):
@@ -857,7 +1308,7 @@ def native_group_absent(pgid):
     raise OSError('native process group still alive; ownership retained')
 
 
-def native_takeover_snapshot(repository, control, lease, *, execution, attempt_id):
+def native_takeover_snapshot(repository, control, lease, *, execution, attempt_id, ledger_home=None):
     """Freeze a bounded registration set before launch, under NEW repository EX.
 
     Only the worker launcher calls this, while holding newly acquired worker
@@ -866,8 +1317,8 @@ def native_takeover_snapshot(repository, control, lease, *, execution, attempt_i
     lease.validate(repository)
     if not lease.takeover:
         raise OSError('native takeover requires a newly acquired operation description')
-    path=Path(control)/('allocation-'+execution)/'ledger.sqlite3'
-    rows=[]; baseline=None; snapshot_bytes=0
+    path=(Path(ledger_home) if ledger_home is not None else Path(control)/('allocation-'+execution))/'ledger.sqlite3'
+    rows=[]; baseline=None; snapshot_bytes=0; lineage=None
     if path.exists():
         AllocationLedger.safe(path)
         began=time.monotonic()
@@ -878,7 +1329,11 @@ def native_takeover_snapshot(repository, control, lease, *, execution, attempt_i
                 raise OSError('native takeover ledger execution mismatch')
             found=db.execute("SELECT v FROM state WHERE k='baseline'").fetchone()
             baseline=found[0] if found else None
-            for key,raw,size in db.execute("SELECT k,substr(v,1,65537),length(v) FROM state WHERE k LIKE 'native:%' ORDER BY k LIMIT 8193"):
+            attempt=db.execute("SELECT v FROM state WHERE k='native_attempt'").fetchone()
+            if attempt is not None:
+                completed=db.execute('SELECT v FROM state WHERE k=?',('command-lineage:'+attempt[0],)).fetchone()
+                if completed is not None: lineage=json.loads(completed[0])
+            for key,raw,size in db.execute("SELECT k,substr(v,1,65537),length(v) FROM state WHERE k>='native:' AND k<'native;' ORDER BY k LIMIT 8193"):
                 if size > 65536 or len(rows) >= 8192 or time.monotonic()-began >= 6.0:
                     raise SnapshotResourceRefusal('native takeover snapshot exceeds bounded scope')
                 snapshot_bytes += len(json.dumps((key,raw)).encode('utf-8'))
@@ -887,13 +1342,19 @@ def native_takeover_snapshot(repository, control, lease, *, execution, attempt_i
                 rows.append((key,raw))
     value={'execution':execution,'attempt_id':attempt_id,'acquisition':lease.takeover,
         'repository_identity':list(lease.identity),'baseline':baseline,'registrations':rows}
+    if lineage is not None:
+        value['command_lineage'] = lineage
+    if ledger_home is not None:
+        value['ledger_home'] = str(Path(ledger_home))
     if len(json.dumps(value).encode('utf-8')) > 1024**2:
         raise SnapshotResourceRefusal('native takeover snapshot byte budget exceeded')
     lease.takeover = None  # One prewriter snapshot per newly acquired description.
+    if ledger_home is not None:
+        lease._native_snapshot = json.dumps(value, sort_keys=True)
     return value
 
 
-def native_unlinked(pgid, home, *, observer=None):
+def native_unlinked(pgid, home, *, observer=None, retain=None):
     """Measure supported numeric FDs while retaining lsof's broader refusal.
 
     Success history is observer-owned; the same two preadmitted telemetry
@@ -904,7 +1365,8 @@ def native_unlinked(pgid, home, *, observer=None):
     """
     from .backup_observation import (ObservationFlight, observe_group_descriptors,
                                      descriptor_allocations, descriptor_birth,
-                                     unlinked_references)
+                                     unlinked_references, DescriptorTopologyInvalidation,
+                                     _descriptor_key, descriptor_measurements)
     out, err = Path(home)/'allocation-lsof.out', Path(home)/'allocation-lsof.err'
     began = time.monotonic()
     observer = _descriptor_state if observer is None else observer
@@ -913,9 +1375,48 @@ def native_unlinked(pgid, home, *, observer=None):
     if not observer.gate.acquire(timeout=2.0):
         raise TimeoutError('native descriptor serialization unavailable')
     flight = None
+    invalidations = []
     output = None
     locked = False
     scope = (os.path.abspath(home), pgid)
+    measurements = []
+    def measured(files, processes):
+        batch = dict(state='observed-open-unlinked', pgid=pgid,
+                     coverage='partial-measurement', files=files, processes=processes,
+                     started_monotonic=began, finished_monotonic=time.monotonic())
+        # A malformed later row must refuse, but cannot erase an unrelated
+        # already validated allocation from this completed flight.
+        descriptor_measurements(dict(batch,files=[]),pgid)
+        validated = []
+        invalid = None
+        for row in files:
+            try:
+                descriptor_measurements(dict(batch,files=[row]),pgid)
+            except OSError as error:
+                invalid = error
+            else:
+                validated.append(row)
+        batch['files'] = validated
+        descriptor_measurements(batch, pgid)
+        for process in processes:
+            old = process_pins.get(process[0])
+            if old is not None and old != process:
+                raise OSError('native process incarnation changed during topology retry')
+            if previous is not None and str(process[0]) in previous['seen_processes'] and previous['seen_processes'][str(process[0])] != process:
+                raise OSError('native process PID reused across descriptor observations')
+        for row in validated:
+            old = observed.get(_descriptor_key(row))
+            if old is not None and old['mode'] != row['mode']:
+                raise OSError('native allocation mode changed during topology retry')
+        # Persist independently validated maxima even if the next census fails.
+        # This callback grants no coverage, freshness, retirement or ownership.
+        if retain is not None:
+            retain(batch)
+        measurements.append(batch)
+        for process in processes:
+            process_pins[process[0]] = process
+        if invalid is not None:
+            raise invalid
     def remaining():
         left = 2.0-(time.monotonic()-began)
         if left <= 0:
@@ -950,32 +1451,90 @@ def native_unlinked(pgid, home, *, observer=None):
             except BlockingIOError:
                 time.sleep(min(0.01, remaining()))
         previous = json.loads(observer.history[scope]) if scope in observer.history else None
-        first,raw_first=census()
-        flight=ObservationFlight(lambda: observe_group_descriptors(pgid))
-        observer.flights[pgid]=flight
-        flight.start(time.monotonic())
-        if not flight.pending['ready'].wait(remaining()):
-            flight.close()
-            raise TimeoutError('native descriptor observation unavailable after two seconds')
-        _,value=flight.take()
-        if value.get('errors'):
-            raise OSError('native descriptor observation failed: '+repr(value['errors']))
-        second,raw_second=census()
-        holders=value.get('holders')
-        if not isinstance(holders,list) or first != second or second != {tuple(row) for row in holders}:
-            raise OSError('native reference coverage changed/unmeasured')
+        invalidations, observed, process_pins = [], {}, {}
+        observed_references = set()
+        # Eight completed rounds bound work/diagnostics even under a fast fake
+        # or kernel clock. The original two-second deadline is always tighter
+        # when calls consume time; no round renews it.
+        for round_number in range(1, 9):
+            remaining()
+            first, second = set(), set()
+            try:
+                first,raw_first=census()
+                flight=ObservationFlight(lambda: observe_group_descriptors(pgid, expected_pids={row[0] for row in first}))
+                observer.flights[pgid]=flight
+                flight.start(time.monotonic())
+                if not flight.pending['ready'].wait(remaining()):
+                    flight.close()
+                    raise TimeoutError('native descriptor observation unavailable after two seconds')
+                _,value=flight.take()
+                if 'topology_invalidation' in value:
+                    raise value['topology_invalidation']
+                if value.get('errors'):
+                    partial = value.get('partial_measurement')
+                    if partial is not None:
+                        measured(partial['files'],partial['processes'])
+                    raise OSError('native descriptor observation failed: '+repr(value['errors']))
+                measured(value['files'], value['processes'])
+                second,raw_second=census()
+                holders=value.get('holders')
+                if not isinstance(holders,list):
+                    raise OSError('native reference holders unavailable')
+                if first != second or second != {tuple(row) for row in holders}:
+                    raise DescriptorTopologyInvalidation('native reference coverage changed/unmeasured',
+                        diagnostic=dict(before=sorted(first), after=sorted(second), holders=holders),
+                        files=value['files'], processes=value['processes'])
+                break
+            except DescriptorTopologyInvalidation as error:
+                # Numeric references without measurements are sampled unknowns.
+                # Fresh complete current coverage is still required below.
+                observed_references.update((row[2],row[3]) for row in first | second)
+                invalidations.append(dict(round=round_number, elapsed_seconds=time.monotonic()-began,
+                                          reason=str(error), topology=error.diagnostic))
+                # Partial validation and durable charging are separate from
+                # accepting a round. No invalidation advances success history.
+                measured(error.files, error.processes)
+                for row in error.files:
+                    key=_descriptor_key(row)
+                    old=observed.get(key)
+                    observed[key]=dict(row,
+                        logical_bytes=max(row['logical_bytes'],0 if old is None else old['logical_bytes']),
+                        allocated_bytes=max(row['allocated_bytes'],0 if old is None else old['allocated_bytes']))
+                for process in error.processes:
+                    key=process[0]
+                    if key in process_pins and process_pins[key] != process:
+                        raise OSError('native process incarnation changed during topology retry')
+                    process_pins[key]=process
+                if len(observed)>8192 or len(process_pins)>4096:
+                    raise OSError('native invalidation retention bound exceeded')
+                # Retain bounded invalidation diagnostics even if later censuses
+                # overwrite their raw telemetry or the eventual reading refuses.
+                with err.open('a') as stream:
+                    stream.write('topology-invalidation: '+json.dumps(invalidations[-1],sort_keys=True)+'\n')
+                if round_number == 8:
+                    raise TimeoutError('native topology invalidation persisted for eight complete rounds') from error
+                remaining()
+        # Retained measurements stay outside files/holders: they are history,
+        # never a claim that a departed allocation was measured again.
+        value['measurements'] = measurements
+        value['unmeasured_transients'] = [list(key) for key in sorted(
+            observed_references - {(row['dev'],row['ino']) for batch in measurements for row in batch['files']})]
+        for process in value['processes']:
+            if process[0] in process_pins and process_pins[process[0]] != process:
+                raise OSError('native process incarnation changed during topology retry')
+        value['topology_invalidations']=invalidations
         value.update(coverage='complete',reference_coverage='lsof-unlinked-cross-check',
                      lsof_before=raw_first,lsof_after=raw_second,
                      started_monotonic=began,finished_monotonic=time.monotonic())
         descriptor_allocations(value,pgid)
         pins={} if previous is None else dict(previous['seen_processes'])
         births={} if previous is None else dict(previous['seen_births'])
-        for process in value['processes']:
+        for process in [*process_pins.values(), *value['processes']]:
             key=str(process[0])
             if key in pins and pins[key] != process:
                 raise OSError('native process PID reused across descriptor observations')
             pins[key]=process
-        for row in value['files']:
+        for row in [row for batch in measurements for row in batch['files']]:
             key=json.dumps([row['dev'],row['ino'],descriptor_birth(row)])
             exact=[row['birthtime'],row['birthtimensec'],row['generation']]
             if key in births and births[key] != exact:
@@ -1001,6 +1560,8 @@ def native_unlinked(pgid, home, *, observer=None):
         if locked:
             with err.open('a') as stream:
                 stream.write(type(error).__name__+': '+str(error)+'\n')
+                if invalidations:
+                    stream.write('completed-topology-invalidations: '+json.dumps(invalidations,sort_keys=True)+'\n')
         raise
     finally:
         if flight is not None:
@@ -1018,7 +1579,8 @@ def native_unlinked(pgid, home, *, observer=None):
 @contextmanager
 def observed_operation(repository, control, lease, *, execution, resources,
                        outputs=(), min_free_bytes=0, growth_bytes=None, check=lambda: None,
-                       native_takeover=None, attempt_id=None):
+                       native_takeover=None, attempt_id=None, native_guardian=None,
+                       control_writers=()):
     """Fence the pre-write baseline and observe the entire ordinary operation.
 
     Only repository/control and declared operator outputs are owned. The source
@@ -1057,12 +1619,16 @@ def observed_operation(repository, control, lease, *, execution, resources,
             ledger.control_trees = tuple(map(Path, outputs))
             if native_takeover is not None:
                 ledger.reconcile_native(native_takeover,attempt_id=attempt_id)
+            if native_guardian is not None:
+                ledger.bind_native_guardian(native_guardian)
             ledger.put('writers_active','yes');ledger.db.commit()
             with ledger.activate():
                 # Operator logs/status may grow in place, without directory
                 # membership changing. Explicit output roots are small controls.
                 for path in map(Path, outputs):
                     ledger.watch(path, tree=True)
+                for path in map(Path, control_writers):
+                    ledger.watch(path)
                 ledger.tick(force=True)
                 yield ledger
                 ledger.tick(force=True)

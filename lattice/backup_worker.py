@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 
 from .canonical import canonical_bytes, generated_object, stamp, strict_json_loads
 from .backup_observation import ObservationFlight, RSSFreshness, observe_process
@@ -96,6 +97,10 @@ def _input_identity(source):
 
 
 def _atomic(path, value, *, durable=True, observe=True):
+    from .finalization_tail import current as current_tail
+    tail = current_tail()
+    if tail is not None:
+        return tail.atomic(path, canonical_bytes(value))
     from .backup_allocation import current
     observer = current() if observe else None
     # The shared controller publication pointer is outside per-job ownership.
@@ -154,11 +159,17 @@ def _control_lock(path):
 
 def _held(path):
     try:
-        descriptor = _lock(path)
-    except BlockingIOError:
-        return True
-    os.close(descriptor)
-    return False
+        descriptor = os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False  # Observers must not allocate previously absent controls.
+    try:
+        try:
+            fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(descriptor)
 
 
 def _capture_root(home, request):
@@ -268,7 +279,8 @@ class BackupWorker:
     orphan, which must be explicitly resumed or abandoned. Polling
     reads bounded status files, not historical job lists or payload trees.
     """
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, launch_adapter=None):
+        self.launch_adapter = launch_adapter
         self.root = root.expanduser().absolute()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.is_symlink():
@@ -308,7 +320,7 @@ class BackupWorker:
                 previous_request = _read(self.home(prior_id) / 'request.json')
                 if owned is not None and previous_request.get('backend', {}).get('repository') == backend['repository']:
                     from .backup_repository import retire_success
-                    retire_success(previous_request, self.home(prior_id), owned)
+                    retire_success(previous_request, self.home(prior_id), owned, worker_fd=lease)
                 if prior['state'] not in TERMINAL:
                     raise RuntimeError('previous job needs inspection/exact-generation resume')
                 if consumer is not None and prior['state'] not in {'complete', 'abandoned'}:
@@ -366,29 +378,51 @@ class BackupWorker:
             operations.close()
             os.close(lease)
 
-    def resume(self, job_id, *, inherited_fds=()):
+    def resume(self, job_id, *, inherited_fds=(), recovery=None):
         inherited_fds = _open_descriptors(inherited_fds)
         home = self.home(job_id)
-        lease = _control_lock(self.root / 'worker.lock')
+        retained = _read(home / 'status.json')
+        request = _read(home / 'request.json')
+        if request.get('backend', {}).get('kind') == 'restic-online-v1':
+            from .backup_repository import successful_receipt, retire_success
+            if successful_receipt(request,home) is not None:
+                from .recovered_quiescence import worker_ownership
+                from .repository_operation import operation
+                with worker_ownership(self.root/'worker.lock') as owner, operation(request['backend']['repository']) as owned:
+                    result = retire_success(request,home,owned,worker_fd=owner.fd,resume=True)
+                return dict(state='complete',payload_retirement=result,redispatched=False)
+        attempt_id = retained.get('attempt_id')
+        if attempt_id and (home/'attempts'/attempt_id/'finalizer-intent.json').exists():
+            from .backup_finalization import resume_finalizer
+            return resume_finalizer(home, attempt_id)
+        from .recovered_quiescence import worker_ownership, recover_before_dispatch
         operations = ExitStack()
         try:
+            ownership = operations.enter_context(worker_ownership(self.root / 'worker.lock'))
+            lease = ownership.fd
             if _read(self.root / 'active.json')['job_id'] != job_id:
                 raise RuntimeError('only the active retained job can resume; inspect its publication first')
             request = _read(home / 'request.json')
+            owned = None
             if request.get('backend', {}).get('kind') == 'restic-online-v1':
                 from .backup_repository import successful_receipt, retire_success
                 from .repository_operation import operation
+                owned = operations.enter_context(operation(request['backend']['repository']))
+                if recovery is None and self.launch_adapter is not None:
+                    from .backup_finalization import recovery_dependencies
+                    recovery = recovery_dependencies(home, self.launch_adapter.closure_qualification)
+                recovered = recover_before_dispatch(home, request, ownership, owned, dependencies=recovery)
+                if recovered is not None:
+                    return recovered  # Accounting/ack recovery never redispatches capture.
                 if successful_receipt(request, home) is not None:
-                    with operation(request['backend']['repository']) as completed_lease:
-                        retire_success(request, home, completed_lease)
+                    retire_success(request, home, owned, worker_fd=lease)
                     return
+            from .launchd_backup import refuse_redispatch
+            refuse_redispatch(home)
             if self.status(job_id, _owns_lease=True)['state'] in {'complete', 'abandoned'}:
                 raise RuntimeError('complete/abandoned job cannot resume; submit a successor')
             request = _read(home / 'request.json')
             from .repository_operation import operation
-            owned = None
-            if request.get('backend', {}).get('kind') == 'restic-online-v1':
-                owned = operations.enter_context(operation(request['backend']['repository']))
             _check_binding(request)
             generation = _generation(home)
             # Keep the original request, config, sealed image and application state.
@@ -400,7 +434,6 @@ class BackupWorker:
                 self._launch(home, lease, resume=generation)
         finally:
             operations.close()
-            os.close(lease)
 
     def _launch(self, home, lease, *, resume, inherited_fds=(), operation_fd=None, operation_lease=None):
         attempt_id = uuid.uuid4().hex
@@ -418,10 +451,17 @@ class BackupWorker:
         sync_directory(home / 'attempts')
         _atomic(attempt / 'launch.json', {'attempt_id': attempt_id, 'resume': str(resume) if resume else None, 'operation_fd': operation_fd,
                 'request_sha256': _digest(home / 'request.json'), 'started_at': stamp(), 'started_epoch': time.time(),
-                'native_takeover': native_takeover})
+                'native_takeover': native_takeover,
+                'lifetime_route': 'launchd-foreground-v1' if self.launch_adapter is not None else None})
         if resume is None:
             _atomic(home / 'generation.json', {'path': None, 'pending': True})
         _atomic(home / 'status.json', {'state': 'prepared', 'attempt_id': attempt_id, 'updated_at': stamp()})
+        if self.launch_adapter is not None:
+            from .launchd_backup import LaunchdAdapter
+            if not isinstance(self.launch_adapter, LaunchdAdapter):
+                raise TypeError('explicit concrete launchd adapter required')
+            self.launch_adapter.launch(home, attempt_id, lease, inherited_fds, operation_fd)
+            return
         env = _read(home / 'request.json')['environment']
         with (attempt / 'supervisor.log').open('ab') as output:
             process = subprocess.Popen([sys.executable, '-m', 'lattice.backup_worker', 'supervise', str(home),
@@ -433,13 +473,22 @@ class BackupWorker:
 
     def cancel(self, job_id):
         home = self.home(job_id)
-        status = self.status(job_id)
-        if status['state'] in TERMINAL or not status['ownership_held']:
-            return dict(status, cancellation='not active; resume, reconcile or abandon explicitly')
-        if not status.get('attempt_id'):
-            return dict(status, cancellation='launch not yet inspectable; retry cancellation')
-        _atomic(home / 'attempts' / status['attempt_id'] / 'cancel.json', {'requested_at': stamp()})
-        return dict(self.status(job_id), cancellation='operator cancellation requested')
+        current = self.status(job_id)
+        retirement = current.get('payload_retirement') or {}
+        if current['state']=='complete' and retirement.get('phase') not in {None,'not-started','complete'}:
+            from .payload_retirement import cancel as cancel_retirement
+            return dict(current,cancellation=cancel_retirement(home,current['attempt_id']))
+        gate = _control_lock(home/'completion.lock')
+        try:
+            status = self.status(job_id)
+            if status['state'] in TERMINAL or not status['ownership_held']:
+                return dict(status, cancellation='not active; resume, reconcile or abandon explicitly')
+            if not status.get('attempt_id'):
+                return dict(status, cancellation='launch not yet inspectable; retry cancellation')
+            _atomic(home / 'attempts' / status['attempt_id'] / 'cancel.json', {'requested_at': stamp()})
+            return dict(self.status(job_id), cancellation='operator cancellation requested')
+        finally:
+            os.close(gate)
 
     def abandon(self, job_id, *, reason):
         """Release an incompatible/orphaned job without deleting any evidence."""
@@ -537,14 +586,21 @@ class BackupWorker:
             success = successful_receipt(request, home)
             if success is not None:
                 result.update(state='complete', publication=success[1], failure=None)
-                retirement = home / 'payload-retirement.json'
-                result['payload_retirement'] = _read(retirement) if retirement.exists() else {'state': 'pending'}
+                from .payload_retirement import status as retirement_status
+                try:
+                    result['payload_retirement'] = retirement_status(home,success[0]['attempt_id'])
+                except (OSError,ValueError,KeyError) as error:
+                    result['payload_retirement'] = dict(state='pending',observation_error=str(error),continuation='inspect then resume')
         launch = None
         if result.get('attempt_id'):
             try:
                 launch = _read(home / 'attempts' / result['attempt_id'] / 'launch.json')
             except (OSError, ValueError) as error:
                 result['launch_observation_error'] = str(error)
+        if launch and launch.get('lifetime_route') == 'launchd-foreground-v1' and result['state']=='complete':
+            from .finalization_tail import completed
+            if completed(home,result['attempt_id']) is None:
+                result.update(state='finalizing',phase='awaiting-finalizer-tail-commit')
         supervisor_alive = _held(home / 'supervisor.lock')
         ownership_held = False if _owns_lease else _held(self.root / 'worker.lock')
         result.update(job_id=job_id, supervisor_alive=supervisor_alive,
@@ -556,6 +612,29 @@ class BackupWorker:
         if not supervisor_alive and result['state'] not in TERMINAL and result['state'] != 'interrupted':
             result['state'] = 'starting' if result['state'] == 'prepared' and ownership_held else 'orphaned'
             result['recovery'] = 'inspect retained generation; resume only after ownership lease is released'
+        if launch and launch.get('lifetime_route') == 'launchd-foreground-v1':
+            from .finalization_tail import read as read_tail
+            tail_path = home/'attempts'/result['attempt_id']/'finalizer-tail.bin'
+            try:
+                checkpoint = read_tail(tail_path)
+                tail = checkpoint['body']
+                from .native_settlement import source
+                if tail['request'] != source(home/'request.json')[0] or tail['attempt_id'] != result['attempt_id']:
+                    raise OSError('finalizer status binding differs')
+                active = _held(tail_path.parent/'finalizer.lock')
+                from .finalization_tail import completed
+                accepted = completed(home,result['attempt_id']) if tail['phase']=='complete' else None
+                phase = 'commit-pending' if tail['phase']=='complete' and accepted is None else tail['phase']
+                result['finalizer'] = dict(phase=phase,sequence=checkpoint['sequence'],
+                    active=active,failure=tail.get('failure'),result=accepted.get('result') if accepted else None,
+                    continuation='complete' if accepted else 'explicit resume under independent owner',
+                    allocation_basis='retained positive inode maxima; acceptance pending until tail commit')
+                if accepted is None and not supervisor_alive:
+                    result.update(state='finalizing' if active else 'interrupted',phase='finalizer-'+phase)
+            except FileNotFoundError:
+                result['finalizer'] = dict(phase='not-initialized',continuation='inspect retained dispatch intent')
+            except (OSError,ValueError,KeyError) as error:
+                result.update(state='refused',finalizer_observation_error=str(error))
         try:
             generation, capture = _capture_status(home)
         except (OSError, ValueError) as error:
@@ -600,7 +679,7 @@ class BackupWorker:
     def protection(self, *, max_age_seconds: float):
         if not math.isfinite(max_age_seconds) or max_age_seconds <= 0:
             raise ValueError('protection age must be finite and positive')
-        good = _read(self.root / 'last-good.json') if (self.root / 'last-good.json').exists() else None
+        good = _committed_good(self.root)
         current = self.status(_read(self.root / 'active.json')['job_id']) if (self.root / 'active.json').exists() else None
         age, time_state = _boundary_age(good)
         applicable = False
@@ -641,10 +720,14 @@ class BackupWorker:
                 'scope': 'sealed SQLite boundary plus interval retention; excludes later writes'}
 
 
-def _check_binding(request):
+def _check_runtime_binding(request):
     if request['code'] != _code() or request['python'] != {
             'executable': sys.executable, 'version': sys.version, 'sqlite': sqlite3.sqlite_version}:
         raise OSError('backup code/runtime binding changed')
+
+
+def _check_binding(request):
+    _check_runtime_binding(request)
     if _input_identity(Path(request['source'])) != request['source_identity']:
         raise OSError('backup source identity changed')
     from .backup_repository import check
@@ -768,6 +851,42 @@ def _resource_status(capture):
             'staging_bytes_complete': (capture or {}).get('staging_bytes_complete', False)}
 
 
+def _committed_good(root):
+    """Select the committed candidate or its retained committed predecessor.
+
+    A publishing candidate never displaces protection or orders a later
+    candidate. The fallback is flattened at publication, not a history chain.
+    """
+    try:
+        candidate = _read(root/'last-good.json')
+    except FileNotFoundError:
+        return None
+    for good in (candidate,candidate.get('previous_committed')):
+        if good is None:
+            continue
+        bound = good.get('managed_finalization')
+        if bound:
+            from .backup_repository import successful_receipt
+            home=Path(bound['home'])
+            try:
+                found=successful_receipt(_read(home/'request.json'),home)
+            except (OSError,ValueError,KeyError) as error:
+                warnings.warn('last-good candidate authority unavailable: '+str(error),RuntimeWarning)
+                continue
+            if found is None or found[0]['attempt_id']!=bound['attempt_id']:
+                continue
+            projection=dict(good)
+            projection.pop('managed_finalization',None)
+            projection.pop('previous_committed',None)
+            if projection!=found[1]:
+                warnings.warn('last-good projection differs from committed receipt',RuntimeWarning)
+                continue
+        result=dict(good)
+        result.pop('previous_committed',None)
+        return result
+    return None
+
+
 def _promote(root, request, receipt):
     # Source directory is the continuing subject; DB inode is the generation.
     # A rollback/restore may replace only the latter. Preserve that publication
@@ -782,10 +901,7 @@ def _promote(root, request, receipt):
     selected = _read(root / active / 'request.json')
     if (selected['source'], selected['source_identity']) != (request['source'], request['source_identity']):
         return False  # Historical verification cannot displace another subject.
-    try:
-        prior = _read(root / 'last-good.json')
-    except FileNotFoundError:
-        prior = None
+    prior = _committed_good(root)
     if prior and prior.get('source_identity') == receipt['source_identity']:
         if prior['manifest_sha256'] == receipt['manifest_sha256'] and prior['path'] == receipt['path']:
             return True  # Idempotent reconciliation preserves exact last-good bytes.
@@ -795,7 +911,10 @@ def _promote(root, request, receipt):
             return False
         if active != request['job_id'] and (epoch is None or (prior_epoch is not None and prior_epoch >= epoch)):
             return False  # Legacy second-resolution timestamps cannot order a tie.
-    _atomic(root / 'last-good.json', receipt)
+    publication=dict(receipt)
+    if receipt.get('managed_finalization'):
+        publication['previous_committed']=prior
+    _atomic(root / 'last-good.json', publication)
     return True
 
 
@@ -861,13 +980,25 @@ def _sqlite_heap_budget(limits):
             'hard_total_job_cap': False}
 
 
-def _supervise(home, attempt_id, lease, inherited_fds=()):
+def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_fd=None):
     # worker.lock is already exclusively inherited. Wait out an observational
     # probe instead of letting that probe crash the only permitted supervisor.
     supervisor_lease = _lock(home / 'supervisor.lock', blocking=True)
     attempt = home / 'attempts' / attempt_id
     launch = _read(attempt / 'launch.json')
     request = _read(home / 'request.json')
+    if launch.get('lifetime_route') == 'launchd-foreground-v1':
+        from .launchd_backup import bound, read as managed_read
+        intent, _ = bound(home, attempt_id)
+        consumed = managed_read(attempt/'launch-consumed.json')
+        if (consumed != managed_read(attempt/'caller-commit.json')
+                or consumed['intent_sha256'] != _digest(attempt/'dispatch-intent.json')
+                or consumed['ack_sha256'] != _digest(attempt/'ownership-ack.json')
+                or managed_operation_fd is None or os.getpid() != os.getpgrp()):
+            raise OSError('managed supervisor requires committed ownership handoff')
+        launch = dict(launch, operation_fd=managed_operation_fd)
+    elif managed_operation_fd is not None:
+        raise OSError('managed descriptor on fallback route')
     limits = WorkerLimits(**request['limits'])
     capture_limits = CaptureLimits(**request['capture_limits'])
     state = {'state': 'active', 'attempt_id': attempt_id, 'supervisor_pid': os.getpid(), 'phase': 'launching'}
@@ -925,14 +1056,19 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 min_free_bytes=capture_limits.min_free_bytes,
                 growth_bytes=limits.max_volume_growth_bytes,check=accounting_check,
                 native_takeover=launch.get('native_takeover'), attempt_id=attempt_id))
+            if managed_operation_fd is not None:
+                from .launchd_backup import cover_controls
+                cover_controls(allocation, attempt)
         try:
             os.nice(10)  # Inherited by child; no unsafe preexec_fn in threaded service.
             state['priority'] = {'nice': os.getpriority(os.PRIO_PROCESS, 0), 'io_policy': 'OS background CPU priority; I/O throttling unqualified'}
         except OSError as error:
             state['priority'] = {'error': str(error), 'io_policy': 'unavailable'}
         with (attempt / 'child.log').open('ab') as output:
-            process = subprocess.Popen([sys.executable, '-m', 'lattice.backup_worker', 'capture', str(home), attempt_id,
-                                        *map(str, resource_fds)],
+            mode = 'capture-managed' if managed_operation_fd is not None else 'capture'
+            operation_args = [str(managed_operation_fd)] if managed_operation_fd is not None else []
+            process = subprocess.Popen([sys.executable, '-B', '-m', 'lattice.backup_worker', mode, str(home), attempt_id,
+                                        *operation_args, *map(str, resource_fds)],
                     stdin=subprocess.PIPE, stdout=output, stderr=output, pass_fds=resource_fds)
         state.update(child_pid=process.pid, child_identity=attempt_id, phase='awaiting-initial-observation')
         # Durable identity before gate release; Popen remains the signal authority.
@@ -1078,6 +1214,15 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 publication = Path(receipt['path'])
                 if publication.parent != _capture_root(home, request) or _digest(publication / 'snapshot.json') != receipt['manifest_sha256']:
                     raise OSError('capture publication receipt mismatch')
+            if managed_operation_fd is not None:
+                # The independent owner completes only after this process and
+                # all control writers have exited. A zero exit is necessary,
+                # but cannot itself authorize publication or payload retirement.
+                from .backup_finalization import stage_outcome
+                stage_outcome(home, attempt_id, receipt, returncode)
+                state.update(state='finalizing', phase='awaiting-independent-closure',
+                             publication=receipt, failure=None)
+                return
             if allocation is not None and allocation.last['native_descriptors']:
                 raise OSError('successful capture still has registered native owners')
             promoted = _promote(home.parent, request, receipt)
@@ -1113,7 +1258,7 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                 from .backup_repository import retire_success
                 from .repository_operation import OperationLease
                 try:
-                    retire_success(request, home, OperationLease.inherited(request['backend']['repository'], launch['operation_fd']))
+                    retire_success(request, home, OperationLease.inherited(request['backend']['repository'], launch['operation_fd']), worker_fd=lease)
                 except Exception as error:
                     # Backup success is durable; cleanup failure remains visible
                     # and retries under resume/successor operation ownership.
@@ -1144,16 +1289,21 @@ def _supervise(home, attempt_id, lease, inherited_fds=()):
                     _atomic(home/'status.json',state,observe=False)
                     _atomic(attempt/'terminal.json',state,observe=False)
             finally:
-                os.close(supervisor_lease)
-                os.close(lease)
-                for fd in inherited_fds:
-                    os.close(fd)
-                for fd in (source_lease,):
-                    if fd is not None:
-                        os.close(fd)
+                try:
+                    if managed_operation_fd is not None:
+                        from .backup_finalization import seal_supervisor_outcome
+                        seal_supervisor_outcome(home, attempt_id, state)
+                finally:
+                    os.close(supervisor_lease)
+                    if managed_operation_fd is None:
+                        os.close(lease)
+                        for fd in inherited_fds:
+                            os.close(fd)
+                    if source_lease is not None:
+                        os.close(source_lease)
 
 
-def _capture(home, attempt_id, inherited_fds=()):
+def _capture(home, attempt_id, inherited_fds=(), *, managed_operation_fd=None):
     # EOF after launcher/supervisor loss cannot leave a free-running capture.
     # No parent PID test or PID-based signal is involved.
     if os.read(0, 1) != b'G':
@@ -1193,7 +1343,8 @@ def _capture(home, attempt_id, inherited_fds=()):
         _atomic(home / 'attempts' / attempt_id / 'resource-controls.json', controls)
         if request.get('backend', {}).get('kind') == 'restic-online-v1':
             from .backup_repository import capture
-            receipt = capture(request, home / 'attempts' / attempt_id, inherited_fds=_open_descriptors(inherited_fds))
+            receipt = capture(request, home / 'attempts' / attempt_id, inherited_fds=_open_descriptors(inherited_fds),
+                              managed_operation_fd=managed_operation_fd)
             receipt['resource_controls'] = controls
             _atomic(home / 'attempts' / attempt_id / 'result.json', receipt)
             return 0
@@ -1225,6 +1376,8 @@ def main():
     if mode == 'supervise':
         _supervise(Path(home), attempt_id, int(rest[0]), tuple(map(int, rest[1:])))
         return 0
+    if mode == 'capture-managed':
+        return _capture(Path(home), attempt_id, tuple(map(int, rest[1:])), managed_operation_fd=int(rest[0]))
     if mode == 'capture':
         return _capture(Path(home), attempt_id, tuple(map(int, rest)))
     raise ValueError('unknown backup worker mode')
