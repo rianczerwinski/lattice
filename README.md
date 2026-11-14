@@ -57,6 +57,8 @@ The implemented durable-run control plane and repository cockpit, together with 
 
 [`CUMULATIVE-WORK.md`](CUMULATIVE-WORK.md) defines the domain-neutral protocol for doing expensive research or agent work once and making later work reuse, join, or explicitly extend it. Octopus supplies shared corpus retrieval; Lattice retains the utility declaration, exact coverage, adjudicated relations, atomic reservation, active lease, checkpoints, positive or negative result, and immutable generation history. Similarity produces candidates but never decides equivalence. Required retrieval failure is visible and blocks reservation rather than appearing as an empty corpus.
 
+[`lattice/material_corpus.py`](lattice/material_corpus.py) adds explicitly scoped retained-material candidates through the installed Octopus material client, preserving their native identities alongside conversation candidates. Coverage collectors retain each completed search independently and resume an interrupted collection without replaying still-fresh completed searches. Loaded source support is discoverable through work status; installed deployment and complete coverage of the declared corpus remain separate requirements.
+
 The ordinary entrypoint is:
 
 ```text

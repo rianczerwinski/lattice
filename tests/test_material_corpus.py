@@ -1,0 +1,255 @@
+"""Independent scope, candidate identity and interrupted-search checkpoints."""
+
+from copy import deepcopy
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from lattice.canonical import canonical_bytes, sha256_bytes
+from lattice.cumulative_work import CumulativeWorkRegistry
+from lattice.cumulative_work_contracts import WorkCorpusPolicyV1, WorkMaterialSourceV1, WorkProposalV1, cumulative_work_id
+from lattice import material_corpus
+from lattice.store import LatticeConflict
+from lattice.recovery_references import referenced_blob_digests
+from test_cumulative_work import proposal, successful_search as success_search, reserve_request
+from test_cumulative_work import failed_search
+
+
+SOURCE = WorkMaterialSourceV1(source='octopus-materials', scopes=['canon'])
+
+
+def page():
+    coverage = {'recipe': 'utf8-verbatim/1', 'states': {'ready': 1}, 'source_text_complete': True, 'scope': 'registered text only'}
+    return {'contract': 'MaterialQueryPage/1', 'results': [{'id': 'mver_' + 'a' * 64, 'sha256': 'b' * 64, 'scope': 'canon',
+            'producer': 'canon-native', 'kind': 'canon-reading-output', 'title': 'Retained reading'}],
+            'ceiling': 1, 'after': 1, 'page_complete': True, 'examined': 1, 'delivered': 1, 'withheld': 0, 'filtered': 0,
+            'evaluation': {'complete': True, 'page_complete': True, 'scope': 'admitted-material-window',
+                           'source_inventory_complete': False, 'text_coverage': coverage},
+            'legs': [{'op': 'text', 'complete': True, 'textCoverage': coverage},
+                     {'op': 'semantic', 'complete': True, 'space_id': material_corpus.SPACE,
+                      'recipe': material_corpus.RECIPE, 'top': 200, 'textCoverage': coverage}]}
+
+
+def material_search(query, top, source):
+    request = material_corpus.OctopusMaterialSearch.request_for(query, top, source)
+    return {'source': 'octopus-materials', 'descriptor': source.model_dump(mode='json'), 'query': query,
+            'request': request, 'request_sha256': sha256_bytes(canonical_bytes(request)), 'http_status': 200, 'response': page()}
+
+
+def material_proposal(key, *, union=False):
+    value = proposal(key).model_dump(mode='json')
+    value['corpus']['sources'] = (['octopus'] if union else []) + [SOURCE.model_dump(mode='json')]
+    return WorkProposalV1.model_validate(value)
+
+
+def test_old_policy_serialization_is_unchanged_and_material_scopes_are_explicit():
+    assert WorkCorpusPolicyV1().model_dump(mode='json') == {
+        'sources': ['octopus'], 'required': True, 'max_results_per_query': 200, 'max_coverage_age_seconds': 3600}
+    with pytest.raises(ValueError):
+        WorkMaterialSourceV1(source='octopus-materials', scopes=[])
+    with pytest.raises(ValueError):
+        WorkCorpusPolicyV1(sources=[SOURCE, SOURCE])
+
+
+def test_new_operator_can_discover_loaded_source_support(lattice_env):
+    status = CumulativeWorkRegistry(lattice_env['store']).status()
+    assert status['supported_corpus_sources'] == ['octopus', 'octopus-materials']
+    assert 'per proposal' in status['material_source_qualification']
+
+
+def test_union_keeps_material_and_conversation_identities_separate(lattice_env):
+    registry = CumulativeWorkRegistry(lattice_env['store'], success_search([{'id': 'conversation-a', 'title': 'Prior inquiry'}]), material_search)
+    item = registry.propose(material_proposal('material-union', union=True))
+    receipt = item['coverage_receipt']
+    assert receipt['complete'] is True
+    refs = {candidate['candidate_ref'] for candidate in receipt['candidates']}
+    assert refs == {'octopus:conversation:conversation-a', 'octopus:material:mver_' + 'a' * 64}
+    assert registry.reserve(item['work_id'], reserve_request(item))['state'] == 'active'
+
+
+@pytest.mark.parametrize('fault', ['page', 'evaluation', 'semantic', 'space', 'scope', 'digest', 'counts', 'coverage', 'cap', 'malformed'])
+def test_false_material_success_blocks_reservation_without_leaking_foreign_scope(lattice_env, fault):
+    def search(query, top, source):
+        result = material_search(query, top, source)
+        value = result['response']
+        if fault == 'page': value['page_complete'] = False
+        if fault == 'evaluation': value['evaluation']['complete'] = False
+        if fault == 'semantic': value['legs'].pop()
+        if fault == 'space': value['legs'][1]['space_id'] = 'wrong-native-space'
+        if fault == 'scope': value['results'][0]['scope'] = 'private-unrequested'
+        if fault == 'digest': value['results'][0]['sha256'] = 'false-digest'
+        if fault == 'counts': value['examined'] = 2
+        if fault == 'coverage': value['evaluation']['text_coverage'] = {}
+        if fault == 'cap': value['results'] *= 201
+        if fault == 'malformed': result['response'] = []
+        return result
+    registry = CumulativeWorkRegistry(lattice_env['store'], lambda *args: pytest.fail('material-only request must not search conversations'), search)
+    item = registry.propose(material_proposal('false-' + fault))
+    assert item['coverage_receipt']['complete'] is False
+    if fault == 'scope':
+        assert item['coverage_receipt']['candidates'] == []
+    with pytest.raises(LatticeConflict, match='coverage is incomplete'):
+        registry.reserve(item['work_id'], reserve_request(item))
+
+
+def test_installed_material_client_owns_authentication_and_exact_query(monkeypatch):
+    def run(command, *, stdout, stderr, timeout, check):
+        assert command[0] == '/fixture/installed-octopus-materials'
+        assert '--base-url' in command and '--scope' in command and command[-1] == 'canon'
+        assert '--capability' not in command
+        body = json.loads(Path(command[command.index('--request') + 1]).read_text())
+        assert [clause['op'] for clause in body['query']['should']] == ['text', 'semantic']
+        assert body['query']['should'][1]['top'] == 200 and body['limit'] == 1000 and body['after'] == 0
+        stdout.write(canonical_bytes(page()))
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(material_corpus.subprocess, 'run', run)
+    search = material_corpus.OctopusMaterialSearch('http://127.0.0.1:8000', binary='/fixture/installed-octopus-materials')
+    result = search('earlier reading', 200, SOURCE)
+    assert material_corpus.candidates([result], max_results=200)[2] is True
+
+
+def test_missing_installed_client_is_unavailable_not_empty(monkeypatch):
+    monkeypatch.setattr(material_corpus.subprocess, 'run', lambda *args, **kwargs: (_ for _ in ()).throw(OSError('not installed')))
+    search = material_corpus.OctopusMaterialSearch('http://127.0.0.1:8000', binary='/fixture/missing')
+    result = search('earlier reading', 200, SOURCE)
+    assert result['http_status'] is None
+    _, issues, complete = material_corpus.candidates([result], max_results=200)
+    assert complete is False and 'not installed' in issues[0]['cause']
+
+
+def test_duplicate_collector_is_refused_before_search(lattice_env):
+    registry = CumulativeWorkRegistry(lattice_env['store'], success_search())
+    item = registry.propose(proposal('collector-lock'))
+    path = lattice_env['config'].data_root / 'work-coverage-locks' / sha256_bytes(item['work_id'].encode())
+    registry.corpus_search = lambda *args: pytest.fail('duplicate search executed')
+    with path.open('a') as active:
+        fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(LatticeConflict, match='active coverage collector'):
+            registry.refresh(item['work_id'], expected_revision=item['revision'])
+
+
+def test_checkpoint_lookup_uses_existing_primary_index_without_schema_change(lattice_env):
+    with lattice_env['store']._connect() as connection:
+        before = list(connection.execute('SELECT type,name,sql FROM sqlite_schema ORDER BY type,name'))
+    item = CumulativeWorkRegistry(lattice_env['store'], success_search()).propose(proposal('indexed-query-checkpoint'))
+    with lattice_env['store']._connect() as connection:
+        assert list(connection.execute('SELECT type,name,sql FROM sqlite_schema ORDER BY type,name')) == before
+        plan = connection.execute('EXPLAIN QUERY PLAN SELECT block_id FROM context_blocks WHERE block_id GLOB ?',
+                                  ('block_search_' + 'a' * 64 + '_*',)).fetchall()
+        assert any('SEARCH' in row[3] and 'INDEX' in row[3] for row in plan)
+    assert item['coverage_receipt']['complete'] is True
+
+
+def test_source_outage_does_not_dispatch_every_remaining_query(lattice_env):
+    calls = []
+    def unavailable(query, top):
+        calls.append(query)
+        return failed_search(query, top)
+    value = proposal('dependent-search-outage').model_dump(mode='json')
+    value['search_queries'] = ['first-query', 'second-query', 'third-query']
+    registry = CumulativeWorkRegistry(lattice_env['store'], unavailable)
+    item = registry.propose(WorkProposalV1.model_validate(value))
+    assert calls == ['first-query']
+    assert item['coverage_receipt']['complete'] is False
+    sources = item['coverage_receipt']['generated_object']['sources'][1:]
+    records = [json.loads(lattice_env['store'].blobs.get(source['sha256'])) for source in sources]
+    assert [record.get('attempted', True) for record in records] == [True, False, False]
+    assert records[1]['response']['dependency_query'] == 'first-query'
+
+
+def test_unavailable_conversation_source_does_not_stop_independent_material_search(lattice_env):
+    calls = []
+    def conversation(query, top):
+        calls.append(('conversation', query))
+        return failed_search(query, top)
+    def material(query, top, source):
+        calls.append(('material', query))
+        return material_search(query, top, source)
+    value = material_proposal('independent-source-coverage', union=True).model_dump(mode='json')
+    value['search_queries'] = ['first-query', 'second-query']
+    item = CumulativeWorkRegistry(lattice_env['store'], conversation, material).propose(WorkProposalV1.model_validate(value))
+    assert calls == [('conversation', 'first-query'), ('material', 'first-query'), ('material', 'second-query')]
+    assert item['coverage_receipt']['complete'] is False
+    assert [candidate['source'] for candidate in item['coverage_receipt']['candidates']] == ['octopus-materials']
+
+
+def test_expired_completed_query_is_retained_but_not_reused(lattice_env, monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr('lattice.cumulative_work.time.time', lambda: clock[0])
+    value = proposal('expired-search-checkpoint').model_dump(mode='json')
+    value['search_queries'] = ['first-query', 'second-query']
+    calls = []
+    def interrupted(query, top):
+        calls.append(query)
+        if query == 'second-query':
+            raise KeyboardInterrupt()
+        return success_search()(query, top)
+    registry = CumulativeWorkRegistry(lattice_env['store'], interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        registry.propose(WorkProposalV1.model_validate(value))
+    clock[0] += 3601
+    registry.corpus_search = lambda query, top: calls.append(query) or success_search()(query, top)
+    item = registry.propose(WorkProposalV1.model_validate(value))
+    assert calls == ['first-query', 'second-query', 'first-query', 'second-query']
+    assert item['coverage_receipt']['collection_started_epoch'] == 4601
+
+
+def test_killed_collector_preserves_first_response_for_a_new_operator(lattice_env, tmp_path):
+    value = proposal('kill-after-first-response').model_dump(mode='json')
+    value['search_queries'] = ['first-query', 'active-second-query']
+    request = tmp_path / 'request.json'
+    request.write_text(json.dumps(value))
+    response = tmp_path / 'response.json'
+    response.write_text(json.dumps(success_search()('first-query', 200)))
+    script = tmp_path / 'collector.py'
+    script.write_text('''import json,sys,threading
+from pathlib import Path
+from lattice.config import LatticeConfig
+from lattice.store import LatticeStore
+from lattice.cumulative_work import CumulativeWorkRegistry
+from lattice.cumulative_work_contracts import WorkProposalV1
+store=LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),port=9010,axisvi_root=None))
+request=WorkProposalV1.model_validate_json(Path(sys.argv[2]).read_text())
+def search(query,top):
+    if query=='active-second-query':
+        print('SECOND_REQUEST_ACTIVE',flush=True)
+        threading.Event().wait(60)
+    return json.loads(Path(sys.argv[3]).read_text())
+CumulativeWorkRegistry(store,search).propose(request)
+''')
+    child = subprocess.Popen([sys.executable, str(script), str(lattice_env['config'].data_root), str(request), str(response)],
+                             cwd=Path(__file__).parents[1], env={**os.environ, 'PYTHONPATH': str(Path(__file__).parents[1])},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert select.select([child.stdout], [], [], 10)[0], 'child did not reach its second request'
+        assert child.stdout.readline().strip() == 'SECOND_REQUEST_ACTIVE'
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+        assert child.returncode == -signal.SIGKILL
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        child.stdout.close()
+        child.stderr.close()
+    with lattice_env['store']._connect() as connection:
+        roots = {row[0] for row in connection.execute("SELECT content_sha256 FROM context_blocks WHERE semantic_type IN ('cumulative-work-search-intent','cumulative-work-corpus-search')")}
+        assert len(roots) == 3  # Two requests and the completed first response.
+        assert roots <= referenced_blob_digests(connection, lattice_env['config'].blobs)
+    calls = []
+    def resumed(query, top):
+        calls.append(query)
+        return success_search()(query, top)
+    fresh = CumulativeWorkRegistry(lattice_env['store'], resumed)
+    item = fresh.propose(WorkProposalV1.model_validate(value))
+    assert calls == ['active-second-query']
+    assert item['coverage_receipt']['complete'] is True
+    assert item['work_id'] == cumulative_work_id(value['idempotency_key'])

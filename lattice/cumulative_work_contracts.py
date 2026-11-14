@@ -54,16 +54,34 @@ class WorkUtilityV1(StrictModel):
         return _validate_unique_printable(value, info.field_name.replace("_", " "))
 
 
+class WorkMaterialSourceV1(StrictModel):
+    source: Literal["octopus-materials"]
+    scopes: list[str] = Field(min_length=1, max_length=128)
+    producer: str | None = Field(default=None, min_length=1, max_length=64)
+    kind: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator('scopes')
+    @classmethod
+    def declared_scopes(cls, value: list[str]) -> list[str]:
+        _validate_unique_printable(value, 'material scopes')
+        if any(len(item) > 128 for item in value):
+            raise ValueError('material scopes exceed their native length bound')
+        return sorted(value)
+
+
 class WorkCorpusPolicyV1(StrictModel):
-    sources: list[Literal["octopus"]] = Field(default_factory=lambda: ["octopus"], min_length=1, max_length=4)
+    # Preserve the legacy string and default serialization: old proposals keep
+    # their retry identity. Material authority is an explicit source descriptor.
+    sources: list[Literal["octopus"] | WorkMaterialSourceV1] = Field(default_factory=lambda: ["octopus"], min_length=1, max_length=4)
     required: Literal[True] = True
     max_results_per_query: int = Field(default=200, ge=1, le=1000)
     max_coverage_age_seconds: int = Field(default=3600, ge=60, le=604_800)
 
     @field_validator("sources")
     @classmethod
-    def sources_are_unique(cls, value: list[str]) -> list[str]:
-        if len(value) != len(set(value)):
+    def sources_are_unique(cls, value):
+        keys = [item if isinstance(item, str) else item.model_dump_json() for item in value]
+        if len(keys) != len(set(keys)):
             raise ValueError("corpus sources must be unique")
         return value
 

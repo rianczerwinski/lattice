@@ -8,6 +8,7 @@ explicit utility relation a precondition of reservation.
 from __future__ import annotations
 
 import json
+import fcntl
 import logging
 import re
 import time
@@ -37,6 +38,7 @@ from .cumulative_work_contracts import (
     WorkWaitV1,
 )
 from .store import LatticeConflict, LatticeNotFound, LatticeStore
+from . import material_corpus
 
 
 LOGGER = logging.getLogger(__name__)
@@ -92,8 +94,9 @@ class OctopusCorpusSearch:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    def __call__(self, query: str, top: int) -> dict[str, Any]:
-        request_body = {
+    @staticmethod
+    def request_for(query: str, top: int) -> dict[str, Any]:
+        return {
             "object": "conversation",
             "query": {
                 "op": "bool",
@@ -110,6 +113,9 @@ class OctopusCorpusSearch:
             "include_reviews": False,
             "assurance": "verified",
         }
+
+    def __call__(self, query: str, top: int) -> dict[str, Any]:
+        request_body = self.request_for(query, top)
         raw_request = canonical_bytes(request_body)
         request = urllib.request.Request(
             self.base_url + "/api/search/query",
@@ -177,9 +183,10 @@ class OctopusCorpusSearch:
 
 
 class CumulativeWorkRegistry:
-    def __init__(self, store: LatticeStore, corpus_search: Callable[[str, int], dict[str, Any]] | None = None) -> None:
+    def __init__(self, store: LatticeStore, corpus_search: Callable[[str, int], dict[str, Any]] | None = None, material_search=None) -> None:
         self.store = store
         self.corpus_search = corpus_search or OctopusCorpusSearch(store.config.octopus_base_url)
+        self.material_search = material_search or material_corpus.OctopusMaterialSearch(store.config.octopus_base_url)
 
     def _ensure_project(self, conn) -> None:
         row = conn.execute("SELECT title,purpose,workflow_pack FROM projects WHERE project_id=?", (PROJECT_ID,)).fetchone()
@@ -253,8 +260,12 @@ class CumulativeWorkRegistry:
         source_ref: str | None = None,
         source_sha256: str | None = None,
         transformation: dict[str, Any] | None = None,
+        lookup_key: str | None = None,
     ) -> dict[str, str]:
-        block_id = opaque_id("block")
+        # Opaque UUID generations share a safe hash prefix only for indexed
+        # observation lookup. The existing primary key supplies the index;
+        # neither a new schema object nor mutable generation is required.
+        block_id = opaque_id("block" if lookup_key is None else "block_search_" + lookup_key)
         digest = self.store.blobs.put(content)
         value = ContextBlockCreate(
             project_id=PROJECT_ID,
@@ -587,6 +598,64 @@ class CumulativeWorkRegistry:
         return current
 
     def refresh(self, work_id: str, *, expected_revision: int) -> dict[str, Any]:
+        locks = self.store.config.data_root / 'work-coverage-locks'
+        locks.mkdir(exist_ok=True, mode=0o700)
+        with (locks / sha256_bytes(work_id.encode())).open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise LatticeConflict('this work already has an active coverage collector; inspect its retained observations') from error
+            return self._refresh(work_id, expected_revision=expected_revision)
+
+    def _observe_search(self, work_id, expected_revision, proposal, source, query, blocked_by=None):
+        material = not isinstance(source, str)
+        searcher = self.material_search if material else self.corpus_search
+        top = proposal.corpus.max_results_per_query
+        args = (query, top, source) if material else (query, top)
+        request_for = getattr(searcher, 'request_for', None)
+        request = request_for(*args) if request_for is not None else {'query': query, 'proposal_max_results_per_query': top}
+        intent = {'work_id': work_id, 'revision': expected_revision, 'source': source.model_dump(mode='json') if material else source,
+                  'query': query, 'request': request, 'endpoint': self.store.config.octopus_base_url}
+        lookup_key = sha256_bytes(canonical_bytes(intent))
+        key = 'lattice:cumulative-work-observation/' + work_id + '/' + lookup_key
+        validate = material_corpus.candidates if material else self._corpus_candidates
+        with self.store.transaction() as conn:
+            row = conn.execute('SELECT b.block_id,b.content_sha256,s.status FROM context_blocks b JOIN block_status s ON s.block_id=b.block_id '
+                               "WHERE b.block_id GLOB ? AND b.project_id=? AND b.source_ref=? AND b.semantic_type=? AND b.issuer_kind='cumulative-work-registry' "
+                               "AND b.issuer_ref='CumulativeWork/1.0' ORDER BY b.rowid DESC LIMIT 1",
+                               ('block_search_' + lookup_key + '_*', PROJECT_ID, key, 'cumulative-work-corpus-search')).fetchone()
+            if row is not None and row['status'] == 'active':
+                saved = strict_json_loads(self.store.blobs.get(row['content_sha256']))
+                if not isinstance(saved, dict):
+                    raise LatticeConflict('retained corpus observation is not an inspectable object')
+                epoch = saved.get('observation', {}).get('collection_started_epoch')
+                now = int(time.time())
+                if type(epoch) is int and 0 <= now - epoch <= proposal.corpus.max_coverage_age_seconds and validate([saved], max_results=top)[2]:
+                    return saved, {'block_id': row['block_id'], 'sha256': row['content_sha256']}, epoch
+            started = int(time.time())
+            intent_block = self._block(conn, semantic_type='cumulative-work-search-intent', content=canonical_bytes(intent),
+                                       evidence_level='request-before-dispatch', source_ref=key + '/intent',
+                                       source_sha256=sha256_bytes(canonical_bytes(intent)))
+        if blocked_by is None:
+            search = searcher(*args)
+        else:
+            search = {'query': query, 'request': request, 'request_sha256': sha256_bytes(canonical_bytes(request)),
+                      'http_status': None, 'attempted': False, 'response': {
+                          'contract': 'CumulativeWorkSearchDeferred/1.0', 'dependency_query': blocked_by,
+                          'reason': 'This required source was unavailable earlier in the same collection; no additional request was dispatched.'}}
+        if material:
+            # Source authority comes from the owner's proposal, never a reply.
+            search = {**search, 'source': 'octopus-materials', 'descriptor': source.model_dump(mode='json')}
+        search = {**search, 'observation': {'collection_started_epoch': started, 'intent_block': intent_block}}
+        raw = canonical_bytes(search)
+        with self.store.transaction() as conn:
+            block = self._block(conn, semantic_type='cumulative-work-corpus-search', content=raw,
+                                evidence_level='octopus-query-response', source_ref=key, source_sha256=sha256_bytes(raw),
+                                transformation={'query': query, 'request_sha256': search['request_sha256'], 'http_status': search['http_status']},
+                                lookup_key=lookup_key)
+        return search, block, started
+
+    def _refresh(self, work_id: str, *, expected_revision: int) -> dict[str, Any]:
         before = self.get(work_id, include_timeline=False, include_coverage=False)
         if before["revision"] != expected_revision:
             raise LatticeConflict("cumulative-work revision changed before coverage refresh")
@@ -596,8 +665,24 @@ class CumulativeWorkRegistry:
         # This boundary precedes every contributing observation, including slow
         # earlier queries. Publication cannot make the recovery evidence younger.
         collection_started_epoch = int(time.time())
-        searches = [self.corpus_search(query, proposal.corpus.max_results_per_query) for query in proposal.search_queries]
-        corpus_candidates, corpus_issues, corpus_complete = self._corpus_candidates(searches, max_results=proposal.corpus.max_results_per_query)
+        observations = []
+        for source in proposal.corpus.sources:
+            blocked_by = None
+            for query in proposal.search_queries:
+                observation = self._observe_search(work_id, expected_revision, proposal, source, query, blocked_by)
+                observations.append(observation)
+                status = observation[0].get('http_status')
+                if blocked_by is None and (status is None or status >= 500):
+                    blocked_by = query
+        searches = [item[0] for item in observations]
+        collection_started_epoch = min([collection_started_epoch, *(item[2] for item in observations)])
+        conversations = [item for item in searches if item.get('source') != 'octopus-materials']
+        materials = [item for item in searches if item.get('source') == 'octopus-materials']
+        conversation_candidates, conversation_issues, conversation_complete = self._corpus_candidates(conversations, max_results=proposal.corpus.max_results_per_query)
+        material_candidates, material_issues, material_complete = material_corpus.candidates(materials, max_results=proposal.corpus.max_results_per_query)
+        corpus_candidates = [*conversation_candidates, *material_candidates]
+        corpus_issues = [*conversation_issues, *material_issues]
+        corpus_complete = conversation_complete and material_complete
         with self.store.transaction() as conn:
             current = self._current_in_transaction(conn, work_id)
             document = current["document"]
@@ -615,18 +700,7 @@ class CumulativeWorkRegistry:
                 content=canonical_bytes(registry_snapshot),
                 evidence_level="transactional-registry-snapshot",
             )
-            response_blocks: list[dict[str, str]] = []
-            for search in searches:
-                response_bytes = canonical_bytes(search)
-                response_blocks.append(self._block(
-                    conn,
-                    semantic_type="cumulative-work-corpus-search",
-                    content=response_bytes,
-                    evidence_level="octopus-query-response",
-                    source_ref=f"{self.store.config.octopus_base_url.rstrip('/')}/api/search/query#{search['request_sha256']}",
-                    source_sha256=sha256_bytes(response_bytes),
-                    transformation={"query": search["query"], "request_sha256": search["request_sha256"], "http_status": search["http_status"]},
-                ))
+            response_blocks = [item[1] for item in observations]
             required_complete = registry["complete"] and (corpus_complete or not proposal.corpus.required)
             candidates = [*registry["candidates"], *corpus_candidates]
             candidate_refs = [item["candidate_ref"] for item in candidates]
@@ -1077,5 +1151,7 @@ class CumulativeWorkRegistry:
             "counts": dict(sorted(counts.items())),
             "total": len(rows),
             "expired_lease_work_ids": expired,
+            "supported_corpus_sources": ["octopus", "octopus-materials"],
+            "material_source_qualification": "explicit declared scope; complete native text/vector coverage required per proposal",
         }
 

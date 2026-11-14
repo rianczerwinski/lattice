@@ -27,6 +27,8 @@ lattice work list --query "plain-language utility"
 
 Then author a proposal. Use the stable utility fields to describe what another operator could observe and reuse, not the implementation you currently expect to perform.
 
+`lattice work status --json` reports the corpus source types supported by the running backend. Source support does not establish complete coverage or activate mandatory admission for a new scope. Keep the installed-runtime and qualification boundary below; an older backend without material source support cannot accept the descriptor that follows.
+
 ```json
 {
   "contract_version": "CumulativeWorkProposal/1.0",
@@ -61,7 +63,19 @@ Then author a proposal. Use the stable utility fields to describe what another o
 }
 ```
 
-Save that as `proposal.json`, then resolve it:
+For a qualified retained-material scope, explicitly include its source descriptor alongside conversation search:
+
+```json
+{"sources":["octopus",{"source":"octopus-materials","scopes":["canon"],"producer":"canon-native","kind":"canon-reading-output"}],"required":true,"max_results_per_query":200,"max_coverage_age_seconds":3600}
+```
+
+This object is the proposal's `corpus` field. Native material results retain `octopus:material:mver_…` references; conversation results keep `octopus:conversation:…`. They enter the same explicit utility adjudication and reservation, without converting readings into conversations or treating vector similarity as equivalent work. Scope/producer/kind declare which registered corpus is being searched. Missing vectors, malformed or incomplete windows, wrong native spaces and results outside that declaration block admission. Metadata/text-rendition coverage is distinct from whole-original-source coverage; media gaps remain visible. Current native material windows admit at most 1000 source rows and 8 MiB of unique text. A scope that exceeds those bounds is incomplete, never an empty successful search; global indexed material coverage and broader scope activation remain separately qualified obligations.
+
+The material adapter uses the installed `octopus-materials` client, which owns authentication and loopback/response binding. It does not copy credentials, dispatch processors or fall back to conversation-only coverage. Old string-only corpus policies retain their original serialized request identities.
+
+Each coverage collection retains its request before dispatch and each completed response immediately in native Lattice blocks. A killed collector can lose the active query, while a replacement reuses still-fresh completed responses for the same interrupted collection. Explicit refresh after a published receipt starts a fresh collection; publication never makes old evidence younger. A native per-work lock prevents concurrent collectors from repeating the same collection. An unavailable source defers its remaining dependent queries with explicit non-attempt records while independent sources continue; the resulting required coverage remains incomplete.
+
+Save the complete proposal as `proposal.json`, then resolve it:
 
 ```text
 lattice work propose --request proposal.json --json

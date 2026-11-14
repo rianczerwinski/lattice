@@ -1,0 +1,138 @@
+"""Material candidates through the installed owner-authenticated Octopus client.
+
+The declared registered scope is bounded before evaluation. Incomplete windows,
+missing text/vectors, errors and unsupported native spaces cannot admit work.
+The descriptor extends conversation retrieval without relabelling source files
+or reading products as conversations.
+"""
+
+from pathlib import Path
+import json
+import logging
+import re
+import shutil
+import subprocess
+import tempfile
+
+from .canonical import canonical_bytes, sha256_bytes, strict_json_loads
+from .cumulative_work_contracts import WORK_CORPUS_DELIVERY_LIMIT, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, WORK_CORPUS_SEMANTIC_TOP
+
+
+LOGGER = logging.getLogger(__name__)
+SPACE = 'space_6f6618d2fd52e1357b1c22fca5dfacce757ffa9377ea756392c4623d8fece111'
+RECIPE = 'utf8-cp4000-overlap400-maxcosine/1'
+MAX_REPLY = 32 * 1024 * 1024
+
+
+class OctopusMaterialSearch:
+    def __init__(self, base_url, *, timeout=WORK_CORPUS_QUERY_TIMEOUT_SECONDS, binary=None):
+        self.base_url, self.timeout, self.binary = base_url.rstrip('/'), timeout, binary
+
+    @staticmethod
+    def request_for(query, top, source):
+        return {'query': {'query': {'op': 'bool', 'should': [
+            {'op': 'text', 'query': query},
+            {'op': 'semantic', 'query': query, 'level': 'segment', 'top': WORK_CORPUS_SEMANTIC_TOP},
+        ], 'minimum_should_match': 1}, 'limit': WORK_CORPUS_DELIVERY_LIMIT, 'after': 0,
+            'producer': source.producer, 'kind': source.kind}, 'scopes': source.scopes}
+
+    def __call__(self, query, top, source):
+        body = self.request_for(query, top, source)
+        record = {'source': 'octopus-materials', 'descriptor': source.model_dump(mode='json'), 'query': query,
+                  'proposal_max_results_per_query': top, 'request': body, 'request_sha256': sha256_bytes(canonical_bytes(body)),
+                  'source_ref': self.base_url + '/api/materials/v1/query'}
+        try:
+            binary = self.binary or shutil.which('octopus-materials')
+            if binary is None:
+                candidate = Path.home() / '.local/bin/octopus-materials'
+                if candidate.is_file():
+                    binary = str(candidate)
+            if binary is None:
+                raise OSError('installed octopus-materials command is unavailable')
+            # The installed client owns authentication, loopback/redirect
+            # refusal and response binding. Never copy its credentials here.
+            with tempfile.NamedTemporaryFile('w', suffix='.json', prefix='lattice-material-query-') as request:
+                json.dump(body['query'], request)
+                request.flush()
+                command = [str(binary), '--base-url', self.base_url, '--timeout', str(self.timeout), 'query', '--request', request.name]
+                for scope in source.scopes:
+                    command.extend(['--scope', scope])
+                with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+                    process = subprocess.run(command, stdout=output, stderr=errors, timeout=self.timeout + 5, check=False)
+                    output.seek(0)
+                    raw = output.read(MAX_REPLY + 1)
+                    errors.seek(0)
+                    failure = errors.read(20000).decode('utf-8', errors='replace')
+            if process.returncode:
+                raise ValueError(f'installed material search exited {process.returncode}: {failure}')
+            if len(raw) > MAX_REPLY:
+                raise ValueError('installed material search exceeded its bounded reply')
+            response = strict_json_loads(raw)
+            if not isinstance(response, dict):
+                raise ValueError('material search returned no typed object')
+            return {**record, 'http_status': 200, 'response': response}
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            LOGGER.warning('Material cumulative-work search unavailable: %s', error)
+            return {**record, 'http_status': None, 'response': {'contract': 'MaterialSearchFailure/1', 'reason': str(error)}}
+
+
+def candidates(searches, *, max_results):
+    """Validate native scope/coverage separately from conversation contracts."""
+    by_ref, issues = {}, []
+    complete = True
+    for search in searches:
+        page = search.get('response', {})
+        if not isinstance(page, dict):
+            page = {}
+        descriptor = search['descriptor']
+        rows = page.get('results')
+        evaluation = page.get('evaluation', {})
+        legs = page.get('legs', [])
+        if not isinstance(evaluation, dict):
+            evaluation = {}
+        if not isinstance(legs, list) or any(not isinstance(leg, dict) for leg in legs):
+            legs = []
+        text = [leg for leg in legs if leg.get('op') == 'text']
+        semantic = [leg for leg in legs if leg.get('op') == 'semantic']
+        coverage = evaluation.get('text_coverage', {})
+        states = coverage.get('states', {}) if isinstance(coverage, dict) else {}
+        coverage_valid = (isinstance(coverage, dict) and coverage.get('recipe') == 'utf8-verbatim/1'
+                          and isinstance(states, dict) and not set(states) - {'ready', 'native-rendition-required', 'bounded-rendition-required'}
+                          and all(type(count) is int and count >= 0 for count in states.values())
+                          and coverage.get('source_text_complete') is all(key == 'ready' or count == 0 for key, count in states.items()))
+        valid = (search.get('http_status') == 200 and page.get('contract') == 'MaterialQueryPage/1'
+                 and isinstance(rows, list) and page.get('page_complete') is True
+                 and evaluation.get('complete') is True and evaluation.get('page_complete') is True
+                 and evaluation.get('scope') == 'admitted-material-window'
+                 and type(page.get('ceiling')) is int and type(page.get('after')) is int
+                 and 0 <= page['after'] <= page['ceiling']
+                 and len(text) == 1 and len(semantic) == 1
+                 and all(leg.get('complete') is True for leg in legs)
+                 and semantic[0].get('space_id') == SPACE and semantic[0].get('recipe') == RECIPE
+                 and semantic[0].get('top') == WORK_CORPUS_SEMANTIC_TOP
+                 and coverage_valid and text[0].get('textCoverage') == coverage and semantic[0].get('textCoverage') == coverage)
+        if isinstance(rows, list):
+            valid = valid and page.get('delivered') == len(rows) and len(rows) <= max_results
+            counts = [page.get(key) for key in ('examined', 'withheld', 'filtered', 'delivered')]
+            valid = valid and all(type(value) is int and value >= 0 for value in counts)
+            if all(type(value) is int for value in counts):
+                valid = valid and counts[0] == sum(counts[1:])
+            for row in rows:
+                if (not isinstance(row, dict) or not isinstance(row.get('id'), str) or re.fullmatch(r'mver_[0-9a-f]{64}', row['id']) is None
+                        or not isinstance(row.get('sha256'), str) or re.fullmatch(r'[0-9a-f]{64}', row['sha256']) is None
+                        or row.get('scope') not in descriptor['scopes']
+                        or descriptor.get('producer') is not None and row.get('producer') != descriptor['producer']
+                        or descriptor.get('kind') is not None and row.get('kind') != descriptor['kind']):
+                    valid = False
+                    continue
+                ref = 'octopus:material:' + row['id']
+                item = by_ref.setdefault(ref, {'candidate_ref': ref, 'source': 'octopus-materials',
+                                             'candidate_sha256': sha256_bytes(canonical_bytes(row)), 'queries': [], 'result': row})
+                if search['query'] not in item['queries']:
+                    item['queries'].append(search['query'])
+        if not valid:
+            complete = False
+            issues.append({'query': search['query'], 'source': 'octopus-materials', 'code': 'MATERIAL_COVERAGE_INCOMPLETE',
+                           'affectsCompleteness': True, 'reason': 'Need complete declared registered scope, lexical and exact-space semantic evaluation, full delivery and scope-correct material references; inspect the retained native response. Media/rendition gaps and source-inventory limits remain declared, never whole-source coverage.',
+                           **({'cause': page['reason'][:2000]} if isinstance(page.get('reason'), str) else {})})
+    return sorted(by_ref.values(), key=lambda item: item['candidate_ref']), issues, complete
