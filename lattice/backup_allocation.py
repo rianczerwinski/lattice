@@ -1453,6 +1453,7 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
         previous = json.loads(observer.history[scope]) if scope in observer.history else None
         invalidations, observed, process_pins = [], {}, {}
         observed_references = set()
+        pending_members = set()
         # Eight completed rounds bound work/diagnostics even under a fast fake
         # or kernel clock. The original two-second deadline is always tighter
         # when calls consume time; no round renews it.
@@ -1461,7 +1462,7 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
             first, second = set(), set()
             try:
                 first,raw_first=census()
-                flight=ObservationFlight(lambda: observe_group_descriptors(pgid, expected_pids={row[0] for row in first}))
+                flight=ObservationFlight(lambda: observe_group_descriptors(pgid, expected_pids=pending_members | {row[0] for row in first}))
                 observer.flights[pgid]=flight
                 flight.start(time.monotonic())
                 if not flight.pending['ready'].wait(remaining()):
@@ -1488,9 +1489,17 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
             except DescriptorTopologyInvalidation as error:
                 # Numeric references without measurements are sampled unknowns.
                 # Fresh complete current coverage is still required below.
+                # Carry unresolved members even when the next lsof census is empty.
+                # Group absence alone cannot establish exit after a raced read.
+                pending_members.update(error.diagnostic.get('census_members', ()))
+                pending_members.update(process[0] for process in error.processes)
+                pending_members.update(row[0] for row in first | second)
+                if len(pending_members) > 4096:
+                    raise OSError('native pending census member bound exceeded')
                 observed_references.update((row[2],row[3]) for row in first | second)
                 invalidations.append(dict(round=round_number, elapsed_seconds=time.monotonic()-began,
-                                          reason=str(error), topology=error.diagnostic))
+                                          reason=str(error), topology=error.diagnostic,
+                                          pending_members=sorted(pending_members)))
                 # Partial validation and durable charging are separate from
                 # accepting a round. No invalidation advances success history.
                 measured(error.files, error.processes)

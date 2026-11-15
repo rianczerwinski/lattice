@@ -392,7 +392,7 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
                 partial.append(dict(row, logical_bytes=row['size'],
                                     allocated_bytes=row['blocks'] * 512))
         return partial
-    def read(call, *args):
+    def read(stage, call, *args):
         budget()
         try:
             return call(*args)
@@ -400,35 +400,65 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
             budget()
             observed = query.group(pgid)
             budget()
+            diagnostic = dict(pid=pid, stage=stage, process=before,
+                cause=str(error), errno=error.errno, before=sorted(pids),
+                after=sorted(observed), census_members=sorted(pids | observed | set(expected_pids)),
+                confirmation_stage='group-census', exit_confirmed=None)
             if error.errno not in (3, 9):
                 raise
-            if pid in observed:
-                # A numeric vnode can close before sizing while its owner lives.
-                if (call != query.vnode or before is None or args[1] in query.descriptors(pid)
-                        or query.process(pid, pgid) != before):
-                    raise
-            elif not query.exited(pid):
-                raise OSError('native group departure without confirmed exit') from error
-            raise DescriptorTopologyInvalidation('native group member departed during descriptor read',
-                diagnostic=dict(pid=pid, process=before, cause=str(error),
-                                before=sorted(pids), after=sorted(observed)),
-                files=partial_files(), processes=[*processes, *([] if before is None else [before])]) from error
+            if pid not in observed:
+                diagnostic['confirmation_stage'] = 'existence-probe'
+                diagnostic['exit_confirmed'] = query.exited(pid)
+                if not diagnostic['exit_confirmed']:
+                    raise OSError('native group departure without confirmed exit') from error
+            elif error.errno == 3:
+                # Exact zero/ESRCH can precede group-census removal. It proves
+                # neither exit nor coverage. Carry this member into a full round.
+                diagnostic['confirmation_stage'] = 'enumerated-esrch-pending'
+            elif call == query.vnode and before is not None:
+                # Numeric presence does not establish descriptor continuity.
+                # Record the kind and pin the incarnation, then invalidate the
+                # entire round even if the same FD number is still present.
+                diagnostic['confirmation_stage'] = 'descriptor-confirmation'
+                try:
+                    confirmation_fds = query.descriptors(pid)
+                    present = args[1] in confirmation_fds
+                    diagnostic['fd_still_present'] = present
+                    diagnostic['fd'] = args[1]
+                    diagnostic['confirmed_kind'] = confirmation_fds.get(args[1])
+                    diagnostic['confirmation_stage'] = 'process-confirmation'
+                    current = query.process(pid, pgid)
+                except DescriptorReadUnavailable as confirmation:
+                    if confirmation.errno != 3:
+                        raise
+                    diagnostic.update(confirmation_cause=str(confirmation),
+                                      confirmation_errno=confirmation.errno)
+                else:
+                    if current != before:
+                        raise OSError('native process incarnation changed during confirmation') from error
+                    diagnostic['confirmation_stage'] = ('same-incarnation-fd-pending' if present
+                                                        else 'same-incarnation-fd-closed')
+            else:
+                raise
+            raise DescriptorTopologyInvalidation('native descriptor read pending full census',
+                diagnostic=diagnostic, files=partial_files(),
+                processes=[*processes, *([] if before is None else [before])]) from error
     try:
         for pid in sorted(pids):
             budget()
             before, first = None, {}
-            before = read(query.process, pid, pgid)
-            descriptors = read(query.descriptors, pid)
+            before = read('identity-before', query.process, pid, pgid)
+            descriptors = read('fds-before', query.descriptors, pid)
             for fd, kind in descriptors.items():
                 budget()
                 if kind == 1:  # SDK PROX_FDTYPE_VNODE, not an executable whitelist.
-                    first[fd] = read(query.vnode, pid, fd)
-            after = read(query.descriptors, pid)
+                    first[fd] = read('vnode-before', query.vnode, pid, fd)
+            after = read('fds-after', query.descriptors, pid)
             if after != descriptors:
                 # Keep all-FD sensitivity, including pipes/sockets. Retrying the
                 # entire broader census is safer than filtering only one FD list.
                 raise DescriptorTopologyInvalidation('native descriptor set changed',
-                    diagnostic=dict(pid=pid, process=before,
+                    diagnostic=dict(pid=pid, process=before, census_members=sorted(pids),
                         added=[[fd,after[fd]] for fd in sorted(after.keys()-descriptors.keys())],
                         removed=[[fd,descriptors[fd]] for fd in sorted(descriptors.keys()-after.keys())],
                         kind_changed=[[fd,descriptors[fd],after[fd]] for fd in sorted(descriptors.keys() & after.keys())
@@ -436,9 +466,22 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
                     files=partial_files(), processes=[*processes,before])
             for fd, old in first.items():
                 budget()
-                row = read(query.vnode, pid, fd)
-                if _descriptor_key(old) != _descriptor_key(row) or old['mode'] != row['mode']:
-                    raise OSError('native descriptor identity changed')
+                row = read('vnode-after', query.vnode, pid, fd)
+                if _descriptor_key(old) != _descriptor_key(row):
+                    # The slot changed allocations. Keep both independently
+                    # measured lower bounds; neither proves current coverage.
+                    # Birth collisions for one allocation still refuse in the
+                    # strict measurement reducer, rather than merging identities.
+                    replacement = ([dict(row, logical_bytes=row['size'],
+                                         allocated_bytes=row['blocks'] * 512)]
+                                   if stat.S_ISREG(row['mode']) and row['nlink'] == 0 else [])
+                    raise DescriptorTopologyInvalidation('native descriptor slot replaced',
+                        diagnostic=dict(pid=pid, fd=fd, process=before,
+                            census_members=sorted(pids), before=list(_descriptor_key(old)),
+                            after=list(_descriptor_key(row))),
+                        files=[*partial_files(), *replacement], processes=[*processes,before])
+                if old['mode'] != row['mode']:
+                    raise OSError('native allocation mode changed')
                 if not stat.S_ISREG(row['mode']) or (old['nlink'] != 0 and row['nlink'] != 0):
                     continue
                 if row['nlink'] != 0:
@@ -458,7 +501,7 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
                 holders.append([pid, fd, row['dev'], row['ino']])
                 if len(holders) > 8192:
                     raise OSError('native descriptor aggregate bound exceeded')
-            if read(query.process, pid, pgid) != before:
+            if read('identity-after', query.process, pid, pgid) != before:
                 raise OSError('native process incarnation changed')
             processes.append(before)
         observed = query.group(pgid)
@@ -466,7 +509,7 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
             if any(not query.exited(pid) for pid in pids-observed):
                 raise OSError('native group departure without confirmed exit')
             raise DescriptorTopologyInvalidation('native group membership changed',
-                diagnostic=dict(before=sorted(pids), after=sorted(observed)),
+                diagnostic=dict(before=sorted(pids), after=sorted(observed), census_members=sorted(pids | observed)),
                 files=list(files.values()), processes=processes)
         budget()
         return {'state': 'observed-open-unlinked', 'pgid': pgid, 'coverage': 'numeric-fds-only',
@@ -564,9 +607,10 @@ class DescriptorTopologyInvalidation(Exception):
 class DescriptorReadUnavailable(OSError):
     """A syscall supplied no usable metadata, not an incarnation mismatch.
 
-    The caller may classify this as turnover only after a separate census
-    confirms exit, or an exact descriptor is confirmed closed in the same
-    process incarnation. Group absence alone never establishes exit.
+    Exact zero/ESRCH or zero/EBADF is pending uncertainty, never coverage.
+    A reused numeric slot can remain present. Only a complete replacement
+    round within the original budget can restore coverage; live escape,
+    incarnation conflict and every other syscall error remain terminal.
     """
 
 

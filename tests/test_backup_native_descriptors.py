@@ -89,9 +89,12 @@ def test_real_observer_algorithm_measures_allocated_blocks_and_deduplicates():
     assert observation.descriptor_allocations(complete, 456) == {(7, 11, observation.descriptor_birth(row)): 8192}
 
 
-@pytest.mark.parametrize('defect', ['membership', 'pid-reuse', 'fd-set', 'fd-reuse', 'denied'])
+# FD-slot replacement now has whole-wrapper/ledger checks in
+# test_backup_descriptor_turnover.py; an invalidated round is not a zero result.
+@pytest.mark.parametrize('defect', ['membership', 'pid-reuse', 'fd-set', 'denied'])
 def test_exit_reuse_or_missing_metadata_never_means_zero(defect):
-    with pytest.raises(OSError):
+    expected = observation.DescriptorTopologyInvalidation if defect in ('membership', 'fd-set') else OSError
+    with pytest.raises(expected):
         observation.observe_group_descriptors(456, query=Kernel(defect))
 
 
