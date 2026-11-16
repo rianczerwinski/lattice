@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from ops.source_verification import CHECKPOINT_ENV, _completed, _terminal, run_pytest, verification_binding
+from ops.source_verification import CHECKPOINT_ENV, _completed, _terminal, run_pytest, verification_binding, status
 
 
 def fixture(tmp_path: Path, code: str):
@@ -82,6 +82,7 @@ def test_pending():
             assert process.poll() is None
             assert time.monotonic() < deadline
             time.sleep(.02)
+        assert status(home)["ownership_held"] is True
         process.send_signal(signal.SIGKILL)
         assert process.wait(timeout=5) == -signal.SIGKILL
     finally:
@@ -90,6 +91,8 @@ def test_pending():
             process.wait(timeout=5)
         output.close()
     assert set(_completed(home)) == {"test_sample.py::test_first"}
+    assert status(home)["state"] == "interrupted"
+    assert status(home)["ownership_held"] is False
     # A torn last append never turns the active test into completed work.
     (home / "attempt-torn.jsonl").write_bytes(b'{"nodeid":"test_sample.py::test_pending"')
     (root / "release").touch()

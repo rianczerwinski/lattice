@@ -109,6 +109,18 @@ def _terminal(phases: list[dict]) -> bool:
             and phases[0]["outcome"] == "skipped" and phases[-1]["outcome"] == "passed")
 
 
+def status(home: Path) -> dict:
+    """Reconcile an interrupted observation against the kernel ownership lock."""
+    summary = json.loads((home / "summary.json").read_bytes())
+    with (home / "lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return dict(summary, ownership_held=True)
+        return dict(summary, ownership_held=False,
+                    state="interrupted" if summary["state"] == "running" else summary["state"])
+
+
 def pytest_configure(config):
     selected = os.environ.get(CHECKPOINT_ENV)
     if selected:
@@ -185,3 +197,12 @@ class _CheckpointPlugin:
         self._status("passed" if complete and session.exitstatus == 0 else "incomplete")
         self.journal.close()
         self.lock.close()
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("status",))
+    parser.add_argument("home", type=Path)
+    arguments = parser.parse_args()
+    print(json.dumps(status(arguments.home), indent=2))
