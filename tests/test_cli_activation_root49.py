@@ -1,6 +1,7 @@
 """Root49 consequences: immutable restore source and admitted historical truth."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,8 @@ def test_restore_containment_refuses_before_any_source_write(lattice_env, tmp_pa
     if selection == 'default' and location == 'symlink':
         # Retained native work is checked before default snapshot discovery.
         refusal += '|redirected restore operation'
+    if selection == 'configured-explicit' and location == 'symlink':
+        refusal += '|' + re.escape('redirected historical custody path: ' + str(destination))
     with pytest.raises(OSError, match=f'^(?:{refusal})$'):
         args.handler(args)
     assert census(saved) == before

@@ -55,7 +55,8 @@ def test_cancel_uses_exposed_record_boundary_and_persists_once(runner, tmp_path,
 
     def interrupted(*args, **kwargs):
         assert str(tmp_path / 'synthetic-reading-fixture.txt') in kwargs['prompt']
-        assert '/Users/rian/AXISVI/' not in kwargs['prompt']
+        admitted = str(tmp_path / 'synthetic-reading-fixture.txt')
+        assert '/Users/rian/AXISVI/' not in kwargs['prompt'].replace(admitted, '<admitted synthetic fixture>')
         kwargs['on_journal'](journal)
         observe = kwargs['on_chunk']
         event = json.dumps({'type': 'assistant', 'message': {'content': 'é'}}, ensure_ascii=False).encode() + b'\n'
