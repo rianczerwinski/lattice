@@ -80,7 +80,7 @@ def test_ordinary_entry_routes_restricted_without_full_backup_or_fresh_rehearsal
 def test_startup_failure_restores_exact_image_only_without_candidate_work(isolated,monkeypatch,candidate_work):
     store,target=isolated
     prior,actions=publication_seams(monkeypatch,target,loaded=False)
-    def start(_target):
+    def start(_target, **_settings):
         if candidate_work:
             LatticeStore(store.config).create_project(ProjectCreate(title='candidate-accepted'))
         raise RuntimeError('planted startup failure')
@@ -455,7 +455,7 @@ def observe(*args,**kwargs):
         os.kill(os.getpid(),signal.SIGKILL)
     return compare(*args,**kwargs)
 local.compare=observe
-def start(_):
+def start(_, **_settings):
     if stage=='admitted':
         LatticeStore(LatticeConfig(data_root=root,axisvi_root=None)).create_project(ProjectCreate(title='candidate-after-parent-loss'))
     os.kill(os.getpid(),signal.SIGKILL)
@@ -586,7 +586,7 @@ install.restore_publication_state=lambda _:None
 def unavailable(*args,**kwargs):
     raise RuntimeError('planted startup failure')
 install.verify_live_service=unavailable if mode.startswith('restore-') or mode=='recover' else lambda *a,**k:None
-install.install_launchd=unavailable if mode.startswith('restore-') else lambda _:None
+install.install_launchd=unavailable if mode.startswith('restore-') else lambda _,**_settings:None
 run=install.PublicationPermit._run
 def dispatch(self,*args,**kwargs):
     if mode=='recover':
@@ -598,34 +598,43 @@ install.PublicationPermit._run=dispatch
 def die():
     os.kill(os.getpid(),signal.SIGKILL)
 if mode=='restore-interrupt':
-    # Exercise shutil.copyfile's ordinary buffered path and kill after an actual
-    # partial destination write, before the copy returns or archive moves begin.
-    import shutil
-    shutil._HAS_FCOPYFILE=False
-    shutil._USE_CP_SENDFILE=False
-    shutil._USE_CP_COPY_FILE_RANGE=False
-    copy=shutil.copyfileobj
-    def interrupt(source,destination,length=0):
+    # Substitute only the transport with an interrupted finite copy. Recovery
+    # must preserve this real partial inode, whether normal transport clones
+    # atomically or streams. Keep production staging and archive moves intact.
+    from lattice import snapshot_capture
+    copy=snapshot_capture.copy_extent
+    def interrupt(source,destination,expected,check,**options):
         if 'restore' not in str(destination.name):
-            return copy(source,destination,length)
+            return copy(source,destination,expected,check,**options)
         record=install.read_maintenance_record()
         home=Path(record['local_rollback'])
         archive=Path(json.loads((home/'restore.json').read_bytes())['archive'])
         (archive/'retained-evidence').write_bytes(b'never replace existing archive evidence')
         oracle={p.name:install.exact_sha256(p) for p in root.glob('lattice.sqlite3*')}
         (home/'copy-boundary-oracle.json').write_text(json.dumps(oracle))
-        chunk=source.read(65536)
-        assert len(chunk)==65536
-        destination.write(chunk);destination.flush();os.fsync(destination.fileno())
+        with source.open('rb') as incoming,destination.open('xb') as output:
+            chunk=incoming.read(65536)
+            assert len(chunk)==65536
+            output.write(chunk);output.flush();os.fsync(output.fileno())
         die()
-    shutil.copyfileobj=interrupt
+    snapshot_capture.copy_extent=interrupt
 if mode=='capture-mid-copy':
-    status=local.status
-    def interrupt(i,home,phase,**extra):
-        status(i,home,phase,**extra)
-        if phase=='copying-local-database' and 768<=extra.get('pages_complete',0)<extra.get('pages_total',0):
-            die()
-    local.status=interrupt
+    # Observe the real Backup API batch boundary. Status is sampled for
+    # operators and may legitimately coalesce all intermediate updates.
+    import sqlite3
+    connect=sqlite3.connect
+    class InterruptedConnection(sqlite3.Connection):
+        def backup(self,destination,**options):
+            progress=options.get('progress')
+            def interrupt(code,remaining,total):
+                if progress is not None:
+                    progress(code,remaining,total)
+                if 768<=total-remaining<total:
+                    die()
+            return super().backup(destination,**dict(options,progress=interrupt))
+    def interrupted_connect(*args,**kwargs):
+        return connect(*args,**dict(kwargs,factory=InterruptedConnection))
+    sqlite3.connect=interrupted_connect
 if mode in ('capture-ready','restore-ready'):
     write=install.write_atomic
     def interrupt(path,*args,**kwargs):
