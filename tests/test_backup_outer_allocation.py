@@ -38,7 +38,8 @@ class Outer(unittest.TestCase):
                     owner.assertTrue(ledger.baseline)
                     owner.assertEqual(ledger.lease.validate(owner.repo),ledger.lease.fd)
                     # Simulate concrete child resources and named native outputs.
-                    ledger.put('resources:'+str(self.pid),json.dumps({'sampled_monotonic':time.monotonic(),'anonymous_peak':0}))
+                    sampled=time.monotonic()
+                    ledger.put('resources:'+str(self.pid),json.dumps({'started_monotonic':sampled,'sampled_monotonic':sampled}))
                     (owner.control/'native-work').write_bytes(b'z'*32768)
                 if self.calls>=8:
                     # After the last child-side sample/context, result/log files
@@ -66,7 +67,7 @@ class Outer(unittest.TestCase):
             st.enter_context(patch.object(w,'_capture_status',return_value=(None,None)))
             st.enter_context(patch.object(w,'_generation',return_value=None))
             st.enter_context(patch.object(w,'_observe_filesystem',fs))
-            st.enter_context(patch.object(w,'_observe',return_value={'rss_bytes':100,'errors':{},'cpu_seconds':0}))
+            st.enter_context(patch.object(w,'_observe',return_value={'rss_bytes':100,'errors':{},'cpu_seconds':0,'process_identity':[child.pid,os.getpid(),123,4],'sampled_at':'20261116T000000'}))
             st.enter_context(patch.object(w.subprocess,'Popen',return_value=child))
             st.enter_context(patch.object(b,'verify_receipt',lambda *args:None))
             st.enter_context(patch.object(b,'record_success',lambda *args:None))
