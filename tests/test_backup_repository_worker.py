@@ -70,8 +70,9 @@ if mode == 'capture':
     raise SystemExit(worker._capture(home, attempt, tuple(map(int, fds))))
 original = subprocess.Popen
 def child(argv, **kwargs):
-    if argv[1:4] == ['-m', 'lattice.backup_worker', 'capture']:
-        argv = [sys.executable, '-c', scope['CHILD'], sys.argv[1], 'capture', *argv[4:]]
+    marker = argv.index('-m') if '-m' in argv else -1
+    if marker >= 0 and argv[marker+1:marker+3] == ['lattice.backup_worker', 'capture']:
+        argv = [sys.executable, '-c', scope['CHILD'], sys.argv[1], 'capture', *argv[marker+3:]]
     return original(argv, **kwargs)
 subprocess.Popen = child
 worker._supervise(home, attempt, int(fds[0]), tuple(map(int, fds[1:])))
@@ -116,6 +117,43 @@ def assert_recovered_boundary(store, snapshot, destination, *, seal, manifest_sh
     return restored
 
 
+def worker_checkpoint(temporary, phase, **values):
+    """Retain completed native assertions outside pytest's passed-fixture cleanup."""
+    checkpoint_home = os.environ.get('LATTICE_SOURCE_CHECKPOINT')
+    node = os.environ.get('PYTEST_CURRENT_TEST', '').rsplit(' ', 1)[0]
+    if checkpoint_home:
+        key = hashlib.sha256((str(temporary)+'\0'+node).encode()).hexdigest()
+        journal = Path(checkpoint_home)/('native-worker-'+key+'.jsonl')
+    else:
+        journal = temporary/'worker-assertions.jsonl'
+    with journal.open('a') as stream:
+        stream.write(json.dumps({'phase': phase, 'nodeid': node, 'fixture': str(temporary), **values})+'\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    return journal
+
+
+def test_completed_native_assertions_survive_passed_fixture_retirement(tmp_path, monkeypatch):
+    evidence = tmp_path/'source-checks'
+    evidence.mkdir()
+    temporary = tmp_path/'temporary'
+    temporary.mkdir()
+    monkeypatch.setenv('LATTICE_SOURCE_CHECKPOINT', str(evidence))
+    monkeypatch.setenv('PYTEST_CURRENT_TEST', 'native::worker[supported] (call)')
+    journal = worker_checkpoint(temporary, 'sealed', seal='exact original seal')
+    assert journal.parent == evidence
+    assert worker_checkpoint(temporary, 'restored', seal='exact original seal') == journal
+    temporary.rmdir()  # The known empty fixture only; retained evidence is outside it.
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert [row['phase'] for row in rows] == ['sealed', 'restored']
+    assert all(row['seal'] == 'exact original seal' for row in rows)
+    assert all(row['nodeid'] == 'native::worker[supported]' for row in rows)
+    monkeypatch.setenv('PYTEST_CURRENT_TEST', 'native::worker[orphan] (call)')
+    other = worker_checkpoint(temporary, 'refused', retained_registrations=1)
+    assert other != journal and other.parent == evidence
+    assert len(journal.read_text().splitlines()) == 2
+
+
 def test_unassembled_native_runner_refuses_without_launch(tmp_path, monkeypatch):
     for name in ('source', 'repo', 'kit', 'control'):
         (tmp_path/name).mkdir()
@@ -131,10 +169,10 @@ def test_unassembled_native_runner_refuses_without_launch(tmp_path, monkeypatch)
         bridge.bind(backend, tmp_path/'source')
 
 
-def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, monkeypatch):
+@pytest.mark.parametrize('supervisor_loss', [False, True], ids=['supported-resume', 'unqualified-orphan-refusal'])
+def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, monkeypatch, supervisor_loss):
     def checkpoint(phase, **values):
-        with (tmp_path / 'worker-assertions.jsonl').open('a') as stream:
-            stream.write(json.dumps({'phase': phase, **values}) + '\n')
+        worker_checkpoint(tmp_path, phase, **values)
     root = lattice_env['config'].data_root
     completed_invocation(lattice_env, 'exact old question', 'exact opaque old answer')
     conversation, _ = pending(lattice_env)
@@ -150,8 +188,9 @@ def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, mon
     original_popen = subprocess.Popen
     supervisors = []
     def launch(argv, **kwargs):
-        if argv[1:4] == ['-m', 'lattice.backup_worker', 'supervise']:
-            argv = [sys.executable, '-c', CHILD, __file__, 'supervise', *argv[4:]]
+        marker = argv.index('-m') if '-m' in argv else -1
+        if marker >= 0 and argv[marker+1:marker+3] == ['lattice.backup_worker', 'supervise']:
+            argv = [sys.executable, '-c', CHILD, __file__, 'supervise', *argv[marker+3:]]
             process = original_popen(argv, **kwargs)
             supervisors.append(process)
             return process
@@ -241,28 +280,56 @@ def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, mon
         snapshots = repo.snapshots(tag)
         assert len(snapshots) == 1
         native_snapshot = snapshots[0]['id']
-        supervisors[-1].kill()  # Owned synthetic supervisor, never a saved PID.
-        supervisors[-1].wait(timeout=10)
-        wait_for(lambda: exclusive_available(root/'snapshot-maintenance.lock'), seconds=10)
-        orphan = controller.status(second)
-        assert not orphan['supervisor_alive'] and orphan['ownership_held']
-        assert orphan['state'] == 'orphaned'
-        held_paths = (root/'maintenance-writer.lock', reservation,
-            repo.path, repo.control/'repository.lock', controller.root/'worker.lock')
-        for path in held_paths:
-            assert not exclusive_available(path), path
-        public_contenders()
-        assert contender.dump(leaf['snapshot'], leaf['member']).read_bytes() == b'exact opaque old answer'
-        checkpoint('orphan-public-exclusion-and-recovery-read')
+        if supervisor_loss:
+            supervisors[-1].kill()  # Owned synthetic supervisor, never a saved PID.
+            supervisors[-1].wait(timeout=10)
+            wait_for(lambda: exclusive_available(root/'snapshot-maintenance.lock'), seconds=10)
+            orphan = controller.status(second)
+            assert not orphan['supervisor_alive'] and orphan['ownership_held']
+            assert orphan['state'] == 'orphaned'
+            held_paths = (root/'maintenance-writer.lock', reservation,
+                repo.path, repo.control/'repository.lock', controller.root/'worker.lock')
+            for path in held_paths:
+                assert not exclusive_available(path), path
+            public_contenders()
+            assert contender.dump(leaf['snapshot'], leaf['member']).read_bytes() == b'exact opaque old answer'
+            checkpoint('orphan-public-exclusion-and-recovery-read')
+            other.close()
+            with pytest.raises(RuntimeError, match='ownership'):
+                controller.resume(second)
+            assert (controller.root/'last-good.json').read_bytes() == good
+            checkpoint('native-outlives-supervisor', snapshot=native_snapshot, observed=admitted, status=orphan)
+            (home/'native-release').write_text('release owned synthetic native child')
+            wait_for(lambda: all(exclusive_available(path) for path in held_paths), seconds=15)
+            checkpoint('native-exit-releases-holds', snapshot=native_snapshot)
+            # Releasing OS holds does not establish qualified closure of the
+            # predecessor's durable accounting or authorize replay. This plain
+            # subprocess route has no qualified platform recovery adapter.
+            from contextlib import closing
+            import sqlite3
+            ledger = repo.control/('allocation-capture-'+second)/'ledger.sqlite3'
+            def registrations():
+                with closing(sqlite3.connect(ledger.as_uri()+'?mode=ro', uri=True)) as db:
+                    return db.execute("SELECT k,v FROM state WHERE k>='native:' AND k<'native;' ORDER BY k").fetchall()
+            pending_native = registrations()
+            assert pending_native
+            attempts = sorted(path.name for path in (home/'attempts').iterdir())
+            launches = len(supervisors)
+            with pytest.raises(OSError, match='qualified production closure provider and independent verifier required'):
+                start_or_resume(second)
+            assert len(supervisors) == launches
+            assert sorted(path.name for path in (home/'attempts').iterdir()) == attempts
+            assert registrations() == pending_native
+            assert (home/'quiescence-recovery.json').exists()
+            assert not (home/'recovered-quiescence-ack.json').exists()
+            assert (controller.root/'last-good.json').read_bytes() == good
+            assert (home/'request.json').read_bytes() == before_request
+            assert [row['id'] for row in repo.snapshots(tag)] == [native_snapshot]
+            checkpoint('unqualified-orphan-refused-without-replay', snapshot=native_snapshot,
+                retained_registrations=len(pending_native), supervisor_launches=launches)
+            return
         other.close()
-        with pytest.raises(RuntimeError, match='ownership'):
-            controller.resume(second)
-        assert (controller.root/'last-good.json').read_bytes() == good
-        checkpoint('native-outlives-supervisor', snapshot=native_snapshot, observed=admitted, status=orphan)
-        (home/'native-release').write_text('release owned synthetic native child')
-        wait_for(lambda: all(exclusive_available(path) for path in held_paths), seconds=15)
-        checkpoint('native-exit-releases-holds', snapshot=native_snapshot)
-        start_or_resume(second)
+        (home/'native-release').write_text('release normally supervised native child')
         final = settled(controller, second)
         assert final['state'] == 'complete', final
         assert final['generation'] == str(staging)
