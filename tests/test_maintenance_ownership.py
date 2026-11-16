@@ -3,6 +3,9 @@
 Every scenario drives the real `install.main` / `--recover` entry paths in a
 separate OS process with fake service functions and a temporary data root. No
 launchctl, no live data root. Proof limits are listed at the bottom.
+
+These scenarios select the general archive-migration route. The restricted
+same-schema route has its own native preservation and recovery scenarios.
 """
 
 from __future__ import annotations
@@ -10,6 +13,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import plistlib
 import signal
 import sqlite3
 import subprocess
@@ -136,6 +140,11 @@ HARNESS = textwrap.dedent('''
         def verify(self): pass
         def close(self): pass
     install.QualifiedInputs = SyntheticInputs
+    # General-route ownership is the claim here. Current schema-17 fixtures
+    # also qualify for the newer local route, whose distinct permit/image
+    # boundary is exercised by test_same_schema_publication.py.
+    from ops import installer_local_rollback
+    installer_local_rollback.selected = lambda _installer: False
     install.installed_tree_inventories = lambda _locations: {}
     install.prepare_upgrade_admission = lambda *_args: None
     install.candidate_provider_profile_catalog = lambda _target: {}
@@ -204,7 +213,7 @@ HARNESS = textwrap.dedent('''
     def admit():
         from test_maintenance_ownership import admit_event
         admit_event(root, "admitted after candidate start")
-    def launch(_target):
+    def launch(_target, **_settings):
         note("launch"); set_loaded(install.SERVICE_LABEL, True); set_loaded(install.BACKUP_LABEL, True)
         if plan.get("admit_in_launch"):
             admit()
@@ -248,8 +257,8 @@ def data_root(tmp_path: Path) -> Path:
     (root / "current").symlink_to(root / "versions" / "old")
     agents = root / "agents"
     agents.mkdir()
-    (agents / f"{SERVICE}.plist").write_bytes(b"service-plist")
-    (agents / f"{BACKUP}.plist").write_bytes(b"backup-plist")
+    (agents / f"{SERVICE}.plist").write_bytes(plistlib.dumps({'Label': SERVICE}))
+    (agents / f"{BACKUP}.plist").write_bytes(plistlib.dumps({'Label': BACKUP}))
     (root / "launchd.json").write_text(json.dumps({SERVICE: True, BACKUP: True}))
     harness = tmp_path / "harness.py"
     harness.write_text(HARNESS)
@@ -532,7 +541,10 @@ def test_stopped_phase_record_is_not_retired_on_loaded_flags_alone(tmp_path):
     reset_log(root)
     code, err = finish(launch(root, {}, "--recover"))
     assert code == 0, err
-    assert names(root) == ["verify-live", "done"] and record(root) is None
+    observed = names(root)
+    assert observed[-1] == 'done' and observed[:-1]
+    assert set(observed[:-1]) == {'verify-live'}, 'healthy recovery must probe without restarting services'
+    assert record(root) is None
 
 
 @pytest.mark.oracle

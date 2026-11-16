@@ -69,7 +69,7 @@ def test_publication_finishes_migration_before_launching_readiness(monkeypatch, 
         calls.append('migration')
     monkeypatch.setattr(deployment, 'run', migrate)
     monkeypatch.setattr(deployment, 'install_links', lambda _target: calls.append('links'))
-    def launch(_target):
+    def launch(_target, **_settings):
         with sqlite3.connect(database) as connection:
             assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 16
         calls.append('launch')
@@ -90,7 +90,7 @@ def test_prelaunch_migration_failure_restores_database_before_old_service(monkey
         raise RuntimeError('planted partially applied migration')
     monkeypatch.setattr(deployment, 'migrate_database_for_publication', migrate)
     monkeypatch.setattr(deployment, 'install_links', lambda *_args: pytest.fail('must not publish after failed migration'))
-    monkeypatch.setattr(deployment, 'install_launchd', lambda *_args: pytest.fail('must not launch after failed migration'))
+    monkeypatch.setattr(deployment, 'install_launchd', lambda *_args, **_settings: pytest.fail('must not launch after failed migration'))
     monkeypatch.setattr(deployment, 'unload_job', lambda label: calls.append(label))
     def restore(_snapshot):
         assert state['schema'] == 16
@@ -919,6 +919,7 @@ def test_negative_control_doctor_receipt_refuses_a_failing_run(tmp_path) -> None
 def test_launchd_and_cli_installation_bind_only_the_current_verified_runtime(tmp_path, monkeypatch, candidate) -> None:
     monkeypatch.setattr(deployment, "DEFAULT_DATA_ROOT", tmp_path / "data")
     monkeypatch.setattr(deployment, "CURRENT_LINK", tmp_path / "current")
+    monkeypatch.setattr(deployment, "LOG_ROOT", tmp_path / "logs")
     binaries = {}
     for name in ("outport", "claude", "codex"):
         binary = tmp_path / "bin" / name
@@ -934,7 +935,7 @@ def test_launchd_and_cli_installation_bind_only_the_current_verified_runtime(tmp
     backup = deployment.plist_payload(deployment.BACKUP_LABEL, backup=True, runtime_id="test-runtime", target=candidate)
     shim = deployment.shim_payload().decode("utf-8")
 
-    assert service["ProgramArguments"] == [str(deployment.CURRENT_LINK / ".venv" / "bin" / "lattice"), "serve"]
+    assert service["ProgramArguments"] == [str(deployment.CURRENT_LINK / ".venv" / "bin" / "lattice"), "serve", "--log-directory", str(deployment.LOG_ROOT)]
     assert service["RunAtLoad"] is True and service["KeepAlive"] is True and service["ThrottleInterval"] == 10
     assert service["ProcessType"] == "Interactive"
     assert backup["ProgramArguments"] == [str(candidate / ".venv/bin/python"), str(selected["home"] / "lattice_backup.py"), "--data-root", str(deployment.DEFAULT_DATA_ROOT), "--operator-config", str(selected["home"] / "operator.json")]
@@ -1478,7 +1479,7 @@ def test_publication_failure_always_invokes_exact_state_rollback(monkeypatch, tm
     calls = []
     monkeypatch.setattr(deployment, "capture_publication_state", lambda: prior)
     monkeypatch.setattr(deployment, "install_links", lambda value: calls.append(("links", value)))
-    monkeypatch.setattr(deployment, "install_launchd", lambda value: (_ for _ in ()).throw(RuntimeError("publication failed")))
+    monkeypatch.setattr(deployment, "install_launchd", lambda value, **_settings: (_ for _ in ()).throw(RuntimeError("publication failed")))
     monkeypatch.setattr(deployment, "restore_publication_state", lambda value: calls.append(("restore", value)))
 
     with pytest.raises(RuntimeError, match="publication failed"):
@@ -1497,7 +1498,7 @@ def test_failed_upgrade_verifies_the_restored_runtime_against_its_own_version(mo
     calls = []
     monkeypatch.setattr(deployment, "capture_publication_state", lambda: prior)
     monkeypatch.setattr(deployment, "install_links", lambda value: calls.append(("links", value.name)))
-    monkeypatch.setattr(deployment, "install_launchd", lambda value: calls.append(("launchd", value.name)))
+    monkeypatch.setattr(deployment, "install_launchd", lambda value, **_settings: calls.append(("launchd", value.name)))
     monkeypatch.setattr(deployment, "restore_publication_state", lambda value: calls.append(("restore", value.current_target.name)))
     monkeypatch.setattr(deployment, "installed_runtime_version", lambda value: {target: "0.3.1", prior_target: "0.3.0"}[value])
 
@@ -1687,7 +1688,7 @@ def test_failed_candidate_restores_saved_database_before_old_runtime(lattice_env
             conn.execute('CREATE TABLE candidate_schema_marker(value TEXT)')
             conn.execute("INSERT INTO schema_migrations VALUES(?, ?)", (source["schema_version"] + 1, "20261010T000000"))
     monkeypatch.setattr(deployment, 'migrate_database_for_publication', migrate_candidate)
-    monkeypatch.setattr(deployment, 'install_launchd', lambda _target: None)
+    monkeypatch.setattr(deployment, 'install_launchd', lambda _target, **_settings: None)
     monkeypatch.setattr(deployment, 'installed_runtime_version', lambda _target: '0.3.1')
     monkeypatch.setattr(deployment, 'unload_job', lambda label: calls.append(('stop', label)))
     def restore_prior(_prior):
@@ -1719,7 +1720,7 @@ def test_restore_failure_keeps_incompatible_old_runtime_stopped(monkeypatch, tmp
     monkeypatch.setattr(deployment, 'migrate_database_for_publication', lambda *_args: None)
     prior = deployment.PublicationState(tmp_path / 'prior', None, None, None, None, True, False)
     monkeypatch.setattr(deployment, 'install_links', lambda _target: None)
-    monkeypatch.setattr(deployment, 'install_launchd', lambda _target: (_ for _ in ()).throw(RuntimeError('candidate failed')))
+    monkeypatch.setattr(deployment, 'install_launchd', lambda _target, **_settings: (_ for _ in ()).throw(RuntimeError('candidate failed')))
     monkeypatch.setattr(deployment, 'unload_job', lambda _label: None)
     monkeypatch.setattr(deployment, 'restore_upgrade_database', lambda _snapshot: (_ for _ in ()).throw(OSError('saved database unavailable')))
     restarted = []
