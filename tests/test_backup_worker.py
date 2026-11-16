@@ -185,8 +185,9 @@ if fault == 'post-publication-stall':
 raise SystemExit(w._capture(home, sys.argv[3]))
 """
 def launch(args, **kwargs):
-    if len(args) > 3 and args[3] == 'capture':
-        args = [sys.executable, '-c', child_script, fault, args[4], args[5]]
+    marker = args.index('-m') if '-m' in args else -1
+    if marker >= 0 and args[marker+1:marker+3] == ['lattice.backup_worker', 'capture']:
+        args = [sys.executable, '-c', child_script, fault, *args[marker+3:marker+5]]
     return original(args, **kwargs)
 w.subprocess.Popen = launch
 if fault == 'missing-resources':
@@ -232,8 +233,9 @@ w._supervise(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
 def fault_supervisor(monkeypatch, fault, handles=None):
     original = subprocess.Popen
     def launch(args, **kwargs):
-        if len(args) > 3 and args[3] == 'supervise':
-            args = [sys.executable, '-c', SUPERVISOR_HARNESS, fault, *args[4:]]
+        marker = args.index('-m') if '-m' in args else -1
+        if marker >= 0 and args[marker+1:marker+3] == ['lattice.backup_worker', 'supervise']:
+            args = [sys.executable, '-c', SUPERVISOR_HARNESS, fault, *args[marker+3:]]
             process = original(args, **kwargs)
             if handles is not None:
                 handles.append(process)

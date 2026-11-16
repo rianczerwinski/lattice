@@ -47,8 +47,9 @@ HARNESS = 'import sys, os, time, subprocess\n' + INSTALL_DOUBLE + r'''
 from lattice import snapshot_capture as c
 original = subprocess.Popen
 def launch(args, **kwargs):
-    if args[1:4] == ['-m', 'lattice.backup_worker', 'capture']:
-        args = [sys.executable, '-c', sys.argv[1], sys.argv[1], 'capture', *args[4:], *map(str, kwargs.get('pass_fds', ())[1:])]
+    marker = args.index('-m') if '-m' in args else -1
+    if marker >= 0 and args[marker+1:marker+3] == ['lattice.backup_worker', 'capture']:
+        args = [sys.executable, '-c', sys.argv[1], sys.argv[1], 'capture', *args[marker+3:], *map(str, kwargs.get('pass_fds', ())[1:])]
     return original(args, **kwargs)
 w.subprocess.Popen = launch
 if sys.argv[2] == 'capture':
@@ -122,8 +123,9 @@ def assembly(monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)
     original = subprocess.Popen
     def launch(args, **kwargs):
-        if args[1:4] == ['-m', 'lattice.backup_worker', 'supervise']:
-            args = [sys.executable, '-c', HARNESS, HARNESS, 'supervise', *args[4:]]
+        marker = args.index('-m') if '-m' in args else -1
+        if marker >= 0 and args[marker+1:marker+3] == ['lattice.backup_worker', 'supervise']:
+            args = [sys.executable, '-c', HARNESS, HARNESS, 'supervise', *args[marker+3:]]
         return original(args, **kwargs)
     monkeypatch.setattr(worker.subprocess, 'Popen', launch)
     return module

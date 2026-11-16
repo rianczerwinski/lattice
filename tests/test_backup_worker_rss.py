@@ -95,7 +95,9 @@ def supervisor(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, '_observe_filesystem', filesystem)
     monkeypatch.setattr(worker, '_atomic', atomic)
     def popen(args, **kwargs):
-        assert args[3] == 'capture' and kwargs['stdin'] == worker.subprocess.PIPE
+        marker = args.index('-m')
+        assert args[marker+1:marker+3] == ['lattice.backup_worker', 'capture']
+        assert kwargs['stdin'] == worker.subprocess.PIPE
         return child
     monkeypatch.setattr(worker.subprocess, 'Popen', popen)
     def no_pid_signalling(*args):
