@@ -137,6 +137,96 @@ class RepositoryBackups:
              'total_seconds':time.monotonic()-started,'result':result})
         return result
 
+    def compact(self, job, snapshot, *, operation_lease=None):
+        """Construct a qualified unselected parent-free Backup/5 candidate.
+
+        Use existing resumable raw recovery and full independent validation;
+        do not infer semantics from a copied qualification or namespace alone.
+        This deliberately pays a raw materialization, not a detached restore.
+        Consumer migration and selection/retirement are separate operations.
+        """
+        from .repository_checkpoint import materialization_producer_binding
+        from .snapshot_repository import exact_id
+        from .snapshot_verification import verified_repository_baseline
+        if not job or not job.isalnum() or len(job) > 64:
+            raise ValueError('alphanumeric job identity required')
+        snapshot = exact_id(snapshot)
+        repo = self.store.repo
+        with repo.operation(operation_lease) as lease:
+            home = repo.control / ('semantic-compact-' + job)
+            if home.is_symlink():
+                raise OSError('redirected semantic compaction home')
+            home.mkdir(mode=0o700, exist_ok=True)
+            try:
+                if self.store.selected() != snapshot:
+                    raise OSError('compaction source is not the selected checkpoint')
+                atomic(home/'status.json', {'phase':'source-validation','source_snapshot':snapshot,
+                    'selection_updated':False,'retirement_authorized':False})
+                source = verified_repository_baseline(self.store, snapshot, limits=self.limits)
+                binding = {'contract_version':'LatticeBackupCompactionRequest/1.0',
+                    'repository_id':repo.repository_id, 'source_snapshot':snapshot,
+                    'source_checkpoint_sha256':sha(canonical_bytes(source)),
+                    'validation_limits':vars(self.limits), 'repository_limits':vars(repo.limits),
+                    'producer_sha256':materialization_producer_binding()}
+                request = home/'request.json'
+                if request.exists():
+                    if document(request) != binding:
+                        raise OSError('semantic compaction resume binding differs')
+                else:
+                    atomic(request,binding)
+                atomic(home/'status.json', {'phase':'resumable-source-materialization',
+                    'source_snapshot':snapshot, 'raw_operation':str(home/'.raw.repository-restore'),
+                    'selection_updated':False, 'retirement_authorized':False})
+                recovered = self.materialize(snapshot,home/'raw')
+                conclusion = recovered['conclusion']
+                # Exact Backup/5 bytes bind its seal, SQLite ceiling, pending
+                # requests, admissions and completed rounds. No capture occurs.
+                if (conclusion['manifest_sha256'] != source['semantic_qualification']['source_conclusion']['manifest_sha256']
+                        or conclusion.get('capture_verified') is not True):
+                    raise OSError('compaction independently recovered Backup/5 boundary differs')
+                manifest = document(home/'raw/snapshot.json')
+                with closing(connect(home/'membership.sqlite3',self.store.catalog_bytes)) as db:
+                    db.execute('CREATE TABLE IF NOT EXISTS membership(path TEXT PRIMARY KEY,digest TEXT,size INTEGER)')
+                    db.execute('DELETE FROM membership')
+                    for row in stream_rows(home/'raw','inventory.jsonl',manifest['inventory'],self.limits):
+                        db.execute('INSERT INTO membership VALUES(?,?,?)',(row['path'],row['sha256'],row['byte_count']))
+                    for name in ('snapshot.json','inventory.jsonl'):
+                        db.execute('INSERT INTO membership VALUES(?,?,?)',(name,*identity(home/'raw'/name)))
+                    db.commit()
+                    membership = _Membership(db)
+                    def qualify(body):
+                        verify_namespace(self.store,body,expected=membership)
+                        qualification = {'contract_version':'LatticeRepositorySemantics/1.0',
+                            'basis':'independent source-free Backup/5 validation and exact complete parent-free namespace',
+                            'source_conclusion':conclusion,
+                            'validation_binding':{'checkpoint_sha256':sha(canonical_bytes(body)),
+                                'validation_limits':vars(self.limits),
+                                'validator_sha256':{name:identity(Path(path))[0] for name,path in (
+                                    ('semantic',__file__),('source',snapshot_verification.__file__),
+                                    ('namespace',repository_verification.__file__))}},
+                            'inherited_bytes_freshly_verified':False}
+                        retained = home/'qualification.json'
+                        if retained.exists():
+                            previous = document(retained)
+                            if {k:v for k,v in previous.items() if k != 'validated_epoch'} != qualification:
+                                raise OSError('compaction qualification resume binding differs')
+                            return previous
+                        qualification['validated_epoch'] = time.time()
+                        atomic(retained,qualification)
+                        return qualification
+                    atomic(home/'status.json', {'phase':'parent-free-construction','source_snapshot':snapshot,
+                        'raw_result':recovered, 'selection_updated':False,'retirement_authorized':False})
+                    result = self.store.compact(job,snapshot,expected=membership,qualify=qualify,operation_lease=lease)
+                atomic(home/'result.json',result)
+                atomic(home/'status.json',{'phase':'complete','result':result,
+                    'raw_backup_verified':True,'lattice_detachment_verified':False})
+                return result
+            except BaseException as error:
+                atomic(home/'status.json',{'phase':'failed','failure':{'type':type(error).__name__,'message':str(error)},
+                    'source_snapshot':snapshot,'completed_units_retained':True,
+                    'selection_updated':False,'retirement_authorized':False})
+                raise
+
     def materialize(self, snapshot, destination, *, resume=None):
         """Resumable raw Backup/5 recovery, qualified before publication."""
         import shutil

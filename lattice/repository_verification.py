@@ -140,6 +140,21 @@ def verify_namespace(store, body, *, expected=None, recovery=False):
                 except sqlite3.IntegrityError as error:
                     raise OSError('duplicate native snapshot identity') from error
         def require(receipts):
+            if 'compaction' in body:
+                if body['parent'] is not None or body['parent_sha256'] is not None:
+                    raise OSError('compaction checkpoint must be parent-free')
+                # Candidate covers must bind original location epochs, not just
+                # snapshot presence. A warm catalog must detect receipt renewal
+                # before a fresh loader imports the changed epoch into locations.
+                for receipt in receipts:
+                    native, epoch = exact_id(receipt['snapshot']), receipt['verified_epoch']
+                    row = store.db.execute('SELECT raw FROM imported WHERE snapshot=?',(native,)).fetchone()
+                    if (receipt['repository_id'] != store.repo.repository_id or row is None
+                            or sha(row[0]) != receipt['intent_sha256']
+                            or type(epoch) not in (int,float) or not 0 < epoch < float('inf')
+                            or store.db.execute('SELECT 1 FROM locations WHERE snapshot=? AND verified!=? LIMIT 1',
+                                                (native,epoch)).fetchone()):
+                        raise OSError('compaction batch receipt binding/verification epoch differs')
             seen.executemany('INSERT OR IGNORE INTO required VALUES(?)',
                              ((exact_id(receipt['snapshot']),) for receipt in receipts))
         require(body['batches'])

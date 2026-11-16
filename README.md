@@ -87,6 +87,42 @@ The incremental repository APIs live in [`snapshot_repository.py`](lattice/snaps
 
 Explicit budgets and resource observations do not establish hard aggregate memory/disk caps, a maximum operating-system I/O duration or production responsiveness. `lattice backup-legacy` provides the separate guarded maintenance capture; installer rollback protection is also separate from scheduled online protection. See [operations](ops/README.md) for setup, exact controls and recovery. Local snapshots alone do not establish off-machine protection.
 
+### Parent-free checkpoint APIs
+
+[`Checkpoints.compact`](lattice/repository_checkpoint.py) and [`RepositoryBackups.compact`](lattice/repository_backup.py) construct an additional **unselected** parent-free checkpoint. Both require the exact currently selected source snapshot. They leave `selected.json`, the predecessor and committed worker success receipts unchanged. They are source Python APIs; the installed operator and schedule do not invoke them automatically.
+
+| API | Inputs and qualification |
+| --- | --- |
+| `Checkpoints.compact(job, source, *, expected, qualify=None, operation_lease=None)` | `expected` is a complete independently supplied mapping of namespace paths to `(sha256, byte_count)`, including an empty mapping for an empty namespace. Namespace-derived expectations do not supply an independent completeness oracle. Without `qualify`, the result proves namespace storage, with `lattice_semantics_verified=False`. |
+| `RepositoryBackups.compact(job, snapshot, *, operation_lease=None)` | Authenticates the source's Backup/5 qualification, materializes its original raw bytes and independently validates them. The recovered manifest and inventory supply complete membership; a new semantic qualification binds the new checkpoint bytes, validation limits and validator identities. |
+
+`job` is a nonempty alphanumeric string of at most 64 characters; `source` and `snapshot` are full native snapshot IDs. Reuse the same job only for the same bound operation. `expected` values contain exact SHA-256 digests and nonnegative integer byte lengths. The optional `qualify(body)` callback must independently establish the application's semantics and return a `LatticeRepositorySemantics/1.0` qualification bound to the checkpoint with `semantic_qualification=None`; the binding is checked before native root admission. Use `RepositoryBackups.compact` for Backup/5 rather than copying an earlier qualification into a callback.
+
+With an open `Checkpoints` instance named `checkpoints` and its exact selected source ID named `source_snapshot`:
+
+```python
+from lattice.repository_backup import RepositoryBackups
+
+candidate = RepositoryBackups(checkpoints).compact("Compact20261116", source_snapshot)
+candidate_snapshot = candidate["snapshot"]
+```
+
+Both APIs return the new snapshot, checkpoint hash, namespace digest, repository and semantic verification flags, and operation metrics. Compaction results include `source_snapshot`, `selection_updated=False` and `retirement_authorized=False`. The new root has `parent=None` and `parent_sha256=None`, the same namespace digest, a complete batch cover, and unchanged leaf locations and original `verified_epoch` values. Its source reference is provenance, not replacement authority. Backup/5 manifest bytes, capture seal, SQLite recovery boundary, admitted evidence and unfinished requests remain unchanged. A new semantic validation observation does not renew the capture clock or leaf verification epochs.
+
+The Backup/5 wrapper requires space for one retained raw recovery generation, catalog and verifier workspaces. It performs full raw materialization and independent validation, without a detached restore during construction. There is no metadata-only semantic transfer path. Raw verification reads recovered bytes, while the checkpoint still records `inherited_bytes_freshly_verified=False`; it does not mint new native leaf verification receipts. Whole mixed batches remain dependencies, so cutting ancestry may reclaim no payload space. Construction performs no forgetting or pruning and reports no freed-byte claim.
+
+Keep the operation homes under the repository control directory:
+
+| Home | Recovery and inspection |
+| --- | --- |
+| `semantic-compact-JOB/` | `request.json` binds source checkpoint, repository, limits and producer/environment identity; `qualification.json` retains the checkpoint-bound proof and original validation observation; `result.json` identifies the completed candidate. `status.json` reports source validation, raw materialization, construction, completion or failure. |
+| `semantic-compact-JOB/.raw.repository-restore/` and `semantic-compact-JOB/raw/` | Retain raw request/layout identities, partial candidates, completed-file receipts and publication. The raw status exposes file progress and resource observations. Completed files are locally revalidated without repeating their native downloads; an interrupted active file/native dump and final verification may repeat. |
+| `checkpoint-JOB/` | Retains `request.json`, exact `source-checkpoint.json`, `checkpoint.json`, result, status and failure evidence. The existing immutable `JOB-root` admission intent reconciles a lost native acknowledgment. |
+
+Resume by calling the same API with the same job, source, settings and retained control homes after the previous process has closed. Source-selection changes, meaningful input/code/environment drift, missing dependencies, integrity uncertainty, known corruption or exhausted resource limits refuse construction; failures propagate and retain completed units and diagnostics. Catalog reconstruction from native roots does not replace missing operation receipts or authorize resuming the same identity after loss of the entire control home.
+
+The constructing writer uses repository operation exclusion and the catalog lock, explicitly borrowing `operation_lease` for nested admissions. Compaction does not add an exclusive lease to recovery readers. Native command limits and existing cancellation/resource supervision still apply; there is no new whole-operation wall-clock, aggregate resource or production responsiveness guarantee. Source fixture evidence covers serial unselected construction; qualification of concurrent use against the integrated source remains separate. Selection/replacement authority, committed-success migration, durable protection pins, retirement-aware scrub/discovery and source-free raw/detached replacement qualification are required before retiring predecessors. These APIs do not establish those capabilities or installed/full-size recovery readiness.
+
 ## Durable child conversations
 
 Use the cockpit's **Child conversations** list or `lattice conversation list --project PROJECT --owner TASK` to discover work from its owning task. Each conversation has a stable link and its own completed rounds. Closing the caller or replacing the parent operator leaves daemon-owned work running. **Send** admits the next request; **Steer next round** queues instructions in order; **Interrupt and redirect** retains the correction before stopping the selected attempt. Steering is not represented as delivery into an already running model.

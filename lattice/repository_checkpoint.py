@@ -429,6 +429,101 @@ class Checkpoints:
         path = self.repo.control / 'selected.json'
         return document(path)['snapshot'] if path.exists() else None
 
+    def compact(self, job, source, *, expected, qualify=None, operation_lease=None):
+        """Admit an unselected parent-free equivalent of the selected root.
+
+        Full external membership is mandatory. Generic namespaces gain storage
+        proof only; RepositoryBackups supplies fresh Backup/5 qualification.
+        Existing source, selection and committed worker receipts stay intact.
+        """
+        if not job or not job.isalnum() or len(job) > 64:
+            raise ValueError('alphanumeric checkpoint job identity required')
+        if expected is None:
+            raise ValueError('compaction requires complete independent membership')
+        source = exact_id(source)
+        with self.repo.operation(operation_lease), self.repo.locked():
+            if self.selected() != source:
+                raise OSError('compaction source is not the selected checkpoint')
+            return self._publish(job, (), deletions=(), baseline=source,
+                expected=expected, qualify=qualify, parent_free=True)
+
+    def _parent_free_cover(self, previous, state):
+        """Select covered node providers and exact leaves from native ancestry.
+
+        Restrict provider choice to this source's authenticated receipt cover;
+        unrelated rows in a warm catalog cannot introduce new dependencies.
+        Native intents bind catalog locations and their original epochs. Whole
+        required batches remain indivisible, including their unused members.
+        """
+        from .repository_verification import verify_namespace
+        state.executescript('CREATE TEMP TABLE cover(snapshot TEXT PRIMARY KEY,raw BLOB);'
+                            'CREATE TEMP TABLE ancestors(snapshot TEXT PRIMARY KEY);'
+                            'CREATE TEMP TABLE needed(snapshot TEXT PRIMARY KEY);')
+        current, body = previous['parent'], previous
+        while True:
+            self.repo.check()
+            for receipt in body['batches']:
+                native = exact_id(receipt['snapshot'])
+                raw = canonical_bytes(batch_reference(receipt))
+                prior = state.execute('SELECT raw FROM cover WHERE snapshot=?', (native,)).fetchone()
+                if prior is not None and prior[0] != raw:
+                    raise OSError('compaction receipt identity/epoch conflicts')
+                state.execute('INSERT OR IGNORE INTO cover VALUES(?,?)', (native, raw))
+            if current is None:
+                break
+            state.execute('INSERT INTO ancestors VALUES(?)', (current,))
+            body = self.load(current)
+            current = body['parent']
+        # The immediate source and every ancestor are compared to native bytes,
+        # including the singleton root batch's independent admission binding.
+        for native, in state.execute('SELECT snapshot FROM ancestors ORDER BY snapshot'):
+            cached = self.load(native)
+            self._check_native_compaction_root(native, cached)
+        for native, raw in state.execute('SELECT * FROM cover ORDER BY snapshot'):
+            receipt = strict_json_loads(raw)
+            epoch = receipt['verified_epoch']
+            if type(epoch) not in (int, float) or not 0 < epoch < float('inf'):
+                raise OSError('compaction original verification epoch invalid')
+            intent_raw = self.repo.dump(native, 'batch.json').read_bytes()
+            intent = strict_json_loads(intent_raw)
+            if (canonical_bytes(intent) != intent_raw or sha(intent_raw) != receipt['intent_sha256']
+                    or receipt['repository_id'] != self.repo.repository_id
+                    or intent.get('contract_version') != 'LatticeRepositoryBatch/1.0'
+                    or intent.get('repository_id') != self.repo.repository_id or intent.get('purpose') != 'data'):
+                raise OSError('compaction native batch binding differs')
+            if self.db.execute('SELECT count(*) FROM locations WHERE snapshot=?', (native,)).fetchone()[0] != len(intent['files']):
+                raise OSError('compaction native/catalog membership differs')
+            for member, item in intent['files'].items():
+                if self.db.execute('SELECT digest,size,verified FROM locations WHERE snapshot=? AND member=?',
+                        (native, member)).fetchone() != (item['sha256'], item['byte_count'], epoch):
+                    raise OSError('compaction native/catalog member epoch differs')
+        verify_namespace(self, previous)
+        stack = [previous['namespace']] if previous['namespace'] is not None else []
+        while stack:
+            self.repo.check()
+            digest = stack.pop()
+            provider = next((native for native, in self.db.execute(
+                'SELECT snapshot FROM locations WHERE digest=? AND member=? ORDER BY snapshot', (digest, 'n_'+digest))
+                if state.execute('SELECT 1 FROM cover WHERE snapshot=?', (native,)).fetchone()), None)
+            if provider is None:
+                raise OSError('compaction covered node provider missing')
+            state.execute('INSERT OR IGNORE INTO needed VALUES(?)', (provider,))
+            value = self.node(digest)
+            if 'leaf' in value:
+                state.execute('INSERT OR IGNORE INTO needed VALUES(?)', (value['leaf']['snapshot'],))
+            else:
+                stack.extend(value['children'].values())
+        return [strict_json_loads(raw) for raw, in state.execute(
+            'SELECT cover.raw FROM cover JOIN needed USING(snapshot) ORDER BY snapshot')]
+
+    def _check_native_compaction_root(self, snapshot, body):
+        raw = self.repo.dump(snapshot, 'checkpoint.json').read_bytes()
+        intent = document(self.repo.dump(snapshot, 'batch.json'))
+        if (raw != canonical_bytes(body) or intent.get('contract_version') != 'LatticeRepositoryBatch/1.0'
+                or intent.get('repository_id') != self.repo.repository_id or intent.get('purpose') != 'data'
+                or intent.get('files') != {'checkpoint.json': {'sha256':sha(raw), 'byte_count':len(raw)}}):
+            raise OSError('compaction source native root binding differs')
+
     def publish(self, job, changes, *, deletions=(), baseline=None, expected=None, qualify=None, operation_lease=None):
         """Apply exact additions/replacements; previous roots retain all versions.
 
@@ -445,7 +540,7 @@ class Checkpoints:
         with self.repo.operation(operation_lease), self.repo.locked():
             return self._publish(job, changes, deletions=deletions, baseline=baseline, expected=expected, qualify=qualify)
 
-    def _publish(self, job, changes, *, deletions, baseline, expected, qualify):
+    def _publish(self, job, changes, *, deletions, baseline, expected, qualify, parent_free=False):
         from .repository_verification import health, verify_namespace
         previous = self.load(exact_id(baseline)) if baseline is not None else None
         root = previous['namespace'] if previous else None
@@ -515,6 +610,8 @@ class Checkpoints:
                        'changes':stream_binding('incoming_changes'), 'deletions':stream_binding('incoming_deletions'),
                        'expected':stream_binding('incoming_expected') if expected is not None else None,
                        'limits': vars(self.repo.limits), 'producer_sha256': identity(Path(__file__))[0]}
+            if parent_free:
+                binding['mode'] = 'parent-free-unselected-v1'
             request = home / 'request.json'
             continuation = None
             if self.predecessor_adoption is not None:
@@ -546,6 +643,14 @@ class Checkpoints:
             for name, _ in state.execute('SELECT * FROM deletions ORDER BY path'):
                 state.execute('INSERT INTO edits VALUES(?,NULL)', (path_key(name),))
             receipts = []
+            if parent_free:
+                self._check_native_compaction_root(baseline, previous)
+                receipts = self._parent_free_cover(previous, state)
+                source_path = home / 'source-checkpoint.json'
+                if source_path.exists() and document(source_path) != previous:
+                    raise OSError('compaction retained source differs')
+                if not source_path.exists():
+                    atomic(source_path, previous)
             metrics_before = dict(self.repo.metrics)
             batch, batch_bytes, sequence = {}, 0, 0
             def admit_batch():
@@ -611,10 +716,14 @@ class Checkpoints:
             nodes_batch()
             request_body = document(request)
             body = {'contract_version': 'LatticeRepositoryCheckpoint/1.0', 'repository_id': self.repo.repository_id,
-                    'parent': baseline, 'parent_sha256': sha(canonical_bytes(previous)) if previous else None,
+                    'parent': None if parent_free else baseline, 'parent_sha256': sha(canonical_bytes(previous)) if previous and not parent_free else None,
                     'namespace': root, 'batches': receipts, 'job': job,
                     'semantic_qualification': None,
                     'verification_basis': 'new logical bytes read back; inherited bytes retain prior verification epochs; latent corruption requires reads/scrubs'}
+            if parent_free:
+                # Provenance is not a loader dependency or retirement authority.
+                body['compaction'] = {'source_snapshot':baseline, 'source_checkpoint_sha256':binding['baseline_sha256'],
+                    'selection_updated':False, 'retirement_authorized':False}
             body['generated_object'] = generated_object(kind='lattice-repository-checkpoint', schema_name='lattice-repository-checkpoint', role='snapshot',
                 subject='restic:'+self.repo.repository_id, artifact_id=request_body['artifact_id'], generated_at=request_body['generated_at'], sources=[
                     {'ref':'repository:namespace','revision':root or 'empty','sha256':None},
@@ -632,7 +741,13 @@ class Checkpoints:
             body['repository_qualification'] = {**conclusion,
                 'repository_integrity': {'state': conclusion['repository_integrity']['state']}}
             if qualify is not None:
+                unsigned_digest = sha(canonical_bytes(body))
                 body['semantic_qualification'] = qualify(body)
+                if parent_free and (not isinstance(body['semantic_qualification'], dict)
+                        or body['semantic_qualification'].get('contract_version') != 'LatticeRepositorySemantics/1.0'
+                        or body['semantic_qualification'].get('validation_binding',{}).get('checkpoint_sha256') != unsigned_digest
+                        or sha(canonical_bytes({**body,'semantic_qualification':None})) != unsigned_digest):
+                    raise OSError('compaction semantic qualification checkpoint binding differs')
             atomic(home / 'checkpoint.json', body)
             if self.repo.fault:
                 self.repo.fault('before-root', job)
@@ -647,8 +762,11 @@ class Checkpoints:
                       'new_namespace_nodes': self.db.execute('SELECT count(*) FROM pending WHERE job=?',(job,)).fetchone()[0]}
             self.db.execute('INSERT OR IGNORE INTO roots VALUES(?,?)', (receipt['snapshot'], root_bytes))
             self.db.commit()
+            if parent_free:
+                result.update(selection_updated=False, retirement_authorized=False, source_snapshot=baseline)
             atomic(home / 'result.json', result)
-            atomic(self.repo.control / 'selected.json', result)
+            if not parent_free:
+                atomic(self.repo.control / 'selected.json', result)
             atomic(home / 'status.json', {'phase': 'complete', **result})
             return result
         except BaseException as error:
