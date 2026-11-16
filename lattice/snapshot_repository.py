@@ -46,6 +46,10 @@ def native_error_record(error):
     if error is None:
         return None
     value = {'type': type(error).__name__, 'message': str(error)}
+    # The observer bounds these completed rounds. Cleanup may legitimately
+    # reuse raw telemetry slots, so retain their context in the failure record.
+    if hasattr(error, 'topology_invalidations'):
+        value['topology_invalidations'] = error.topology_invalidations
     if isinstance(error, BaseExceptionGroup):
         value['errors'] = [native_error_record(item) for item in error.exceptions]
     return value

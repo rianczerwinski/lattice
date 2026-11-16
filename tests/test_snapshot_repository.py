@@ -7,12 +7,26 @@ import time
 
 import pytest
 
-from lattice.snapshot_repository import Repository, RepositoryLimits, document, sha
+from lattice.snapshot_repository import Repository, RepositoryLimits, document, sha, native_error_record
 from lattice.repository_checkpoint import Checkpoints
 from lattice.repository_verification import Scrubber, verify_namespace
 
 
 RESTIC = Path('/opt/homebrew/bin/restic')
+
+
+def test_native_error_record_retains_completed_topology_diagnostics():
+    error = TimeoutError('native topology invalidation persisted')
+    error.topology_invalidations = [{
+        'round': 1, 'topology': {'pid': 123, 'stage': 'identity-before',
+                                'errno': 3, 'exit_confirmed': False},
+        'pending_members': [123],
+    }]
+    value = native_error_record(ExceptionGroup('native failure', [error]))
+    retained = json.loads(json.dumps(value))['errors'][0]
+    assert retained['topology_invalidations'] == error.topology_invalidations
+    assert retained['type'] == 'TimeoutError'
+    assert native_error_record(None) is None
 
 
 @pytest.fixture
