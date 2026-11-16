@@ -1232,17 +1232,21 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
                 from .backup_repository import record_success
                 record_success(request, home, attempt_id)
     except BaseException as error:
-        state.update(state='cancelled' if isinstance(error,SnapshotCancelled) else 'refused' if isinstance(error,SnapshotResourceRefusal) else 'failed', failure=f'{type(error).__name__}: {error}')
+        terminal_state = 'cancelled' if isinstance(error,SnapshotCancelled) else 'refused' if isinstance(error,SnapshotResourceRefusal) else 'failed'
+        state.update(state=terminal_state, failure=f'{type(error).__name__}: {error}',
+                     supervisor_failure={'type':type(error).__name__,'message':str(error)})
         if process is not None and process.poll() is None:
             state.update(state='active', phase='stopping', termination='capture failure; awaiting proven child exit')
             try:
-                _atomic(home / 'status.json', dict(state, updated_at=stamp()))
+                # Failure reporting cannot call the same failed accounting
+                # observer again. No successful publication is admitted here.
+                _atomic(home / 'status.json', dict(state, updated_at=stamp()), observe=False)
             finally:
                 # Even ENOSPC in diagnostic publication must not skip ownership
                 # cleanup. The EOF watcher remains the abrupt-parent fallback.
                 process.kill()
                 process.wait()
-            state.update(state='failed', returncode=process.returncode)
+                state.update(state=terminal_state, returncode=process.returncode)
     finally:
         if observer is not None:
             observer.close()

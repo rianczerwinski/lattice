@@ -52,6 +52,19 @@ class Outer(unittest.TestCase):
             def terminate(self):self.returncode=-15
             def kill(self):self.returncode=-9
         child=Child();free=[2*1024**3]
+        original_tick=a.AllocationLedger.tick
+        original_atomic=w._atomic
+        writing=[False]
+        def atomic(*args,**kwargs):
+            if mode=='failure-report-disk' and kwargs.get('observe') is False and child.returncode is None:
+                raise OSError('planted diagnostic write failure')
+            writing[0]=True
+            try:return original_atomic(*args,**kwargs)
+            finally:writing[0]=False
+        def tick(ledger,*args,**kwargs):
+            if mode in {'accounting-failure','failure-report-disk'} and writing[0] and child.calls>=3 and child.returncode is None:
+                raise TimeoutError('planted native accounting timeout')
+            return original_tick(ledger,*args,**kwargs)
         def fs(*args):
             # A fixed pressure step after gate release, independent of how
             # often baseline SQL polls global safety.
@@ -61,6 +74,8 @@ class Outer(unittest.TestCase):
             w._atomic(self.attempt/'launch.json',{'operation_fd':lease.fd})
             fd=os.dup(lease.fd);w._atomic(self.attempt/'launch.json',{'operation_fd':fd})
             st.enter_context(patch.object(w.time,'monotonic',lambda:original_clock()+clock_offset[0]))
+            st.enter_context(patch.object(a.AllocationLedger,'tick',tick))
+            st.enter_context(patch.object(w,'_atomic',atomic))
             st.enter_context(patch.object(w.signal,'signal',lambda *args:None))
             st.enter_context(patch.object(w.os,'nice',lambda *args:None))
             st.enter_context(patch.object(w,'_check_binding',lambda *args:None))
@@ -83,6 +98,20 @@ class Outer(unittest.TestCase):
     def test_post_child_exit_true_growth_refuses(self):
         out=self.run_outer('final-growth');self.assertEqual(out['state'],'refused',out)
         self.assertIn('growth',out['failure'])
+    def test_accounting_failure_settles_child_and_retains_terminal_failure(self):
+        out=self.run_outer('accounting-failure')
+        self.assertEqual(out['state'],'failed',out)
+        self.assertEqual(out['returncode'],-9)
+        self.assertIn('planted native accounting timeout',out['failure'])
+        with operation(self.repo):pass
+    def test_failed_diagnostic_write_cannot_leave_settled_child_active(self):
+        with self.assertRaisesRegex(OSError,'planted diagnostic write failure'):
+            self.run_outer('failure-report-disk')
+        out=w._read(self.attempt/'terminal.json')
+        self.assertEqual(out['state'],'failed',out)
+        self.assertEqual(out['returncode'],-9)
+        self.assertEqual(out['supervisor_failure']['type'],'TimeoutError')
+        with operation(self.repo):pass
     def test_floor_blocks_before_child_gate(self):
         out=self.run_outer('floor');self.assertEqual(out['state'],'refused',out)
         self.assertNotIn('gate',self.checks)
