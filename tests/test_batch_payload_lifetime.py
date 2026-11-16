@@ -234,7 +234,8 @@ with closing(scope(home,lease)) as owner:
     assert not source.exists()
 
 
-def test_scheduled_continuation_closes_receipt_authority_gap(fixture, monkeypatch):
+@pytest.mark.parametrize('configured_repository', ['matching', 'different'])
+def test_scheduled_continuation_closes_receipt_authority_gap(fixture, monkeypatch, configured_repository):
     from lattice import payload_retirement
     from lattice.repository_operation import operation
     repo, lease, owner, files, calls, _ = fixture
@@ -243,8 +244,22 @@ def test_scheduled_continuation_closes_receipt_authority_gap(fixture, monkeypatc
         with pytest.raises(InterruptedError):repo.admit('scheduled',files,operation_lease=lease)
     # Borrow the held test lease, preserving actual validation/exclusion.
     monkeypatch.setattr(payload_retirement,'operation',lambda path:operation(path,borrow=lease))
-    result=payload_retirement.advance({'backend':{'kind':'restic-online-v1','repository':str(repo.path),'control':str(repo.control),'repository_id':repo.repository_id}})
-    assert result['progress']['state']=='retired' and not result['progress']['error']
+    # The scheduled path resolves the operator's actual recovery-kit binding;
+    # it does not accept a caller-supplied derived repository_id as authority.
+    source, kit = repo.path.parent/'source', repo.path.parent/'kit'
+    source.mkdir(); kit.mkdir()
+    binary = kit/'restic'
+    binary.write_bytes(b'fixture metadata only; never executed')
+    native.atomic(kit/'recovery.json', {'repository_id': repo.repository_id if configured_repository == 'matching' else '2'*64,
+        'binary_sha256': native.identity(binary)[0]})
+    result=payload_retirement.advance({'source':str(source),'backend':{'kind':'restic-online-v1',
+        'repository':str(repo.path),'kit':str(kit),'control':str(repo.control)}})
+    if configured_repository == 'different':
+        assert result['state']=='failed' and 'repository differs' in result['progress']['error'], result
+        assert result['progress']['state']=='awaiting-success' and not calls
+        assert repo.uploads==repo.reads==1
+        return
+    assert result['progress']['state']=='retired' and not result['progress']['error'], result
     assert calls and owner.status()['state']=='awaiting-success'
     assert repo.uploads==repo.reads==1
 

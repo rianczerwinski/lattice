@@ -154,6 +154,7 @@ def worker_fixture(sandbox):
     receipt={'backend':backend,'job_id':JOB,'path':'restic:'+'2'*64,'repository_snapshot':'2'*64,
              'checkpoint_sha256':'3'*64,'independent_validation':independent,'sealed_epoch':1}
     atomic(home/'request.json',request);atomic(home/'attempts'/attempt/'result.json',receipt)
+    atomic(home/'attempts'/attempt/'launch.json',{'lifetime_route':None})
     atomic(home/'attempts'/attempt/'independent-validation.json',{'state':'complete','conclusion':independent})
     atomic(home/'status.json',{'state':'orphaned','attempt_id':attempt})
     atomic(home.parent/'active.json',{'job_id':JOB})
@@ -199,12 +200,30 @@ def test_unqualified_root_cannot_acknowledge(sandbox):
     assert not (home/'native-success.json').exists()
 
 
+def test_missing_launch_cannot_acknowledge_payload_success(sandbox):
+    request,home,attempt=worker_fixture(sandbox)
+    launch=home/'attempts'/attempt/'launch.json'
+    launch.rename(launch.with_name('retained-launch.json'))
+    with pytest.raises(FileNotFoundError):
+        bridge.record_success(request,home,attempt)
+    assert not (home/'native-success.json').exists()
+
+
+def test_managed_launch_requires_its_independent_finalizer(sandbox):
+    request,home,attempt=worker_fixture(sandbox)
+    atomic(home/'attempts'/attempt/'launch.json',{'lifetime_route':'launchd-foreground-v1'})
+    with pytest.raises(OSError,match='managed success requires accounted independent finalizer'):
+        bridge.record_success(request,home,attempt)
+    assert not (home/'native-success.json').exists()
+
+
 class RecordedRepository(Repository):
     """Native model for route assertions only; real admission/readback logic runs."""
     def __init__(self, home):
         self.path,self.control=home/'repository',home/'control'
         self.repository_id='1'*64;self.limits=RepositoryLimits(min_free_bytes=1)
         self._operation=self._lock=None;self.cancel=self.fault=None
+        self.native_route_required=False  # Modeled ordinary route; no managed-lifecycle claim.
         self.metrics={'admitted_files':0,'admitted_bytes':0,'readback_bytes':0}
         self.native={};self.uploads=0;self.reads=0
     def snapshots(self,tag):
