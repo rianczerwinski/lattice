@@ -54,7 +54,8 @@ class Publication(unittest.TestCase):
         self.payload = i.plist_payload(i.BACKUP_LABEL, backup=True, target=self.old)
         self.backup.write_bytes(plistlib.dumps(self.payload))
         self.backup.chmod(0o640)
-        self.service.write_bytes(b'exact prior service plist')
+        self.service.write_bytes(plistlib.dumps(i.plist_payload(
+            i.SERVICE_LABEL, backup=False, runtime_id=self.old.name)))
         self.loaded = True
         self.mock(i, '_job_loaded', lambda label: True if label == i.SERVICE_LABEL else self.loaded)
         self.mock(p, '_print', self.launch_print)
