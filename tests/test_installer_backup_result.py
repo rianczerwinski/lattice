@@ -175,8 +175,8 @@ def test_normal_upgrade_without_explicit_snapshot_uses_native_worker(setup, tmp_
     from test_installer_publication import Endpoint, publication_seams, run_upgrade
     env, target = setup
     root = env['config'].data_root
-    native_runtime(tmp_path, root, monkeypatch)
     _prior, actions = publication_seams(monkeypatch, target)
+    native_runtime(tmp_path, root, monkeypatch)
     client = Endpoint(env['store'], target)
     monkeypatch.setattr(install, 'installer_maintenance_client', lambda: client)
     observed = []
