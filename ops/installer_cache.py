@@ -11,6 +11,7 @@ import marshal
 import os
 from pathlib import Path
 import stat
+import sys
 
 
 def require(ok, message):
@@ -41,7 +42,10 @@ def read_fd(inputs, descriptor):
 
 
 def validate_payload(path, source, raw, source_bytes):
-    options = {Path(importlib.util.cache_from_source(str(source), optimization=level)): optimize
+    # cache_from_source's directory follows the validator's pycache_prefix.
+    # Qualification concerns the candidate's local cache, so retain only the
+    # interpreter-derived filename and bind it to that candidate directory.
+    options = {source.parent / '__pycache__' / Path(importlib.util.cache_from_source(str(source), optimization=level)).name: optimize
                for level, optimize in (('', 0), ('1', 1), ('2', 2))}
     require(path in options, 'unexpected interpreter cache tag/optimization: '+str(path))
     require(len(raw) >= 16 and raw[:4] == importlib.util.MAGIC_NUMBER
@@ -75,10 +79,14 @@ def validate_directory(inputs, identifier, root, relative, *, recording):
                     raise PreparationDeferred('cache qualification input-count budget exhausted')
                 path = root/relative/child.name
                 require(stat.S_ISREG(child.stat(follow_symlinks=False).st_mode), 'redirected/unsupported cache: '+str(path))
-                try:
-                    source = Path(importlib.util.source_from_cache(str(path)))
-                except ValueError as error:
-                    raise RuntimeError('invalid interpreter cache name: '+str(path)) from error
+                # Match the PEP 3147/488 suffix at this known local cache
+                # boundary. source_from_cache also consults pycache_prefix;
+                # that unrelated process setting must not relocate the source.
+                suffixes = [f'.{sys.implementation.cache_tag}{optimization}.pyc'
+                            for optimization in ('', '.opt-1', '.opt-2')]
+                suffix = next((value for value in suffixes if child.name.endswith(value)), None)
+                require(suffix is not None and len(child.name) > len(suffix), 'invalid interpreter cache name: '+str(path))
+                source = path.parent.parent / (child.name[:-len(suffix)] + '.py')
                 source_relative = str(source.relative_to(root))
                 expected = inputs.db.execute('SELECT kind,dev,ino,size,sha,mode FROM baseline WHERE root=? AND path=?',
                                              (identifier, source_relative)).fetchone()
