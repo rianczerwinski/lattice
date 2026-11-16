@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -253,6 +254,27 @@ def test_negative_control_consumer_census_rejects_legacy_gemini_launcher(tmp_pat
     assert verifier._provider_launches(path) == [
         f"{path}:2: direct provider executable gemini"
     ]
+
+
+@pytest.mark.oracle
+def test_explicit_source_root_inside_parent_ignored_directory_is_still_inspected(tmp_path) -> None:
+    parent = tmp_path / "parent-repository"
+    parent.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(parent)], check=True)
+    (parent / ".gitignore").write_text("retained/\n")
+    root = parent / "retained" / "selected-source"
+    root.mkdir(parents=True)
+    source = root / "live.py"
+    source.write_text('import subprocess\nsubprocess.run(["claude", "-p", "synthetic"])\n')
+    dependency = root / "node_modules"
+    dependency.mkdir()
+    (dependency / "excluded.py").write_text("not selected source\n")
+    assert verifier._repository_source_files(root, excluded_parts={"node_modules"}) == [source]
+    lattice = root / "axis/chariots/lattice"
+    lattice.mkdir(parents=True)
+    (lattice / "pyproject.toml").write_text('[project]\nname="lattice"\n')
+    with pytest.raises(verifier.ConsolidationVerificationError, match="direct provider executable claude"):
+        verifier.verify_consumer_census(root, [], require_retired_model_runner=False)
 
 
 @pytest.mark.regression

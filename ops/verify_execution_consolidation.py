@@ -1621,6 +1621,22 @@ def _repository_source_files(root: Path, *, excluded_parts: set[str]) -> list[Pa
             relative_root = resolved_root.relative_to(git_root)
         except ValueError as error:
             raise ConsolidationVerificationError("repository source root escapes its Git worktree") from error
+        if relative_root != Path("."):
+            ignored = subprocess.run(
+                ["git", "-C", str(git_root), "check-ignore", "--quiet", "--no-index", "--", relative_root.as_posix()],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if ignored.returncode == 0:
+                # The caller explicitly selected this source root. A parent
+                # worktree's scratch rule cannot turn that scope into zero
+                # inspected files. Keep root-relative dependency exclusions.
+                return _walk_files(root, excluded_parts=excluded_parts)
+            if ignored.returncode != 1:
+                detail = ignored.stderr.decode("utf-8", errors="replace")[-2000:]
+                raise ConsolidationVerificationError(f"repository source scope check failed: {detail}")
         completed = subprocess.run(
             ["git", "-C", str(git_root), "ls-files", "-co", "--exclude-standard", "-z", "--", relative_root.as_posix()],
             stdin=subprocess.DEVNULL,
