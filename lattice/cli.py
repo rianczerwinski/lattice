@@ -200,13 +200,9 @@ def _adapter_status(service: OutportService | None = None, cli_token: str | None
 
 
 def _backup_status(config: LatticeConfig, *, require_protected: bool = True) -> dict[str, Any]:
-    from .backup_recovery import settings
-    from .backup_operator import protection
-    operator = settings(data_root=config.data_root)
-    result = protection(Path(operator['control_root']), max_age_seconds=operator['max_age_seconds'])
-    publication = result.get('latest_verified_publication')
-    if publication and publication.get('source') != str(config.data_root.resolve()):
-        raise RuntimeError('backup protection source differs from configured source')
+    from .scheduled_settings import resolve, control
+    selected = resolve(data_root=config.data_root)
+    result = control(selected, 'protection')
     if require_protected and result['status'] != 'protected':
         raise RuntimeError('backup protection: ' + json.dumps(result))
     return result
@@ -352,7 +348,7 @@ def command_status(args: argparse.Namespace) -> int:
 def command_backup(args: argparse.Namespace) -> int:
     # Launch the immutable wrapper in its pinned interpreter. Its worker owns
     # the reservation through publication and independent verification.
-    from .scheduled_settings import resolve
+    from .scheduled_settings import resolve, control
     config = LatticeConfig.from_environment()
     if args.to or args.resume:
         raise ValueError('--to and --resume PATH require backup-legacy; normal backup uses configured resources and --resume-job')
@@ -360,8 +356,7 @@ def command_backup(args: argparse.Namespace) -> int:
     if args.action in {'status', 'cancel'}:
         if not args.job:
             raise ValueError('--job is required for status/cancel')
-        from .backup_worker import BackupWorker
-        _emit(getattr(BackupWorker(Path(selected.operator['control_root'])), args.action)(args.job), as_json=args.json)
+        _emit(control(selected, args.action, job=args.job), as_json=args.json)
         return 0
     if args.job:
         raise ValueError('--job requires status/cancel; use --resume-job for exact resumption')

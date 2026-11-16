@@ -129,6 +129,8 @@ def test_main_invalid_inputs_before_any_side_effect(tmp_path, monkeypatch, argv)
 
 def test_scheduled_reuse_uses_exact_shared_receipt(setup, monkeypatch):
     env,target=setup
+    import sys
+    monkeypatch.setattr(sys, 'prefix', str(target / '.venv'))
     monkeypatch.setattr(install,'CURRENT_LINK',target)
     reused=install.selected_scheduled_sources(None,None,None)
     from lattice.scheduled_settings import resolve

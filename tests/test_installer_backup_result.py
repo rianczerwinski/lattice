@@ -18,6 +18,7 @@ def worker_result(tmp_path, monkeypatch):
     root = tmp_path / 'data'
     root.mkdir()
     target, home = installed(tmp_path, root, monkeypatch)
+    monkeypatch.setattr(sys, 'prefix', str(target / '.venv'))
     cli = target / '.venv/bin/lattice'
     cli.touch()
     monkeypatch.setattr(install, 'CURRENT_LINK', target)
@@ -60,7 +61,7 @@ def test_installer_uses_exact_completed_worker_result(worker_result):
     (saved.parent.parent / 'active.json').write_text('{"job_id":"other"}')
     assert install.backup_before_upgrade() == saved
     assert calls == [([str(target / '.venv/bin/lattice'), 'backup', '--reason',
-                      'pre-runtime-upgrade', '--json'], {'capture': True})]
+                      'pre-runtime-upgrade', '--json', '--runtime', str(target)], {'capture': True})]
     assert not (root / 'backups').exists()
 
 
@@ -143,9 +144,10 @@ def test_installer_accepts_legacy_result_only_in_legacy_root(tmp_path, monkeypat
 
 def native_runtime(tmp_path, root, monkeypatch):
     target, _home = installed(tmp_path, root, monkeypatch)
+    monkeypatch.setattr(sys, 'prefix', str(target / '.venv'))
     command = target / '.venv/bin/lattice'
     command.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable)
-                       + ' -B -m lattice.cli "$@" --runtime ' + shlex.quote(str(target)) + '\n')
+                       + ' -B -m lattice.cli "$@"\n')
     command.chmod(0o755)
     monkeypatch.setattr(install, 'CURRENT_LINK', target)
     monkeypatch.setattr(install, 'DEFAULT_DATA_ROOT', root)

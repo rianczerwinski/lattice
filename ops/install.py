@@ -1074,7 +1074,7 @@ def _native_rollback_home() -> Path:
     return DEFAULT_DATA_ROOT / 'backups' / 'native-upgrade-backups' / key
 
 
-def _materialize_native_rollback(response: dict | None, home: Path) -> Path:
+def _materialize_native_rollback(response: dict | None, home: Path, *, selected=None) -> Path:
     """Admit an exact worker publication, then reuse the native recovery engine.
 
     request.json is recovery intent, not qualification or a cutover permit.
@@ -1094,7 +1094,8 @@ def _materialize_native_rollback(response: dict | None, home: Path) -> Path:
     from lattice.snapshot_index import check_resources
     from lattice.migration_permit import current_preparation_limits
 
-    selected = resolve(CURRENT_LINK, data_root=DEFAULT_DATA_ROOT)
+    if selected is None:
+        selected = resolve(data_root=DEFAULT_DATA_ROOT)
     limits = preparation_validation_limits()
     binding = {'runtime': str(selected.runtime), 'source': str(DEFAULT_DATA_ROOT.resolve(strict=True)),
         'source_identity': _input_identity(DEFAULT_DATA_ROOT),
@@ -1195,39 +1196,43 @@ def backup_before_upgrade() -> Path | None:
 
     current_cli = CURRENT_LINK / ".venv" / "bin" / "lattice"
     if current_cli.is_file():
+        selected = None
+        if (CURRENT_LINK / 'scheduled-backup.json').exists():
+            import_source_modules()
+            from lattice.scheduled_settings import resolve
+            selected = resolve(data_root=DEFAULT_DATA_ROOT)
         home = _native_rollback_home()
         if (home / "request.json").exists() or (home / "request.json").is_symlink():
-            return _materialize_native_rollback(None, home)
+            return _materialize_native_rollback(None, home, selected=selected)
+        argv = [str(current_cli), "backup", "--reason", "pre-runtime-upgrade", "--json"]
+        if selected is not None:
+            argv += ['--runtime', str(selected.runtime)]
         try:
-            result = run([str(current_cli), "backup", "--reason", "pre-runtime-upgrade", "--json"], capture=True)
+            result = run(argv, capture=True)
         except RuntimeError as error:
             # Backup/3 embeds every retained file in one JSON tree. An older
             # writer may hit its structural-node limit before this upgrade.
             detail = str(error)
             if "canonical JSON exceeds" not in detail or "structural nodes" not in detail:
                 raise
-            if (CURRENT_LINK / 'scheduled-backup.json').exists():
-                import_source_modules()
-                from lattice.scheduled_settings import resolve
-                if resolve(CURRENT_LINK, data_root=DEFAULT_DATA_ROOT).operator.get('backend', {}).get('kind') == 'restic-online-v1':
-                    raise  # Native failure never authorizes a legacy full capture.
+            if selected is not None and selected.operator.get('backend', {}).get('kind') == 'restic-online-v1':
+                raise  # Native failure never authorizes a legacy full capture.
             return source_backup("pre-runtime-upgrade")
         response = json.loads(result.stdout)
         if not isinstance(response, dict) or not isinstance(response.get("snapshot"), str):
             raise RuntimeError("installed backup command did not return a snapshot path")
         if response["snapshot"].startswith("restic:"):
-            return _materialize_native_rollback(response, home)
+            return _materialize_native_rollback(response, home, selected=selected)
         snapshot = Path(response["snapshot"]).resolve(strict=True)
-        if (CURRENT_LINK / 'scheduled-backup.json').exists() or {'state', 'publication', 'job_id'} & response.keys():
+        if selected is not None or {'state', 'publication', 'job_id'} & response.keys():
             import_source_modules()
             from lattice.canonical import strict_json_loads
-            from lattice.scheduled_settings import resolve
             from lattice.snapshot_index import read_bounded_document
 
-            # The native CLI binds this invocation to its completed publication.
-            # Resolve its installed settings, never a latest-directory/status
-            # pointer, and keep legacy predecessor results on their old path.
-            selected = resolve(CURRENT_LINK, data_root=DEFAULT_DATA_ROOT)
+            # Validate against the same immutable selection supplied to the
+            # producer, even if the installed backup selection changed meanwhile.
+            if selected is None:
+                raise RuntimeError('installed backup result has no scheduled runtime binding')
             publication = response.get('publication')
             if response.get('state') != 'complete' or not isinstance(publication, dict):
                 raise RuntimeError('installed backup command did not return a completed publication')
@@ -2547,7 +2552,7 @@ def selected_scheduled_sources(wrapper, storage, configuration):
         raise ValueError('supply all three: --scheduled-wrapper, --scheduled-storage and --backup-operator-config')
     from lattice.scheduled_settings import resolve
     try:
-        selected = resolve(CURRENT_LINK, data_root=DEFAULT_DATA_ROOT)
+        selected = resolve(data_root=DEFAULT_DATA_ROOT)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         raise ValueError('installed scheduled configuration unavailable; first setup requires --scheduled-wrapper, --scheduled-storage and --backup-operator-config: ' + str(error)) from error
     return ScheduledSources(selected.wrapper, selected.storage, selected.configuration)

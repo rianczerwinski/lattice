@@ -29,6 +29,7 @@ from test_cli_activation_dispatch import installed, rebind
 def native_result(lattice_env, tmp_path, monkeypatch):
     root = lattice_env['config'].data_root
     target, scheduled = installed(tmp_path, root, monkeypatch)
+    monkeypatch.setattr(sys, 'prefix', str(target / '.venv'))
     (target / '.venv/bin/lattice').touch()
     repo = Repository.initialize(tmp_path/'repo', tmp_path/'kit', tmp_path/'native',
         binary=Path('/opt/homebrew/bin/restic'),
@@ -85,6 +86,7 @@ from lattice.repository_backup import RepositoryBackups
 from lattice.snapshot_repository import document
 request=json.loads(Path(sys.argv[1]).read_bytes())
 install.CURRENT_LINK=Path(request['runtime']); install.DEFAULT_DATA_ROOT=Path(request['root'])
+sys.prefix=str(install.CURRENT_LINK / '.venv')
 install.run=lambda argv,**kwargs:subprocess.CompletedProcess(argv,0,json.dumps(request['response']).encode())
 original=RepositoryBackups.materialize
 def stopped(self,selected,destination,**kwargs):
