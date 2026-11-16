@@ -252,11 +252,17 @@ def test_scrub_coverage_survives_catalog_loss_and_refusal_is_not_corruption(repo
     receipt = fresh_repo.admit('arrival', files(tmp_path, arrival=b'new data'))
     recovered.enroll()
     assert fresh.db.execute('SELECT snapshot FROM coverage ORDER BY CASE WHEN last_verified=0 THEN enrolled ELSE last_verified END,snapshot LIMIT 1').fetchone()[0] == prior_waiter
-    def refuse(_snapshot):
-        raise SnapshotResourceRefusal('planted bounded readback refusal')
+    read_batch = fresh_repo.read_batch
+    refused = []
+    def refuse(native, **kwargs):
+        if native == prior_waiter:
+            refused.append(native)
+            raise SnapshotResourceRefusal('planted bounded readback refusal')
+        return read_batch(native, **kwargs)
     monkeypatch.setattr(fresh_repo,'read_batch',refuse)
     with pytest.raises(SnapshotResourceRefusal,match='planted bounded'):
         recovered.step(max_bytes=repo.limits.batch_bytes,max_seconds=60)
+    assert refused == [prior_waiter]
     assert recovered.status()['failed_batches'] == 0
     assert fresh_repo.snapshots('lattice-purpose:health') == []
     fresh.close()
@@ -500,45 +506,70 @@ def test_native_restore_local_failure_does_not_publish_corruption(repo,tmp_path,
 @pytest.mark.oracle
 def test_namespace_staging_partial_write_is_retained_and_reconstructed(repo,tmp_path,monkeypatch):
     store=Checkpoints(repo)
-    updates=[observation(tmp_path,'round',b'completed response')]
-    home=repo.control/'checkpoint-nodeinterruption'
-    opened=Path.open
-    partial=[]
-    class InterruptedWriter:
-        def __init__(self,stream,path):
-            self.stream,self.path=stream,path
-        def __enter__(self):
-            return self
-        def __exit__(self,*args):
-            return self.stream.__exit__(*args)
-        def __getattr__(self,key):
-            return getattr(self.stream,key)
-        def write(self,raw):
-            self.stream.write(raw[:max(1,len(raw)//2)])
-            self.stream.flush()
-            partial.append((self.path,self.path.read_bytes()))
-            raise InterruptedError('planted node staging interruption')
-    def interrupted(path,mode='r',*args,**kwargs):
-        stream=opened(path,mode,*args,**kwargs)
-        if 'x' in mode and path.name.startswith('n_') and path.is_relative_to(home):
-            return InterruptedWriter(stream,path)
-        return stream
-    with monkeypatch.context() as patch:
-        patch.setattr(Path,'open',interrupted)
-        with pytest.raises(InterruptedError,match='node staging interruption'):
-            store.publish('nodeinterruption',updates)
-    assert len(partial)==1
-    receipt=repo.control/'batch-nodeinterruption-objects-0'/'receipt.json'
-    original=receipt.read_bytes()
-    updates[0][1].rename(tmp_path/'node-source-unavailable')
-    result=store.publish('nodeinterruption',updates)
-    assert result['repository_verified']
-    assert receipt.read_bytes()==original
-    path,raw=partial[0]
-    # Both interrupted candidates and migrated predecessor partials survive.
-    assert raw in [p.read_bytes() for p in home.rglob('*') if p.is_file()]
-    assert verify_namespace(store,store.load(result['snapshot']),expected=oracle(updates))['external_membership_compared']
-    store.close()
+    try:
+        planted=b'completed response'
+        updates=[observation(tmp_path,'round',planted)]
+        expected=oracle(updates)
+        home=repo.control/'checkpoint-nodeinterruption'
+        node_work=repo.control/'batch-nodeinterruption-nodes-0'
+        candidates=node_work/'node-sources'/'.staging-candidates'
+        opened=Path.open
+        partial=[]
+        class InterruptedWriter:
+            def __init__(self,stream,path):
+                self.stream,self.path=stream,path
+            def __enter__(self):
+                return self
+            def __exit__(self,*args):
+                return self.stream.__exit__(*args)
+            def __getattr__(self,key):
+                return getattr(self.stream,key)
+            def write(self,raw):
+                count=max(1,len(raw)//2)
+                assert count<len(raw)
+                self.stream.write(raw[:count])
+                self.stream.flush()
+                observed=self.path.read_bytes()
+                assert observed==raw[:count]
+                partial.append((self.path,observed,bytes(raw)))
+                raise InterruptedError('planted node staging interruption')
+        def interrupted(path,mode='r',*args,**kwargs):
+            stream=opened(path,mode,*args,**kwargs)
+            if ('x' in mode and path.parent==candidates
+                    and path.name.startswith('n_') and path.suffix=='.tmp'):
+                return InterruptedWriter(stream,path)
+            return stream
+        with monkeypatch.context() as patch:
+            patch.setattr(Path,'open',interrupted)
+            with pytest.raises(InterruptedError,match='node staging interruption'):
+                store.publish('nodeinterruption',updates)
+        assert len(partial)==1
+        path,raw,complete=partial[0]
+        assert 0<len(raw)<len(complete)
+        assert path.read_bytes()==raw
+        assert not (node_work/'receipt.json').exists()
+        assert not (home/'result.json').exists()
+        assert not (repo.control/'selected.json').exists()
+        failure=(home/'failure.json').read_bytes()
+        assert document(home/'failure.json')['type']=='InterruptedError'
+        assert 'node staging interruption' in document(home/'failure.json')['message']
+        request=(home/'request.json').read_bytes()
+        receipt=repo.control/'batch-nodeinterruption-objects-0'/'receipt.json'
+        original=receipt.read_bytes()
+        updates[0][1].rename(tmp_path/'node-source-unavailable')
+        assert not updates[0][1].exists()
+        result=store.publish('nodeinterruption',updates)
+        assert result['repository_verified']
+        assert receipt.read_bytes()==original
+        assert (home/'request.json').read_bytes()==request
+        assert (home/'failure.json').read_bytes()==failure
+        assert path.read_bytes()==raw, 'partial candidate bytes changed after continuation'
+        body=store.load(result['snapshot'])
+        assert verify_namespace(store,body,expected=expected)['external_membership_compared']
+        entry=store.lookup(body['namespace'],'round')
+        assert repo.dump(entry['snapshot'],entry['member']).read_bytes()==planted
+    finally:
+        store.close()
 
 
 @pytest.mark.oracle
@@ -600,14 +631,14 @@ def test_scrub_intent_recovery_and_exact_resolution(repo,tmp_path,monkeypatch,fa
     target,size=store.db.execute('SELECT snapshot,bytes FROM coverage ORDER BY enrolled,snapshot LIMIT 1').fetchone()
     admit,read=repo.admit,repo.read_batch
     reads=[]
-    def observe(native):
+    def observe(native,**kwargs):
         if native==target:
             # This assertion also rejects the absent-intent falsifier.
             assert any(v['snapshot']==target for v in scrub_state(store)['pending'].values()), 'target read lacks repository-visible intent'
             reads.append(native)
             if fault=='enospc':
                 raise OSError(errno.ENOSPC,'planted target read ENOSPC')
-        return read(native)
+        return read(native,**kwargs)
     def unavailable(unit,inputs,*,purpose='data',operation_lease=None):
         if purpose=='scrub-intent':
             raise OSError('planted intent admission unavailable')
@@ -630,17 +661,29 @@ def test_scrub_intent_recovery_and_exact_resolution(repo,tmp_path,monkeypatch,fa
         assert scrub.step(max_bytes=size,max_seconds=120)['completed_batches_this_step']==1
         # The falsifier bypasses intent publication and reaches the real target
         # read. The read-boundary assertion must reject it before proof starts.
+        # The preceding successful step advanced coverage; bind this probe to
+        # the next real frontier target, not the target already checked above.
+        omitted_target,_=store.db.execute('SELECT snapshot,bytes FROM coverage ORDER BY CASE WHEN last_verified=0 THEN enrolled ELSE last_verified END,snapshot LIMIT 1').fetchone()
+        omitted_intents=[]
+        omitted_reads=[]
         def omitted(unit,inputs,*,purpose='data',operation_lease=None):
-            if purpose=='scrub-intent': return {'snapshot':'0'*64}
+            if purpose=='scrub-intent':
+                intent=document(inputs['scrub-intent.json'][0])
+                assert intent['snapshot']==omitted_target
+                omitted_intents.append(intent)
+                return {'snapshot':'0'*64}
             return admit(unit,inputs,purpose=purpose,operation_lease=operation_lease)
-        def require_intent(native):
-            assert any(v['snapshot']==native for v in scrub_state(store)['pending'].values()), 'target read lacks repository-visible intent'
-            return read(native)
+        def require_intent(native,**kwargs):
+            if native==omitted_target:
+                omitted_reads.append(native)
+                assert any(v['snapshot']==native for v in scrub_state(store)['pending'].values()), 'target read lacks repository-visible intent'
+            return read(native,**kwargs)
         with monkeypatch.context() as patch:
             patch.setattr(repo,'admit',omitted)
             patch.setattr(repo,'read_batch',require_intent)
             with pytest.raises(AssertionError,match='target read lacks repository-visible intent'):
                 scrub.step(max_bytes=repo.limits.batch_bytes,max_seconds=120)
+        assert len(omitted_intents)==1 and omitted_reads==[omitted_target]
     else:
         assert reads==[target]
         check=next(iter(state['intents'].values()))
@@ -660,7 +703,7 @@ def test_scrub_intent_recovery_and_exact_resolution(repo,tmp_path,monkeypatch,fa
         else:
             original=next(iter(state['resolved'].values()))
             with monkeypatch.context() as patch:
-                patch.setattr(fresh_repo,'read_batch',lambda *_a:pytest.fail('ack reconciliation repeated target read'))
+                patch.setattr(fresh_repo,'read_batch',lambda *_a,**_kw:pytest.fail('ack reconciliation repeated target read'))
                 # enroll only uses dumps; completed native result needs no readback replay.
                 result=recovery.recover(check['check_id'],max_bytes=size,max_seconds=120)
                 assert result['resolution']==original
