@@ -97,15 +97,16 @@ def test_status_service_health_independent_of_unavailable_backup(lattice_env, mo
 
 
 def test_protection_uses_bound_operator_not_legacy_tree(lattice_env, tmp_path, monkeypatch):
-    from lattice import backup_operator, scheduled_settings
+    from lattice import scheduled_settings
     target, home = installed(tmp_path, lattice_env['config'].data_root, monkeypatch)
     original = scheduled_settings.resolve
     monkeypatch.setattr(scheduled_settings, 'resolve', lambda runtime=None, **kw: original(target, **kw))
     seen = []
-    def protection(root, *, max_age_seconds):
-        seen.append((root, max_age_seconds))
+    def protection(selected, action):
+        assert selected.runtime == target and action == 'protection'
+        seen.append((Path(selected.operator['control_root']), selected.operator['max_age_seconds']))
         return {'status':'time-unknown','recovery_boundary_age_seconds':None,'latest_verified_publication':None}
-    monkeypatch.setattr(backup_operator, 'protection', protection)
+    monkeypatch.setattr(scheduled_settings, 'control', protection)
     with pytest.raises(RuntimeError, match='time-unknown'):
         cli._backup_status(lattice_env['config'])
     result = cli._backup_status(lattice_env['config'], require_protected=False)
