@@ -54,7 +54,8 @@ class OrdinaryEntrypoints(unittest.TestCase):
             def poll(self): return 0
         self.stack.enter_context(patch.object(native.subprocess,'Popen',Process))
         self.stack.enter_context(patch.object(native.os,'getpgid',return_value=45678))
-        def descriptors(pgid,home):
+        def descriptors(pgid,home,*,retain=None):
+            owner.assertTrue(callable(retain),'native observation must retain validated partial measurements')
             owner.groups.append(pgid)
             return {'state':'observed-open-unlinked','pgid':pgid,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}
         self.original_unlinked=allocation.native_unlinked
@@ -107,8 +108,12 @@ class OrdinaryEntrypoints(unittest.TestCase):
         with operation(self.repo) as lease:
             native.atomic(self.attempt/'launch.json',{'operation_fd':lease.fd})
             with patch.object(allocation,'native_unlinked',side_effect=OSError('descriptor unavailable')):
-                with self.assertRaisesRegex(OSError,'descriptor unavailable'):
+                with self.assertRaises(BaseExceptionGroup) as caught:
                     capture.capture(request,self.attempt,inherited_fds=(lease.fd,))
+                self.assertTrue(caught.exception.exceptions)
+                for error in caught.exception.exceptions:
+                    self.assertIsInstance(error,OSError)
+                    self.assertIn('descriptor unavailable',str(error))
         self.assertFalse((self.control/'selected.json').exists())
     def test_owned_in_place_writer_and_retry(self):
         with operation(self.repo) as lease:

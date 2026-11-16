@@ -33,7 +33,7 @@ def integrity_phase(root,phase):
             ledger.watch(p);p.write_bytes(b'failed-and-retained'*4096);ledger.tick(force=True)
             if phase=='fail':raise OSError('planted integrity failure')
             return {'completed_batches_this_step':1,'population_bytes':1,'enrollment_complete':True}
-    with patch.object(native.subprocess,'Popen',Process),patch.object(native.os,'getpgid',return_value=456),patch.object(allocation,'native_unlinked',lambda group,home:{'state':'observed-open-unlinked','pgid':group,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}),patch.object(integrity,'Scrubber',Scrubber),patch.object(integrity,'scrub_state',return_value={'intents':{},'pending':{}}):
+    with patch.object(native.subprocess,'Popen',Process),patch.object(native.os,'getpgid',return_value=456),patch.object(allocation,'native_unlinked',lambda group,home,*,retain=None:{'state':'observed-open-unlinked','pgid':group,'coverage':'complete','reference_coverage':'lsof-unlinked-cross-check','processes':[],'files':[],'started_monotonic':time.monotonic(),'finished_monotonic':time.monotonic()}),patch.object(integrity,'Scrubber',Scrubber),patch.object(integrity,'scrub_state',return_value={'intents':{},'pending':{}}):
         try: result=integrity.run(config)
         except OSError as error:
             if phase!='fail' or str(error)!='planted integrity failure':raise
