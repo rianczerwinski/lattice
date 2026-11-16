@@ -171,3 +171,61 @@ def test_binding_tracks_release_inputs_not_unrelated_journal(tmp_path):
     source.write_text("value = 2\n")
     subprocess.run(["git", "add", "code.py"], cwd=tmp_path, check=True)
     assert verification_binding(tmp_path, ("code.py",)) != before
+
+
+@pytest.mark.parametrize('outcome', ['passed', 'skipped', 'failed'])
+def test_native_subtests_are_retained_without_replaying_completed_parent(tmp_path, monkeypatch, outcome):
+    pytest.importorskip('_pytest.subtests')
+    environment(monkeypatch)
+    root = fixture(tmp_path, '''from pathlib import Path
+import unittest
+class Checks(unittest.TestCase):
+    def test_parent(self):
+        with open("dispatches", "a") as stream: stream.write("parent\\n")
+        for number in (1, 2):
+            with self.subTest(number=number):
+                if number == 2 and Path("skip").exists(): self.skipTest("explicit unavailable subcase")
+                self.assertTrue(number == 1 or Path("allow").exists())
+''')
+    binding = {'fixture': 'native-subtests-'+outcome}
+    if outcome == 'skipped':
+        (root/'skip').touch()
+    elif outcome == 'passed':
+        (root/'allow').touch()
+    if outcome == 'failed':
+        with pytest.raises(RuntimeError, match='gate failed'):
+            run_pytest(root, Path(sys.executable), binding)
+        bank = next((root/'.pytest_cache/lattice-source').iterdir())
+        assert not _completed(bank), 'a parent with a failed subtest cannot grant reuse'
+        failed = json.loads((bank/'summary.json').read_bytes())
+        assert failed['subtests'] == {'passed': 1, 'failed': 1, 'skipped': 0}
+        (root/'allow').touch()
+    home = run_pytest(root, Path(sys.executable), binding)
+    completed = _completed(home)
+    assert len(completed) == 1
+    record = next(iter(completed.values()))
+    children = [phase for phase in record['phases'] if phase.get('subtest')]
+    assert len(children) == 2
+    assert [phase['when'] for phase in record['phases'] if not phase.get('subtest')] == ['setup', 'call', 'teardown']
+    summary = json.loads((home/'summary.json').read_bytes())
+    assert summary['subtests'] == {'passed': 1 if outcome == 'skipped' else 2,
+                                   'skipped': 1 if outcome == 'skipped' else 0, 'failed': 0}
+    before = (root/'dispatches').read_bytes()
+    run_pytest(root, Path(sys.executable), binding)
+    assert (root/'dispatches').read_bytes() == before
+
+
+def test_subtest_markers_cannot_hide_missing_or_failed_parent_phases():
+    setup = {'when': 'setup', 'outcome': 'passed'}
+    call = {'when': 'call', 'outcome': 'passed'}
+    teardown = {'when': 'teardown', 'outcome': 'passed'}
+    child = {'when': 'call', 'outcome': 'passed', 'subtest': True}
+    assert _terminal([setup, child, call, teardown])
+    for phases in (
+        [setup, call, call, teardown],
+        [setup, child, teardown],
+        [setup, {**child, 'outcome': 'failed'}, call, teardown],
+        [setup, {**child, 'when': 'teardown'}, call, teardown],
+        [setup, {**child, 'subtest': 'yes'}, call, teardown],
+    ):
+        assert not _terminal(phases), phases

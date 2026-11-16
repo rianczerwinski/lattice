@@ -20,6 +20,15 @@ import uuid
 
 import pytest
 
+try:
+    from _pytest.subtests import SubtestReport
+except ImportError:
+    # Older pytest versions have no native subtest report type. Unrecognized
+    # extra call reports remain ordinary phases and cannot grant completion.
+    SUBTEST_REPORT_TYPES = ()
+else:
+    SUBTEST_REPORT_TYPES = (SubtestReport,)
+
 CHECKPOINT_ENV = "LATTICE_SOURCE_CHECKPOINT"
 
 
@@ -111,8 +120,14 @@ def _completed(home: Path) -> dict[str, dict]:
 
 
 def _terminal(phases: list[dict]) -> bool:
+    if any(type(p.get('subtest', False)) is not bool
+           or (p.get('subtest', False) and p['when'] != 'call') for p in phases):
+        return False
     if any(p["outcome"] not in {"passed", "skipped"} for p in phases):
         return False
+    # Native subtests are additional outcomes within one parent call, not
+    # extra parent call phases. Their failures above still forbid admission.
+    phases = [p for p in phases if not p.get('subtest', False)]
     if [p["when"] for p in phases] == ["setup", "call", "teardown"]:
         return phases[0]["outcome"] == phases[-1]["outcome"] == "passed"
     return ([p["when"] for p in phases] == ["setup", "teardown"]
@@ -174,7 +189,8 @@ class _CheckpointPlugin:
     def pytest_runtest_logreport(self, report):
         phases = self.reports.setdefault(report.nodeid, [])
         phases.append({"when": report.when, "outcome": report.outcome,
-                       "duration": report.duration, "wasxfail": getattr(report, "wasxfail", None)})
+                       "duration": report.duration, "wasxfail": getattr(report, "wasxfail", None),
+                       "subtest": isinstance(report, SUBTEST_REPORT_TYPES)})
         if report.when == "teardown":
             record = {"nodeid": report.nodeid, "phases": phases}
             self.journal.write(_json(record) + b"\n")
@@ -186,6 +202,12 @@ class _CheckpointPlugin:
             self._status("running")
 
     def _status(self, state: str):
+        records = dict(self.completed)
+        records.update({node: {'phases': phases} for node, phases in self.reports.items()})
+        subtests = {outcome: sum(phase.get('subtest', False) and phase['outcome'] == outcome
+                                for node, record in records.items() if node in self.roster_set
+                                for phase in record['phases'])
+                    for outcome in ('passed', 'failed', 'skipped')}
         _atomic(self.home / "summary.json", {
             "state": state, "collected": len(self.roster), "reused": self.reused,
             "completed": len(self.roster_set & self.completed.keys()),
@@ -196,6 +218,7 @@ class _CheckpointPlugin:
             "elapsed_seconds": time.monotonic() - self.started,
             "skipped": sum(any(p["outcome"] == "skipped" for p in record["phases"])
                            for node, record in self.completed.items() if node in self.roster_set),
+            "subtests": subtests,
         })
 
     def pytest_sessionfinish(self, session, exitstatus):
