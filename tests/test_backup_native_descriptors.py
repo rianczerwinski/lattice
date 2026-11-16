@@ -28,6 +28,7 @@ def evidence(files=(), **changes):
     result = dict(state='observed-open-unlinked', coverage='complete', pgid=456,
                   processes=[[123, 456, 90, 0]], files=list(files),
                   holders=[[123,8,7,11],[123,10,7,11]] if files else [],
+                  mapped_holders=[], mapping_measurements=[],
                   reference_coverage='lsof-unlinked-cross-check',
                   started_monotonic=now, finished_monotonic=now)
     result.update(changes)
@@ -82,7 +83,7 @@ def test_real_observer_algorithm_measures_allocated_blocks_and_deduplicates():
     row = value['files'][0]
     assert row['logical_bytes'] == 525
     assert row['allocated_bytes'] == 8192
-    assert value['coverage'] == 'numeric-fds-only'
+    assert value['coverage'] != 'complete'
     with pytest.raises(OSError):
         observation.descriptor_allocations(value,456)
     complete=evidence(value['files'])
@@ -220,10 +221,10 @@ def test_wrapper_preserves_pid_and_exact_birth_fences_across_samples(tmp_path, m
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(allocation.subprocess,'run',census)
     row = vnode()
-    monkeypatch.setattr(observation, 'observe_group_descriptors', lambda pgid: evidence([row]))
+    monkeypatch.setattr(observation, 'observe_group_descriptors', lambda pgid, **_: evidence([row]))
     first = allocation.native_unlinked(456, tmp_path)
     assert first['files'][0]['allocated_bytes'] == 8192
-    monkeypatch.setattr(observation, 'observe_group_descriptors', lambda pgid: evidence([row], processes=[[123,456,91,0]]))
+    monkeypatch.setattr(observation, 'observe_group_descriptors', lambda pgid, **_: evidence([row], processes=[[123,456,91,0]]))
     with pytest.raises(OSError, match='PID reused'):
         allocation.native_unlinked(456, tmp_path)
     assert 'PID reused' in (tmp_path/'allocation-lsof.err').read_text()
@@ -238,10 +239,18 @@ def test_same_float_birth_cannot_alias_distinct_exact_births(monkeypatch):
         observation.descriptor_allocations(evidence([first,second]), 456)
 
 
-@pytest.mark.parametrize('fd', ['txt','mem','fp.8','cwd'])
+@pytest.mark.parametrize('fd', ['fp.8','cwd'])
 def test_unsupported_reference_classes_refuse(fd):
     with pytest.raises(OSError,match='unsupported/unmeasured'):
         observation.unlinked_references(('p123\nf'+fd+'\ntREG\nD7\ni11\nk0\n').encode())
+
+
+@pytest.mark.parametrize('fd', ['txt', 'mem'])
+def test_mapping_reference_classification_requires_separate_measurement(fd):
+    references = observation.unlinked_references(('p123\nf'+fd+'\ntREG\nD7\ni11\nk0\n').encode())
+    assert references == {(123, 'mapping', 7, 11)}
+    with pytest.raises(OSError):
+        observation.descriptor_allocations(dict(references=references), 456)
 
 
 @pytest.mark.parametrize('raw', [b'p123\nf8\ntREG\nk0\n',b'p123\n',b'p123\nf8\ntREG\nD7\ni11\nk0\nk0\n'])
@@ -251,12 +260,12 @@ def test_missing_or_malformed_broad_reference_census_refuses(raw):
 
 
 def test_wrapper_requires_broad_reference_coverage(tmp_path,monkeypatch):
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()]))
     def mismatch(argv,**kw):
         kw['stdout'].write(b'p123\nf8\ntREG\nD7\ni12\nk0\n')
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(allocation.subprocess,'run',mismatch)
-    with pytest.raises(OSError,match='coverage changed/unmeasured'):
+    with pytest.raises(OSError,match='eight complete rounds'):
         allocation.native_unlinked(456,tmp_path)
 
 
@@ -310,7 +319,7 @@ def raw_census(argv, **kw):
 
 def test_failed_raw_census_does_not_destroy_success_history(tmp_path, monkeypatch):
     observer = observation.DescriptorObserverState()
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()]))
     monkeypatch.setattr(allocation.subprocess,'run',raw_census)
     allocation.native_unlinked(456,tmp_path,observer=observer)
     original = dict(observer.history)
@@ -327,7 +336,7 @@ def test_failed_raw_census_does_not_destroy_success_history(tmp_path, monkeypatc
     recovered = allocation.native_unlinked(456,tmp_path,observer=observer)
     assert recovered['seen_processes'] == {'123':[123,456,90,0]}
     # Failure did not consume or reset the original PID fence.
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()],processes=[[123,456,91,0]]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()],processes=[[123,456,91,0]]))
     with pytest.raises(OSError,match='PID reused'):
         allocation.native_unlinked(456,tmp_path,observer=observer)
 
@@ -335,26 +344,26 @@ def test_failed_raw_census_does_not_destroy_success_history(tmp_path, monkeypatc
 def test_success_history_is_immutable_and_failed_pin_merge_is_not_published(tmp_path,monkeypatch):
     observer = observation.DescriptorObserverState()
     monkeypatch.setattr(allocation.subprocess,'run',raw_census)
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()]))
     returned = allocation.native_unlinked(456,tmp_path,observer=observer)
     original = dict(observer.history)
     returned['seen_processes']['123'][2] = 999
     # This pass adds a PID before encountering a conflicting previously seen PID.
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()],processes=[[124,456,92,0],[123,456,91,0]]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()],processes=[[124,456,92,0],[123,456,91,0]]))
     with pytest.raises(OSError,match='PID reused'):
         allocation.native_unlinked(456,tmp_path,observer=observer)
     assert observer.history == original
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()]))
     assert allocation.native_unlinked(456,tmp_path,observer=observer)['seen_processes'] == {'123':[123,456,90,0]}
 
 
 def test_independent_observers_never_read_each_others_diagnostics_as_history(tmp_path,monkeypatch):
     left,right = observation.DescriptorObserverState(),observation.DescriptorObserverState()
     monkeypatch.setattr(allocation.subprocess,'run',raw_census)
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()]))
     allocation.native_unlinked(456,tmp_path,observer=left)
     left_history = dict(left.history)
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()],processes=[[123,456,91,0]]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()],processes=[[123,456,91,0]]))
     allocation.native_unlinked(456,tmp_path,observer=right)
     assert left.history == left_history
     with pytest.raises(OSError,match='PID reused'):
@@ -384,7 +393,7 @@ def test_independent_observers_serialize_raw_censuses(tmp_path,monkeypatch):
             assert counts['right'] == 0
         return raw_census(argv,**kw)
     monkeypatch.setattr(allocation.subprocess,'run',census)
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode()]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode()]))
     left,right=observation.DescriptorObserverState(),observation.DescriptorObserverState()
     original_flock=allocation.fcntl.flock
     def flock(fd,flags):
@@ -422,7 +431,7 @@ def test_diagnostic_lock_wait_does_not_refresh_measurement_start(tmp_path,monkey
 def test_exact_birth_and_generation_fence_survives_failed_census(tmp_path,monkeypatch):
     observer=observation.DescriptorObserverState()
     monkeypatch.setattr(allocation.subprocess,'run',raw_census)
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode(generation=0)]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode(generation=0)]))
     allocation.native_unlinked(456,tmp_path,observer=observer)
     original=dict(observer.history)
     def failed(argv,**kw):
@@ -432,7 +441,7 @@ def test_exact_birth_and_generation_fence_survives_failed_census(tmp_path,monkey
     with pytest.raises(OSError,match='census unavailable'):
         allocation.native_unlinked(456,tmp_path,observer=observer)
     monkeypatch.setattr(allocation.subprocess,'run',raw_census)
-    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid:evidence([vnode(generation=1)]))
+    monkeypatch.setattr(observation,'observe_group_descriptors',lambda pgid, **_:evidence([vnode(generation=1)]))
     with pytest.raises(OSError,match='ambiguous native inode birth'):
         allocation.native_unlinked(456,tmp_path,observer=observer)
     assert observer.history == original

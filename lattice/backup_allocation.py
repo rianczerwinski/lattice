@@ -1355,13 +1355,13 @@ def native_takeover_snapshot(repository, control, lease, *, execution, attempt_i
 
 
 def native_unlinked(pgid, home, *, observer=None, retain=None):
-    """Measure supported numeric FDs while retaining lsof's broader refusal.
+    """Measure numeric FDs and mapped backing vnodes with lsof coverage.
 
     Success history is observer-owned; the same two preadmitted telemetry
     slots contain raw diagnostics only, never shared identity authority. Their
     existing stdout inode is flocked across both censuses, including between
     attached processes. All waiting counts against the original two seconds.
-    Fileports/mappings still refuse. A timed-out flight remains poisoned.
+    Fileports and unmatched mappings refuse. A timed-out flight remains poisoned.
     """
     from .backup_observation import (ObservationFlight, observe_group_descriptors,
                                      descriptor_allocations, descriptor_birth,
@@ -1380,7 +1380,7 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
     locked = False
     scope = (os.path.abspath(home), pgid)
     measurements = []
-    def measured(files, processes):
+    def measured(files, processes, mapping_measurements=()):
         batch = dict(state='observed-open-unlinked', pgid=pgid,
                      coverage='partial-measurement', files=files, processes=processes,
                      started_monotonic=began, finished_monotonic=time.monotonic())
@@ -1417,6 +1417,28 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
             process_pins[process[0]] = process
         if invalid is not None:
             raise invalid
+        # Only attribution tied to this validated batch may discharge a past
+        # mapping reference. An FD alias cannot manufacture this evidence.
+        keys = {_descriptor_key(row) for row in validated}
+        pins = {tuple(process) for process in processes}
+        if not isinstance(mapping_measurements, (list, tuple)) or len(mapping_measurements) > 8192:
+            raise OSError('native mapping attribution unavailable/bound exceeded')
+        for item in mapping_measurements:
+            if (not isinstance(item, dict) or set(item) != {'process', 'allocation'}
+                    or not isinstance(item['process'], list) or not isinstance(item['allocation'], list)
+                    or any(type(v) is not int for v in item['process'] + item['allocation'])
+                    or tuple(item['process']) not in pins or tuple(item['allocation']) not in keys):
+                raise OSError('native mapping attribution lacks validated identity')
+            pin, key = item['process'], item['allocation']
+            reference = (pin[0], key[0], key[1])
+            exact = (tuple(pin), tuple(key))
+            if reference in mapping_pins and mapping_pins[reference] != exact:
+                raise OSError('native mapping attribution identity changed during retry')
+            mapping_pins[reference] = exact
+            measured_mapping_references.add(reference)
+        if len(mapping_pins) > 8192:
+            raise OSError('native mapping attribution bound exceeded')
+        batch['mapping_measurements'] = list(mapping_measurements)
     def remaining():
         left = 2.0-(time.monotonic()-began)
         if left <= 0:
@@ -1453,6 +1475,9 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
         previous = json.loads(observer.history[scope]) if scope in observer.history else None
         invalidations, observed, process_pins = [], {}, {}
         observed_references = set()
+        observed_mapping_references = set()
+        measured_mapping_references = set()
+        mapping_pins = {}
         pending_members = set()
         # Eight completed rounds bound work/diagnostics even under a fast fake
         # or kernel clock. The original two-second deadline is always tighter
@@ -1462,7 +1487,8 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
             first, second = set(), set()
             try:
                 first,raw_first=census()
-                flight=ObservationFlight(lambda: observe_group_descriptors(pgid, expected_pids=pending_members | {row[0] for row in first}))
+                flight=ObservationFlight(lambda: observe_group_descriptors(pgid, expected_pids=pending_members | {row[0] for row in first},
+                    mapping_pids={row[0] for row in first if row[1] == 'mapping'}))
                 observer.flights[pgid]=flight
                 flight.start(time.monotonic())
                 if not flight.pending['ready'].wait(remaining()):
@@ -1474,16 +1500,25 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
                 if value.get('errors'):
                     partial = value.get('partial_measurement')
                     if partial is not None:
-                        measured(partial['files'],partial['processes'])
-                    raise OSError('native descriptor observation failed: '+repr(value['errors']))
-                measured(value['files'], value['processes'])
+                        measured(partial['files'],partial['processes'],partial.get('mapping_measurements', ()))
+                    diagnostic = value.get('observation_error')
+                    failure = OSError(None if diagnostic is None else diagnostic['errno'],
+                        'native descriptor observation failed: '+repr(value['errors']))
+                    failure.observation_error = diagnostic
+                    raise failure
+                measured(value['files'], value['processes'], value.get('mapping_measurements', ()))
                 second,raw_second=census()
                 holders=value.get('holders')
+                mapped_holders=value.get('mapped_holders')
+                if not isinstance(mapped_holders, list):
+                    raise OSError('native mapped reference holders unavailable')
+                measured_mapping_references.update((row[0], row[2], row[3]) for row in mapped_holders)
+                holders = [*holders, *mapped_holders] if isinstance(holders, list) else holders
                 if not isinstance(holders,list):
                     raise OSError('native reference holders unavailable')
                 if first != second or second != {tuple(row) for row in holders}:
                     raise DescriptorTopologyInvalidation('native reference coverage changed/unmeasured',
-                        diagnostic=dict(before=sorted(first), after=sorted(second), holders=holders),
+                        diagnostic=dict(before=sorted(first, key=repr), after=sorted(second, key=repr), holders=holders),
                         files=value['files'], processes=value['processes'])
                 break
             except DescriptorTopologyInvalidation as error:
@@ -1497,12 +1532,13 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
                 if len(pending_members) > 4096:
                     raise OSError('native pending census member bound exceeded')
                 observed_references.update((row[2],row[3]) for row in first | second)
+                observed_mapping_references.update((row[0],row[2],row[3]) for row in first | second if row[1] == 'mapping')
                 invalidations.append(dict(round=round_number, elapsed_seconds=time.monotonic()-began,
                                           reason=str(error), topology=error.diagnostic,
                                           pending_members=sorted(pending_members)))
                 # Partial validation and durable charging are separate from
                 # accepting a round. No invalidation advances success history.
-                measured(error.files, error.processes)
+                measured(error.files, error.processes, error.mapping_measurements)
                 for row in error.files:
                     key=_descriptor_key(row)
                     old=observed.get(key)
@@ -1528,6 +1564,8 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
         value['measurements'] = measurements
         value['unmeasured_transients'] = [list(key) for key in sorted(
             observed_references - {(row['dev'],row['ino']) for batch in measurements for row in batch['files']})]
+        if observed_mapping_references - measured_mapping_references:
+            raise OSError('disappeared native mapping has no backing allocation measurement')
         for process in value['processes']:
             if process[0] in process_pins and process_pins[process[0]] != process:
                 raise OSError('native process incarnation changed during topology retry')
@@ -1569,6 +1607,9 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
         if locked:
             with err.open('a') as stream:
                 stream.write(type(error).__name__+': '+str(error)+'\n')
+                diagnostic = getattr(error, 'observation_error', None)
+                if diagnostic is not None:
+                    stream.write('observation-error: '+json.dumps(diagnostic,sort_keys=True)+'\n')
                 if invalidations:
                     stream.write('completed-topology-invalidations: '+json.dumps(invalidations,sort_keys=True)+'\n')
         raise

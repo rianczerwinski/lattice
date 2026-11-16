@@ -146,7 +146,10 @@ class ObservationFlight:
                 slot['result'] = {'rss_bytes': None, 'cpu_seconds': None,
                     'free_bytes': None, 'wal_bytes': None,
                     'errors': {'observation': f'{type(error).__name__}: {error}'},
-                    'partial_measurement': getattr(error, 'partial_measurement', None)}
+                    'partial_measurement': getattr(error, 'partial_measurement', None),
+                    'observation_error': dict(error_type=type(error).__name__,
+                        message=str(error), errno=getattr(error, 'errno', None),
+                        context=getattr(error, 'observation_context', None))}
             finally:
                 ready.set()
 
@@ -233,6 +236,70 @@ class _VnodeFDInfo(ctypes.Structure):
     _fields_ = [('file', _FileInfo), ('vnode', _VnodeInfo)]
 
 
+# SDK sys/proc_info.h proc_regioninfo and proc_regionwithpathinfo. All consumed
+# offsets are checked before a query. Native fixture qualification is separate.
+class _RegionInfo(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        'protection', 'max_protection', 'inheritance', 'flags')]
+    _fields_ += [('offset', ctypes.c_uint64)]
+    _fields_ += [(name, ctypes.c_uint32) for name in (
+        'behavior', 'user_wired_count', 'user_tag', 'pages_resident',
+        'pages_shared_now_private', 'pages_swapped_out', 'pages_dirtied',
+        'ref_count', 'shadow_depth', 'share_mode', 'private_pages_resident',
+        'shared_pages_resident', 'obj_id', 'depth')]
+    _fields_ += [('address', ctypes.c_uint64), ('size', ctypes.c_uint64)]
+
+
+class _VnodePathInfo(ctypes.Structure):
+    _fields_ = [('vnode', _VnodeInfo), ('path', ctypes.c_char * 1024)]
+
+
+class _RegionPathInfo(ctypes.Structure):
+    _fields_ = [('region', _RegionInfo), ('vnodepath', _VnodePathInfo)]
+
+
+def _region_abi():
+    if (ctypes.sizeof(_RegionInfo), ctypes.sizeof(_RegionPathInfo),
+            _RegionInfo.address.offset, _RegionInfo.size.offset,
+            _RegionPathInfo.vnodepath.offset, ctypes.sizeof(_VnodeInfo),
+            _VnodeInfo.stat.offset) != (96, 1272, 80, 88, 96, 152, 0):
+        raise OSError('unsupported libproc region ABI')
+
+
+def _vnode_row(info):
+    row = {name: int(getattr(info, name)) for name in (
+        'dev', 'ino', 'mode', 'nlink', 'birthtime', 'birthtimensec',
+        'size', 'blocks', 'generation', 'mtime', 'mtimensec')}
+    row['dev'] = ctypes.c_int32(row['dev']).value
+    return row
+
+
+def _merge_unlinked(files, old, row):
+    """One backing allocation despite FD aliases or multiple VM regions."""
+    import stat
+    if old['mode'] != row['mode']:
+        raise OSError('native allocation mode changed')
+    if not stat.S_ISREG(row['mode']) or (old['nlink'] != 0 and row['nlink'] != 0):
+        return False
+    if row['nlink'] != 0:
+        raise OSError('native unlink state changed')
+    if (row['ino'] <= 0 or row['birthtime'] <= 0 or
+            not 0 <= row['birthtimensec'] < 1000000000 or
+            min(old['size'], row['size'], old['blocks'], row['blocks']) < 0):
+        raise OSError('native mapped allocation unavailable')
+    observed = dict(row, logical_bytes=max(old['size'], row['size']),
+                    allocated_bytes=max(old['blocks'], row['blocks']) * 512)
+    key = _descriptor_key(row)
+    previous = files.get(key)
+    if previous is not None:
+        observed['logical_bytes'] = max(previous['logical_bytes'], observed['logical_bytes'])
+        observed['allocated_bytes'] = max(previous['allocated_bytes'], observed['allocated_bytes'])
+    files[key] = observed
+    if len(files) > 8192:
+        raise OSError('native allocation aggregate bound exceeded')
+    return True
+
+
 class DarwinDescriptors:
     """Metadata only; fixed buffers, exact return sizes and no path reopening."""
     max_members = 4096
@@ -246,6 +313,9 @@ class DarwinDescriptors:
                 _VinfoStat.birthtime.offset, _VinfoStat.blocks.offset,
                 _VnodeFDInfo.vnode.offset) != (136, 8, 136, 176, 72, 96, 24):
             raise OSError('unsupported libproc descriptor ABI')
+        self.mapping_diagnostics = []
+        self.mapping_diagnostics_total = 0
+        self.mapping_diagnostics_bytes = 2  # Serialized empty list.
         self.lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
         self.lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
         self.lib.proc_listpids.restype = ctypes.c_int
@@ -253,6 +323,53 @@ class DarwinDescriptors:
         self.lib.proc_pidinfo.restype = ctypes.c_int
         self.lib.proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
         self.lib.proc_pidfdinfo.restype = ctypes.c_int
+
+    def mappings(self, pid, budget):
+        """Bounded backing-vnode walk; paths and region lengths are not charges.
+
+        Exact zero/EINVAL after a nonempty walk is only an enumeration-end
+        candidate. The caller still fences the process incarnation and the
+        two lsof censuses. No other failed/short query completes a walk.
+        """
+        import stat
+        _region_abi()
+        cursor = 0
+        for index in range(8192):
+            budget()
+            value = _RegionPathInfo()
+            ctypes.set_errno(0)
+            count = self.lib.proc_pidinfo(pid, 8, cursor, ctypes.byref(value), ctypes.sizeof(value))
+            error = ctypes.get_errno()
+            budget()
+            if count == 0 and error == 22 and index:
+                return
+            if count != ctypes.sizeof(value):
+                raise OSError(error, f'native mapped metadata unavailable/short: pid={pid}, address={cursor}, bytes={count}/{ctypes.sizeof(value)}')
+            region = value.region
+            end = region.address + region.size
+            if not region.size or region.address < cursor or end <= cursor or end >= 2**64:
+                raise OSError('native mapped region incomplete/nonprogressing')
+            if region.flags & 1:  # PROC_REGION_SUBMAP supplies no backing-vnode authority.
+                # Diagnostics are a sample, never an accounting admission gate.
+                # At most 16 records/4096 serialized bytes across all walks.
+                self.mapping_diagnostics_total += 1
+                if len(self.mapping_diagnostics) < 16:
+                    import json
+                    record = dict(pid=pid, address=int(region.address), size=int(region.size),
+                                  flags=int(region.flags), state='unmeasured-submap')
+                    added = len(json.dumps(record).encode('ascii')) + (2 if self.mapping_diagnostics else 0)
+                    if self.mapping_diagnostics_bytes + added <= 4096:
+                        self.mapping_diagnostics.append(record)
+                        self.mapping_diagnostics_bytes += added
+                cursor = end
+                continue
+            row = _vnode_row(value.vnodepath.vnode.stat)
+            # Anonymous/linked regions do not carry unlinked allocation. Every
+            # lsof txt/mem row must independently match measured holders below.
+            if stat.S_ISREG(row['mode']) and row['nlink'] == 0:
+                yield (int(region.address), int(region.size), int(region.offset)), row
+            cursor = end
+        raise OSError('native mapped region bound exceeded')
 
     def group(self, pgid):
         values = (ctypes.c_int * self.max_members)()
@@ -359,7 +476,7 @@ def _descriptor_key(row):
     return (row['dev'], row['ino'], row['birthtime'], row['birthtimensec'], row['generation'])
 
 
-def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=()):
+def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=(), mapping_pids=()):
     """A bounded sampled set, not an atomic kernel snapshot or a hard cap.
 
     Every PID/start, FD set and vnode identity is checked twice. An exit/reuse
@@ -384,10 +501,24 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
     if any(not query.exited(pid) for pid in set(expected_pids)-pids):
         raise OSError('native group departure without confirmed exit')
     processes, files, holders = [], {}, []
+    mapped_holders = set()
+    mapping_measurements = set()
+    def mapped(row):
+        # Historical attribution is independent of current holder coverage.
+        if _merge_unlinked(files, row, row):
+            mapping_measurements.add((tuple(before), _descriptor_key(row)))
+            if len(mapping_measurements) > 8192:
+                raise OSError('native mapping measurement bound exceeded')
+            return True
+        return False
+    mapped_first = {}
+    mapping_pids = set(mapping_pids)
+    if not mapping_pids <= pids:
+        raise OSError("mapped reference process absent from native group")
     before, first = None, {}
     def partial_files():
         partial = list(files.values())
-        for row in first.values():
+        for row in [*first.values(), *mapped_first.values()]:
             if stat.S_ISREG(row['mode']) and row['nlink'] == 0:
                 partial.append(dict(row, logical_bytes=row['size'],
                                     allocated_bytes=row['blocks'] * 512))
@@ -443,16 +574,25 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
             raise DescriptorTopologyInvalidation('native descriptor read pending full census',
                 diagnostic=diagnostic, files=partial_files(),
                 processes=[*processes, *([] if before is None else [before])]) from error
+        except OSError as error:
+            # Preserve the denied read's position; denial is never topology retry.
+            error.observation_context = dict(stage=stage, pid=pid, pgid=pgid,
+                process=before, census_members=sorted(pids))
+            raise
     try:
         for pid in sorted(pids):
             budget()
-            before, first = None, {}
+            before, first, mapped_first = None, {}, {}
             before = read('identity-before', query.process, pid, pgid)
             descriptors = read('fds-before', query.descriptors, pid)
             for fd, kind in descriptors.items():
                 budget()
                 if kind == 1:  # SDK PROX_FDTYPE_VNODE, not an executable whitelist.
                     first[fd] = read('vnode-before', query.vnode, pid, fd)
+            if pid in mapping_pids:
+                for slot, row in query.mappings(pid, budget):
+                    mapped_first[slot] = row
+                    mapped(row)
             after = read('fds-after', query.descriptors, pid)
             if after != descriptors:
                 # Keep all-FD sensitivity, including pipes/sockets. Retrying the
@@ -501,6 +641,28 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
                 holders.append([pid, fd, row['dev'], row['ino']])
                 if len(holders) > 8192:
                     raise OSError('native descriptor aggregate bound exceeded')
+            if pid in mapping_pids:
+                mapped_after = {}
+                for slot, row in query.mappings(pid, budget):
+                    mapped_after[slot] = row
+                    # Keep individually validated lower bounds even if a later
+                    # region/query invalidates the complete coverage claim.
+                    if mapped(row):
+                        mapped_holders.add((pid, 'mapping', row['dev'], row['ino']))
+                if mapped_after.keys() != mapped_first.keys():
+                    raise DescriptorTopologyInvalidation('native mapped region set changed',
+                        diagnostic=dict(pid=pid, process=before, census_members=sorted(pids)),
+                        files=partial_files(), processes=[*processes, before])
+                for slot, old in mapped_first.items():
+                    row = mapped_after[slot]
+                    if _descriptor_key(old) != _descriptor_key(row):
+                        raise DescriptorTopologyInvalidation('native mapped backing identity changed',
+                            diagnostic=dict(pid=pid, process=before, census_members=sorted(pids),
+                                region=list(slot), before=list(_descriptor_key(old)), after=list(_descriptor_key(row))),
+                            files=partial_files(), processes=[*processes, before])
+                    _merge_unlinked(files, old, row)
+                if len(mapped_holders) > 8192:
+                    raise OSError('native mapping holder aggregate bound exceeded')
             if read('identity-after', query.process, pid, pgid) != before:
                 raise OSError('native process incarnation changed')
             processes.append(before)
@@ -512,13 +674,24 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=())
                 diagnostic=dict(before=sorted(pids), after=sorted(observed), census_members=sorted(pids | observed)),
                 files=list(files.values()), processes=processes)
         budget()
-        return {'state': 'observed-open-unlinked', 'pgid': pgid, 'coverage': 'numeric-fds-only',
+        return {'state': 'observed-open-unlinked', 'pgid': pgid, 'coverage': 'numeric-fds-and-selected-mappings',
+                'mapping_measurements': [dict(process=list(pin), allocation=list(key))
+                    for pin, key in sorted(mapping_measurements)],
+                'mapping_diagnostics': list(getattr(query, 'mapping_diagnostics', ())),
+                'mapping_diagnostics_total': getattr(query, 'mapping_diagnostics_total', 0),
+                'mapping_diagnostics_omitted': (getattr(query, 'mapping_diagnostics_total', 0)
+                    - len(getattr(query, 'mapping_diagnostics', ()))),
+                'mapped_holders': [list(row) for row in sorted(mapped_holders)],
                 'holders': holders, 'processes': processes, 'files': list(files.values()),
                 'started_monotonic': began, 'finished_monotonic': clock(),
                 'basis': 'reported st_blocks * 512, separate logical bytes; not APFS exclusive'}
 
     except Exception as error:
-        error.partial_measurement = dict(files=partial_files(),
+        attribution = [dict(process=list(pin), allocation=list(key))
+            for pin, key in sorted(mapping_measurements)]
+        if isinstance(error, DescriptorTopologyInvalidation):
+            error.mapping_measurements = attribution
+        error.partial_measurement = dict(files=partial_files(), mapping_measurements=attribution,
             processes=[*processes, *([] if before is None or before in processes else [before])])
         raise
 
@@ -540,8 +713,8 @@ def descriptor_allocations(evidence, pgid, *, now=None):
 def unlinked_references(raw):
     """Keep lsof's broader coverage: unsupported reference classes refuse.
 
-    Darwin lsof includes fileports and region/text references. Only numeric
-    regular zero-link descriptors can be measured by the vnode FD adapter.
+    Darwin lsof includes fileports and region/text references. Numeric FDs and txt/mem
+    regular zero-link mappings require measured backing-vnode metadata.
     Device D is hexadecimal per lsof's field contract; it is not a byte count.
     """
     if len(raw) > 1024**2:
@@ -555,8 +728,9 @@ def unlinked_references(raw):
         if row is None:
             return
         if (set(row) != {'f','t','D','i','k'} or not row['f'].isascii()
-                or not row['f'].isdecimal() or row['t'] != 'REG' or row['k'] != '0'):
-            raise OSError('unsupported/unmeasured native retained reference')
+                or not (row['f'].isdecimal() or row['f'] in ('txt', 'mem'))
+                or row['t'] != 'REG' or row['k'] != '0'):
+            raise OSError(f'unsupported/unmeasured native retained reference: pid={pid}, row={row!r}')
         try:
             dev = int(row['D'],16)
             ino = int(row['i'])
@@ -564,7 +738,8 @@ def unlinked_references(raw):
             raise OSError('native reference identity unavailable') from error
         if not 0 <= dev < 2**32 or ino <= 0:
             raise OSError('native reference identity invalid')
-        result.add((pid,int(row['f']),ctypes.c_int32(dev).value,ino))
+        reference = int(row['f']) if row['f'].isdecimal() else 'mapping'
+        result.add((pid,reference,ctypes.c_int32(dev).value,ino))
         if len(result) > 8192:
             raise OSError('native reference census exceeds entry bound')
     for line in lines:
@@ -602,6 +777,7 @@ class DescriptorTopologyInvalidation(Exception):
         self.diagnostic = diagnostic
         self.files = files
         self.processes = processes
+        self.mapping_measurements = []
 
 
 class DescriptorReadUnavailable(OSError):
