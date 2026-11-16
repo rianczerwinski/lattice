@@ -96,7 +96,7 @@ def _input_identity(source):
     return [[p.stat().st_dev, p.stat().st_ino] for p in (source, source / 'lattice.sqlite3')]
 
 
-def _atomic(path, value, *, durable=True, observe=True):
+def _atomic(path, value, *, durable=True, observe=True, startup_output=None):
     from .finalization_tail import current as current_tail
     tail = current_tail()
     if tail is not None:
@@ -118,10 +118,14 @@ def _atomic(path, value, *, durable=True, observe=True):
         output.flush()
         if durable:
             sync_file(output.fileno())
+        if startup_output is not None:
+            startup_output(temporary)
     if observer is not None:
         observer.settle(temporary)
         observer.replace(path)
     os.replace(temporary, path)
+    if startup_output is not None:
+        startup_output(path)
     if durable:
         sync_directory(path.parent)
     if observer is not None:
@@ -270,6 +274,37 @@ def _observe_filesystem(source, home):
         result['wal_bytes'] = None
         result['errors']['wal'] = str(error)
     return result
+
+
+class _BaselineProgress:
+    """Bounded publication between committed pages; never enters a sampler."""
+    def __init__(self, home, state, started, filesystem):
+        self.home, self.state, self.started = home, state, started
+        self.filesystem = filesystem
+        self.last_stage = None
+        self.last_published = None
+
+    def __call__(self, checkpoint, startup_output):
+        now = time.monotonic()
+        stage = checkpoint['stage']
+        if (stage == self.last_stage and self.last_published is not None
+                and now-self.last_published < 0.5):
+            return
+        observed, measured = self.filesystem()
+        startup = checkpoint.get('startup_allocation')
+        progress = dict(checkpoint, attempt_id=self.state['attempt_id'],
+            published_epoch=time.time(),
+            filesystem=dict(observed, age_seconds=now-measured) if observed is not None else None,
+            startup_allocation=dict(startup, age_seconds=now-startup['sampled_monotonic']) if startup else None,
+            process_resources={'rss_bytes': None, 'cpu_seconds': None, 'age_seconds': None,
+                'reason': 'process observation starts after baseline; not sampled here'},
+            throughput=None, throughput_basis='work counters include replay and legacy prior work is unknown')
+        self.state.update(baseline_progress=progress, elapsed_seconds=now-self.started, updated_at=stamp())
+        # Startup outputs are queued as metadata, then charged by the ledger
+        # after this callback. No observer/sample/SQL can reenter publication.
+        _atomic(self.home/'status.json', self.state,
+            durable=stage != self.last_stage, observe=False, startup_output=startup_output)
+        self.last_stage, self.last_published = stage, now
 
 
 class BackupWorker:
@@ -667,8 +702,23 @@ class BackupWorker:
             else:
                 result['independent_validation'] = dict(validation, state='interrupted',
                     observation='last validation checkpoint was running; no completed conclusion established')
+        baseline = result.get('baseline_progress')
+        if baseline is not None:
+            active = (supervisor_alive and (ownership_held or _owns_lease)
+                and result['state'] == 'active' and result.get('phase') == 'allocation-baseline'
+                and baseline.get('attempt_id') == result.get('attempt_id'))
+            age = time.time()-baseline['checkpoint_epoch']
+            publication_age = time.time()-baseline['published_epoch']
+            result['baseline_progress'] = dict(baseline, owner_active=active, stale=not active,
+                status='owner-active; last committed checkpoint' if active else 'stale; owner or baseline phase no longer active',
+                checkpoint_age_seconds=age if age >= 0 else None,
+                publication_age_seconds=publication_age if publication_age >= 0 else None,
+                age_basis='wall observation; clock changes may invalidate ages; resource ages are at publication')
         if capture is not None:
             result['latest_durable_checkpoint'] = capture['latest_durable_checkpoint']
+        elif baseline is not None:
+            result['latest_durable_checkpoint'] = {
+                key: baseline[key] for key in ('execution', 'sequence', 'checkpoint_at', 'stage', 'cursor')}
         result['progress'] = {'complete': capture['completed_files'] if capture else None,
             'active': capture['active'] if capture else result.get('phase'),
             'remaining': capture['remaining_files'] if capture else None,
@@ -1027,6 +1077,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
         _check_binding(request)
         if repository_lease is not None:
             from .backup_allocation import observed_operation
+            baseline_filesystem = [None, None]
+            baseline_progress = _BaselineProgress(home, state, started, lambda: tuple(baseline_filesystem))
             def accounting_check():
                 # Entry must remain cancellable before any payload writer. Once
                 # entered, the child loop owns cancellation; mandatory accounting
@@ -1036,6 +1088,7 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
                 if time.monotonic()-started >= limits.wall_seconds:
                     raise SnapshotResourceRefusal('supervisor wall-time budget exceeded during allocation accounting')
                 observed = _observe_filesystem(Path(request['source']),home)
+                baseline_filesystem[:] = [observed, time.monotonic()]
                 observed['rss_bytes'] = None
                 # Enforce global pressure independently of baseline size and
                 # child RSS, including before enabling any payload writer.
@@ -1055,7 +1108,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
                 execution='capture-'+request['job_id'],resources=resources,outputs=(home,),
                 min_free_bytes=capture_limits.min_free_bytes,
                 growth_bytes=limits.max_volume_growth_bytes,check=accounting_check,
-                native_takeover=launch.get('native_takeover'), attempt_id=attempt_id))
+                native_takeover=launch.get('native_takeover'), attempt_id=attempt_id,
+                baseline_progress=baseline_progress))
             if managed_operation_fd is not None:
                 from .launchd_backup import cover_controls
                 cover_controls(allocation, attempt)

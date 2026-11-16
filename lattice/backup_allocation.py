@@ -16,6 +16,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import time
+from time import time as wall_time
 import subprocess
 import uuid
 import shutil
@@ -24,6 +25,7 @@ import threading
 from functools import wraps
 
 from .backup_attribution import CONTRACT, DOMAINS, owned_growth
+from .canonical import stamp
 from .snapshot_index import SnapshotResourceRefusal
 
 _ACTIVE = ContextVar('backup_allocation', default=None)
@@ -88,6 +90,11 @@ class AllocationLedger:
         self.last_tick = 0.0
         self.busy = False
         self.last = None
+        self.startup_observation = None
+        self._startup_outputs = []
+        # Fences restart on reopen. Persisted visibility never authorizes
+        # skipping validation after an interruption or ownership reacquisition.
+        self._baseline_fence_cursor = None
         self.pending = []
         self.pending_anonymous = {}
         self.lease.validate(self.repository)
@@ -424,45 +431,121 @@ class AllocationLedger:
         self.db.commit()
         if growth_bytes is not None and growth > growth_bytes:
             raise SnapshotResourceRefusal('startup owned allocation growth budget exceeded')
+        self.startup_observation = {'owned_growth_bytes': growth,
+            'sampled_monotonic': time.monotonic(), 'sampled_at': stamp(),
+            'basis': 'startup controls and volatile outputs; not a complete allocation sample'}
         return growth
 
-    @ledger_serialized
-    def inventory_step(self, seconds=0.25):
-        self.lease.validate(self.repository)
-        if self.get('phase') == 'sealed':
-            return True
+    def inventory_step(self, seconds=0.25, *, progress=None):
+        """Publish only committed bounded work, outside ledger SQL/locks.
+
+        The optional callback must not sample the ledger. Its failures propagate
+        before any payload writer is enabled; existing no-argument checks and
+        callers without a progress callback retain their contract.
+        """
         deadline = time.monotonic()+seconds
         while time.monotonic() < deadline:
-            row = self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE scanned=0 LIMIT 1').fetchone()
-            if row is None:
-                # Hash in independently checkpointed bounded pages. A parent
-                # loss cannot force a complete million-row digest replay.
-                cursor=self.get('hash_cursor') or ''
-                chain=self.get('hash_chain') or hashlib.sha256(self.get('config').encode()).hexdigest()
-                rows=self.db.execute('SELECT path,domain,dev,ino,birth,base FROM files WHERE path>? ORDER BY path LIMIT 256',(cursor,)).fetchall()
-                for item in rows:
-                    self.check()
-                    chain=hashlib.sha256(bytes.fromhex(chain)+json.dumps(item,separators=(',',':')).encode()+b'\n').hexdigest()
-                    cursor=item[0]
-                self.put('hash_cursor',cursor);self.put('hash_chain',chain)
-                self.db.commit()
-                if rows:
-                    continue
-                # Recheck all enumerated directory fences before enabling any
-                # writer. The operation lease is held across every page.
-                for name,dev,ino,mtime,ctime in self.db.execute('SELECT path,dev,ino,mtime,ctime FROM dirs'):
-                    self.check()
-                    if any(Path(name).is_relative_to(p) for p in self.volatile_roots):
-                        continue
-                    if signature(self.safe(name).stat()) != (dev,ino,mtime,ctime):
-                        raise OSError('pre-write baseline fence changed; preserve incomplete inventory')
-                self.baseline=chain
-                self.put('baseline',self.baseline);self.put('phase','sealed')
-                self.db.commit()
+            done, checkpoint = self._inventory_checkpoint(deadline)
+            if progress is not None:
+                progress(checkpoint)
+            if done:
                 return True
-            self._page(row,baseline=True,deadline=deadline)
-            self.db.commit()
         return False
+
+    def _baseline_checkpoint(self, stage, cursor, **work):
+        # O(1) additive state, with no census/backfill on legacy partial ledgers.
+        # These count work since tracking began, never total inventory coverage.
+        previous = json.loads(self.get('baseline-progress') or '{}')
+        counts = dict(previous.get('work_since_tracking', {}))
+        for key, value in work.items():
+            counts[key] = counts.get(key, 0) + value
+        checkpoint = {'execution': self.execution, 'sequence': previous.get('sequence', 0)+1,
+            'checkpoint_at': stamp(), 'checkpoint_epoch': wall_time(), 'stage': stage, 'cursor': cursor,
+            'work_since_tracking': counts,
+            'work_basis': 'committed work since first progress checkpoint; repeats included; legacy prior work unknown',
+            'total_entries': None, 'remaining_entries': None, 'eta_seconds': None,
+            'unknown_reason': 'no complete population census during baseline construction',
+            'allocation_sample_complete': False}
+        self.put('baseline-progress', json.dumps(checkpoint, sort_keys=True))
+        self.db.commit()
+        # startup_check has its own measurement boundary and age; it is not
+        # baseline coverage and cannot satisfy owned_growth's sample contract.
+        return dict(checkpoint, startup_allocation=self.startup_observation,
+            spool_resources=self.resources.metrics() if self.resources is not None else None)
+
+    def note_startup_output(self, path):
+        """Queue metadata of a public status inode before atomic replacement.
+
+        Called outside ledger SQL; no sampling, traversal or SQL is permitted
+        here. Both temporary and published names are in the volatile job scope.
+        """
+        path = Path(path)
+        if not any(path.is_relative_to(root) for root in self.volatile_roots):
+            raise OSError('baseline publication outside volatile outputs')
+        if len(self._startup_outputs) >= 2:
+            raise OSError('baseline publication metadata batch exceeded')
+        self._startup_outputs.append((path, path.lstat()))
+
+    @ledger_serialized
+    def charge_startup_outputs(self):
+        # Drain after the publication callback returns, including on failure.
+        # Saved inode metadata retains the temporary's charge after rename.
+        for path, info in self._startup_outputs:
+            self._record(path, self.domain(path), info=info)
+        self.db.commit()
+        self._startup_outputs.clear()
+
+    @ledger_serialized
+    def _inventory_checkpoint(self, deadline):
+        self.lease.validate(self.repository)
+        self.check()
+        if self.get('phase') == 'sealed':
+            return True, self._baseline_checkpoint('sealed', {'baseline': self.baseline})
+        row = self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE scanned=0 LIMIT 1').fetchone()
+        if row is not None:
+            visited = 0
+            def visit():
+                nonlocal visited
+                visited += 1
+            self._page(row, baseline=True, deadline=deadline, visit=visit)
+            offset, skipped, scanned = self.db.execute(
+                'SELECT offset,skipped,scanned FROM dirs WHERE path=?', (row[0],)).fetchone()
+            return False, self._baseline_checkpoint('inventory',
+                {'path': row[0], 'offset': offset, 'skipped': skipped, 'directory_complete': bool(scanned)},
+                inventory_pages=1, inventory_entry_visits=visited)
+        if self._baseline_fence_cursor is None:
+            # Preserve the existing ordered hash, cursor and legacy baseline.
+            cursor = self.get('hash_cursor') or ''
+            chain = self.get('hash_chain') or hashlib.sha256(self.get('config').encode()).hexdigest()
+            rows = self.db.execute('SELECT path,domain,dev,ino,birth,base FROM files WHERE path>? ORDER BY path LIMIT 256', (cursor,)).fetchall()
+            for item in rows:
+                self.check()
+                chain = hashlib.sha256(bytes.fromhex(chain)+json.dumps(item,separators=(',',':')).encode()+b'\n').hexdigest()
+                cursor = item[0]
+            self.put('hash_cursor', cursor)
+            self.put('hash_chain', chain)
+            if not rows:
+                self._baseline_fence_cursor = ''
+            return False, self._baseline_checkpoint('hash', {'path': cursor}, hash_rows=len(rows))
+        # Page the final check without a live SQL cursor across publication.
+        # Repository EX remains held. Reopen restarts this entire fence pass.
+        rows = self.db.execute('SELECT path,dev,ino,mtime,ctime FROM dirs WHERE path>? ORDER BY path LIMIT 256',
+            (self._baseline_fence_cursor,)).fetchall()
+        checked = 0
+        for name, dev, ino, mtime, ctime in rows:
+            self.check()
+            if not any(Path(name).is_relative_to(p) for p in self.volatile_roots):
+                if signature(self.safe(name).stat()) != (dev,ino,mtime,ctime):
+                    raise OSError('pre-write baseline fence changed; preserve incomplete inventory')
+                checked += 1
+        if rows:
+            self._baseline_fence_cursor = rows[-1][0]
+            return False, self._baseline_checkpoint('fence', {'path': self._baseline_fence_cursor},
+                fence_rows=len(rows), fence_directories_checked=checked)
+        self.baseline = self.get('hash_chain')
+        self.put('baseline', self.baseline)
+        self.put('phase', 'sealed')
+        return True, self._baseline_checkpoint('sealed', {'baseline': self.baseline})
 
     def _queue(self, event):
         # At most one finite writer batch is uncheckpointed. Time-based ticks
@@ -1633,7 +1716,7 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
 def observed_operation(repository, control, lease, *, execution, resources,
                        outputs=(), min_free_bytes=0, growth_bytes=None, check=lambda: None,
                        native_takeover=None, attempt_id=None, native_guardian=None,
-                       control_writers=()):
+                       control_writers=(), baseline_progress=None):
     """Fence the pre-write baseline and observe the entire ordinary operation.
 
     Only repository/control and declared operator outputs are owned. The source
@@ -1660,11 +1743,16 @@ def observed_operation(repository, control, lease, *, execution, resources,
                 raise SnapshotResourceRefusal('allocation baseline operating reserve breached')
     ledger = AllocationLedger(home, roots=roots, excluded=(home,), execution=execution,
         lease=lease, repository=repository, check=bounded_check, volatile_roots=outputs)
+    def publish_baseline(checkpoint):
+        try:
+            baseline_progress(checkpoint, ledger.note_startup_output)
+        finally:
+            ledger.charge_startup_outputs()
     try:
         ledger.bind_resources(resources)
         with resources.activate():
             ledger.startup_check(growth_bytes)
-            while not ledger.inventory_step():
+            while not ledger.inventory_step(progress=publish_baseline if baseline_progress is not None else None):
                 ledger.startup_check(growth_bytes)
                 resources.poll(force=True)
             ledger.startup_check(growth_bytes)
