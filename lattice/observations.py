@@ -108,7 +108,13 @@ def normalize(message: dict) -> list[dict]:
         item = message.get('item', {})
         if isinstance(item, dict):
             item_kind = item.get('type')
-            if item_kind == 'agent_message':
+            if (kind == 'item.completed' and item_kind == 'error'
+                    and set(message) == {'type', 'item'}
+                    and set(item) == {'id', 'type', 'message'}
+                    and all(isinstance(item.get(key), str) and item[key].strip()
+                            for key in ('id', 'message'))):
+                records.append({'kind': 'failure', 'detail': message})
+            elif item_kind == 'agent_message':
                 records.append({'kind': 'message', 'role': 'assistant', 'text': item.get('text'), 'partial': kind != 'item.completed'})
             elif item_kind in ('command_execution', 'file_change', 'mcp_tool_call', 'web_search'):
                 record={'kind': 'tool-result' if kind == 'item.completed' else 'tool-request', 'id': item.get('id'), 'name': item_kind, 'detail': item}

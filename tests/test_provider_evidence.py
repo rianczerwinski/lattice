@@ -863,6 +863,52 @@ def test_review_recognized_lifecycle_does_not_invent_effects(lattice_env, tmp_pa
 
 
 @pytest.mark.regression
+@pytest.mark.parametrize('variant', ['diagnostic', 'unknown', 'missing', 'nonstring', 'blank', 'extra-item', 'extra-envelope', 'failed-action'])
+def test_codex_error_diagnostic_preserves_real_action_uncertainty(lattice_env, tmp_path, variant):
+    from lattice.observations import normalize
+
+    identity, attempt, _, _ = prepared(lattice_env, tmp_path, mutating=True)
+    message = {'type': 'item.completed', 'item': {
+        'id': 'item_46', 'type': 'error',
+        'message': 'Falling back from WebSockets to HTTPS transport. stream disconnected before completion: failed to lookup address information: nodename nor servname provided, or not known',
+    }}
+    if variant == 'unknown':
+        message['item']['type'] = 'unknown-future-effect'
+    elif variant == 'missing':
+        del message['item']['message']
+    elif variant == 'nonstring':
+        message['item']['message'] = {'command': 'write'}
+    elif variant == 'blank':
+        message['item']['message'] = ' '
+    elif variant == 'extra-item':
+        message['item']['command'] = 'write'
+    elif variant == 'extra-envelope':
+        message['action'] = {'command': 'write'}
+    messages = []
+    if variant == 'failed-action':
+        messages.extend([
+            {'type': 'item.started', 'item': {'id': 'item_46', 'type': 'command_execution', 'command': 'write', 'status': 'in_progress'}},
+            {'type': 'item.completed', 'item': {'id': 'item_46', 'type': 'command_execution', 'command': 'write', 'status': 'failed', 'exit_code': 1}},
+        ])
+    messages.append(message)
+    raw = b''.join(json.dumps(item).encode() + b'\n' for item in messages)
+    observations = ObservationStore(lattice_env['store'])
+    observations.append(attempt, 'stdout', raw)
+    lattice_env['store'].finish_attempt(attempt, state=AttemptState.interrupted, failure_kind='operator_interruption')
+    preview = ConversationService(lattice_env['store']).preview(identity)
+    effects = preview['history']['uncertain_effects']
+    assert observations.bytes(attempt, 'stdout') == raw
+    assert len(effects) == int(variant != 'diagnostic')
+    assert any(item['code'] == 'uncertain_mutating_effect' for item in preview['blockers']) == (variant != 'diagnostic')
+    if variant in ('diagnostic', 'failed-action'):
+        assert normalize(message) == [{'kind': 'failure', 'detail': message}]
+    else:
+        assert normalize(message) == []
+    if variant == 'failed-action':
+        assert effects[0]['request']['name'] == 'command_execution'
+
+
+@pytest.mark.regression
 def test_review_history_queries_run_outside_writer_exclusion(lattice_env, tmp_path, monkeypatch):
     _, attempt, _, _ = prepared(lattice_env, tmp_path, sidecar=True)
     store = lattice_env['store']; observations = ObservationStore(store)
