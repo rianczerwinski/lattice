@@ -6,7 +6,7 @@ membership and explicit mutable writers; unchanged retained files are not walked
 The native backend is append-only Restic (no prune/unlock/repair). Existing
 native objects are immutable; in-place application writers must register.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import json
@@ -1716,7 +1716,7 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
 def observed_operation(repository, control, lease, *, execution, resources,
                        outputs=(), min_free_bytes=0, growth_bytes=None, check=lambda: None,
                        native_takeover=None, attempt_id=None, native_guardian=None,
-                       control_writers=(), baseline_progress=None):
+                       control_writers=(), baseline_progress=None, writer_coverage=False):
     """Fence the pre-write baseline and observe the entire ordinary operation.
 
     Only repository/control and declared operator outputs are owned. The source
@@ -1762,16 +1762,28 @@ def observed_operation(repository, control, lease, *, execution, resources,
                 ledger.reconcile_native(native_takeover,attempt_id=attempt_id)
             if native_guardian is not None:
                 ledger.bind_native_guardian(native_guardian)
-            ledger.put('writers_active','yes');ledger.db.commit()
-            with ledger.activate():
-                # Operator logs/status may grow in place, without directory
-                # membership changing. Explicit output roots are small controls.
-                for path in map(Path, outputs):
-                    ledger.watch(path, tree=True)
-                for path in map(Path, control_writers):
-                    ledger.watch(path)
-                ledger.tick(force=True)
-                yield ledger
-                ledger.tick(force=True)
+            coverage = nullcontext()
+            if writer_coverage:
+                from .allocation_coverage import observed_writers
+                coverage = observed_writers(repository, control, lease,
+                    execution=execution, attempt_id=attempt_id, outputs=outputs,
+                    resources=resources, observer=ledger, check=bounded_check)
+            with coverage:
+                if writer_coverage:
+                    # Coverage startup allocates after baseline sealing. Charge
+                    # it and enforce the original growth bound before payload.
+                    ledger.tick(force=True)
+                    ledger.startup_check(growth_bytes)
+                ledger.put('writers_active','yes');ledger.db.commit()
+                with ledger.activate():
+                    # Operator logs/status may grow in place, without directory
+                    # membership changing. Explicit output roots are small controls.
+                    for path in map(Path, outputs):
+                        ledger.watch(path, tree=True)
+                    for path in map(Path, control_writers):
+                        ledger.watch(path)
+                    ledger.tick(force=True)
+                    yield ledger
+                    ledger.tick(force=True)
     finally:
         ledger.close()
