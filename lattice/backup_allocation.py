@@ -1602,6 +1602,9 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
         return value
     except BaseException as error:
         # A failed census cannot mutate any successful identity snapshot.
+        # Carry bounded completed rounds to the caller's immutable failure
+        # record: subsequent cleanup legitimately reuses raw telemetry slots.
+        error.topology_invalidations = list(invalidations)
         # Write only while holding the diagnostic lock; contention must not
         # append errors into a different observer's active raw census.
         if locked:

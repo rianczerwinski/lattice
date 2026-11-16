@@ -501,6 +501,7 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=(),
     if any(not query.exited(pid) for pid in set(expected_pids)-pids):
         raise OSError('native group departure without confirmed exit')
     processes, files, holders = [], {}, []
+    departures = {}
     mapped_holders = set()
     mapping_measurements = set()
     def mapped(row):
@@ -537,15 +538,14 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=(),
                 confirmation_stage='group-census', exit_confirmed=None)
             if error.errno not in (3, 9):
                 raise
-            if pid not in observed:
+            if pid not in observed or error.errno == 3:
                 diagnostic['confirmation_stage'] = 'existence-probe'
                 diagnostic['exit_confirmed'] = query.exited(pid)
-                if not diagnostic['exit_confirmed']:
+                budget()
+                if pid not in observed and not diagnostic['exit_confirmed']:
                     raise OSError('native group departure without confirmed exit') from error
-            elif error.errno == 3:
-                # Exact zero/ESRCH can precede group-census removal. It proves
-                # neither exit nor coverage. Carry this member into a full round.
-                diagnostic['confirmation_stage'] = 'enumerated-esrch-pending'
+                if not diagnostic['exit_confirmed']:
+                    diagnostic['confirmation_stage'] = 'enumerated-esrch-pending'
             elif call == query.vnode and before is not None:
                 # Numeric presence does not establish descriptor continuity.
                 # Record the kind and pin the incarnation, then invalidate the
@@ -583,7 +583,16 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=(),
         for pid in sorted(pids):
             budget()
             before, first, mapped_first = None, {}, {}
-            before = read('identity-before', query.process, pid, pgid)
+            try:
+                before = read('identity-before', query.process, pid, pgid)
+            except DescriptorTopologyInvalidation as error:
+                # Only exact identity ESRCH plus independent absence can skip a
+                # stale enumerated member. Later-stage failures still invalidate
+                # the whole round, retaining every measured lower bound.
+                if error.diagnostic.get('errno') != 3 or error.diagnostic.get('exit_confirmed') is not True:
+                    raise
+                departures[pid] = error.diagnostic
+                continue
             descriptors = read('fds-before', query.descriptors, pid)
             for fd, kind in descriptors.items():
                 budget()
@@ -667,7 +676,14 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=(),
                 raise OSError('native process incarnation changed')
             processes.append(before)
         observed = query.group(pgid)
-        if observed != pids:
+        budget()
+        for departed in departures:
+            if not query.exited(departed):
+                raise OSError('native confirmed departure contradicted at final census')
+            budget()
+        # A stale final enumeration is harmless only for independently absent
+        # members. A live reused PID, escape or uncertain probe still refuses.
+        if observed - departures.keys() != pids - departures.keys():
             if any(not query.exited(pid) for pid in pids-observed):
                 raise OSError('native group departure without confirmed exit')
             raise DescriptorTopologyInvalidation('native group membership changed',
@@ -683,6 +699,7 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=(),
                     - len(getattr(query, 'mapping_diagnostics', ()))),
                 'mapped_holders': [list(row) for row in sorted(mapped_holders)],
                 'holders': holders, 'processes': processes, 'files': list(files.values()),
+                'confirmed_departures': list(departures.values()),
                 'started_monotonic': began, 'finished_monotonic': clock(),
                 'basis': 'reported st_blocks * 512, separate logical bytes; not APFS exclusive'}
 
