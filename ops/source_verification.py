@@ -1,0 +1,187 @@
+"""Interruption-safe pytest outcomes for the ordinary installer assurance gate.
+
+This is a local cache, not a release attestation. Every invocation recollects
+the full suite. Only completed setup/call/teardown outcomes under the same
+source/environment binding may be deselected; failures are always retried.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import time
+import uuid
+
+import pytest
+
+CHECKPOINT_ENV = "LATTICE_SOURCE_CHECKPOINT"
+
+
+def _json(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _atomic(path: Path, value: object) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    with temporary.open("xb") as handle:
+        handle.write(_json(value) + b"\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(path)
+
+
+def verification_binding(root: Path, release_inputs: tuple[str, ...]) -> dict:
+    # Callers first require clean release inputs. Tree entries bind their bytes
+    # without invalidating assurance for a commit to an unrelated journal.
+    entries = subprocess.check_output(
+        ["git", "ls-files", "-s", "-z", "--", *release_inputs], cwd=root,
+    )
+    environment = {key: value for key, value in os.environ.items()
+                   if key.startswith(("PYTEST_", "LATTICE_", "UV_"))
+                   or key in {"PATH", "PYTHONPATH", "LANG", "LC_ALL", "TZ"}}
+    environment.pop(CHECKPOINT_ENV, None)
+    return {
+        "contract": "LatticeSourceCheckCache/1",
+        "source": hashlib.sha256(entries).hexdigest(),
+        "python": [str(Path(sys.executable).resolve()), sys.version, platform.platform()],
+        "packages": sorted({(d.metadata["Name"], d.version) for d in importlib.metadata.distributions()}),
+        # Never retain credential-bearing environment values in a receipt.
+        "environment": hashlib.sha256(_json(environment)).hexdigest(),
+    }
+
+
+def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str, ...] = ()) -> Path:
+    binding = dict(binding, pytest_arguments=list(arguments))
+    identity = hashlib.sha256(_json(binding)).hexdigest()
+    home = root / ".pytest_cache" / "lattice-source" / identity
+    home.mkdir(parents=True, exist_ok=True)
+    binding_path = home / "binding.json"
+    if binding_path.exists():
+        if json.loads(binding_path.read_bytes()) != json.loads(_json(binding)):
+            raise RuntimeError("source verification cache binding differs")
+    else:
+        _atomic(binding_path, binding)
+    environment = dict(os.environ, **{
+        CHECKPOINT_ENV: str(home),
+        "PYTHONPYCACHEPREFIX": str(home / "bytecode"),
+    })
+    command = [str(python), "-m", "pytest", "-q", "-p", "ops.source_verification", *arguments]
+    result = subprocess.run(command, cwd=root, env=environment, check=False)
+    if result.returncode:
+        raise RuntimeError(f"source pytest gate failed ({result.returncode}); retained outcomes: {home}")
+    summary = json.loads((home / "summary.json").read_bytes())
+    roster = json.loads((home / "collection.json").read_bytes())
+    completed = _completed(home)
+    if (summary["state"] != "passed" or not roster or set(roster) - completed.keys()
+            or summary["collected"] != len(roster)):
+        raise RuntimeError(f"incomplete source verification coverage: {home}")
+    return home
+
+
+def _completed(home: Path) -> dict[str, dict]:
+    completed = {}
+    for path in sorted(home.glob("attempt-*.jsonl")):
+        with path.open("rb") as handle:
+            for line in handle:
+                # Only a final torn append may be absent. It grants no reuse.
+                if not line.endswith(b"\n"):
+                    break
+                record = json.loads(line)
+                phases = record["phases"]
+                if record["nodeid"] in completed or not _terminal(phases):
+                    continue
+                completed[record["nodeid"]] = record
+    return completed
+
+
+def _terminal(phases: list[dict]) -> bool:
+    if any(p["outcome"] not in {"passed", "skipped"} for p in phases):
+        return False
+    if [p["when"] for p in phases] == ["setup", "call", "teardown"]:
+        return phases[0]["outcome"] == phases[-1]["outcome"] == "passed"
+    return ([p["when"] for p in phases] == ["setup", "teardown"]
+            and phases[0]["outcome"] == "skipped" and phases[-1]["outcome"] == "passed")
+
+
+def pytest_configure(config):
+    selected = os.environ.get(CHECKPOINT_ENV)
+    if selected:
+        config.pluginmanager.register(_CheckpointPlugin(Path(selected)), "lattice-source-checkpoint")
+
+
+class _CheckpointPlugin:
+    def __init__(self, home: Path):
+        self.home = home
+        self.lock = (home / "lock").open("a+b")
+        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.completed = _completed(home)
+        self.reports: dict[str, list[dict]] = {}
+        self.roster: list[str] = []
+        self.roster_set: set[str] = set()
+        self.active: str | None = None
+        self.reused = 0
+        self.started = time.monotonic()
+        self.journal = (home / f"attempt-{uuid.uuid4().hex}.jsonl").open("xb")
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, config, items):
+        self.roster = [item.nodeid for item in items]
+        self.roster_set = set(self.roster)
+        path = self.home / "collection.json"
+        if path.exists() and json.loads(path.read_bytes()) != self.roster:
+            raise pytest.UsageError("source verification collection changed under the same binding")
+        _atomic(path, self.roster)
+        selected, reused = [], []
+        for item in items:
+            (reused if item.nodeid in self.completed else selected).append(item)
+        self.reused = len(reused)
+        items[:] = selected
+        config.hook.pytest_deselected(items=reused)
+        self._status("running")
+
+    def pytest_runtest_logstart(self, nodeid, location):
+        self.active = nodeid
+        self._status("running")
+
+    def pytest_runtest_logreport(self, report):
+        phases = self.reports.setdefault(report.nodeid, [])
+        phases.append({"when": report.when, "outcome": report.outcome,
+                       "duration": report.duration, "wasxfail": getattr(report, "wasxfail", None)})
+        if report.when == "teardown":
+            record = {"nodeid": report.nodeid, "phases": phases}
+            self.journal.write(_json(record) + b"\n")
+            self.journal.flush()
+            os.fsync(self.journal.fileno())
+            if _terminal(phases):
+                self.completed[report.nodeid] = record
+            self.active = None
+            self._status("running")
+
+    def _status(self, state: str):
+        _atomic(self.home / "summary.json", {
+            "state": state, "collected": len(self.roster), "reused": self.reused,
+            "completed": len(self.roster_set & self.completed.keys()),
+            "remaining": len(self.roster_set - self.completed.keys()),
+            "active": self.active,
+            "failed": sum(any(p["outcome"] == "failed" for p in phases)
+                          for phases in self.reports.values()),
+            "elapsed_seconds": time.monotonic() - self.started,
+            "skipped": sum(any(p["outcome"] == "skipped" for p in record["phases"])
+                           for node, record in self.completed.items() if node in self.roster_set),
+        })
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        complete = bool(self.roster) and not (set(self.roster) - self.completed.keys())
+        # Pytest reports NO_TESTS_COLLECTED when the full, unchanged roster was
+        # reused. Collection errors and genuinely empty suites remain failures.
+        if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and complete:
+            session.exitstatus = pytest.ExitCode.OK
+        self._status("passed" if complete and session.exitstatus == 0 else "incomplete")
+        self.journal.close()
+        self.lock.close()
