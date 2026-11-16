@@ -71,7 +71,17 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
         CHECKPOINT_ENV: str(home),
         "PYTHONPYCACHEPREFIX": str(home / "bytecode"),
     })
-    command = [str(python), "-m", "pytest", "-q", "-p", "ops.source_verification", *arguments]
+    # Pytest rotates its shared default temporary root. Give every attempt a
+    # fresh native basetemp so unrelated runs cannot retire failed diagnostics.
+    attempt = uuid.uuid4().hex
+    temporary = home / "temporary" / attempt
+    temporary.parent.mkdir(exist_ok=True)
+    command = [str(python), "-m", "pytest", "-q", "-p", "ops.source_verification",
+               "--basetemp", str(temporary), *arguments]
+    _atomic(home / f"launch-{attempt}.json", {
+        "command": command, "binding": identity, "temporary": str(temporary),
+        "retention": "keep failed/interrupted fixtures; native policy may retire passed fixtures",
+    })
     result = subprocess.run(command, cwd=root, env=environment, check=False)
     if result.returncode:
         raise RuntimeError(f"source pytest gate failed ({result.returncode}); retained outcomes: {home}")

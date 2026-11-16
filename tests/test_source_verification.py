@@ -32,15 +32,21 @@ def test_completed_tests_are_reused_but_failed_tests_are_retried(tmp_path, monke
     root = fixture(tmp_path, '''from pathlib import Path
 def test_pass():
     with open("dispatches", "a") as f: f.write("pass\\n")
-def test_retry():
+def test_retry(tmp_path):
     with open("dispatches", "a") as f: f.write("retry\\n")
+    (tmp_path / "retained.txt").write_text("native failure evidence")
+    Path("fixture-location").write_text(str(tmp_path))
     assert Path("allow").exists()
 ''')
     binding = {"fixture": "unchanged"}
     with pytest.raises(RuntimeError, match="gate failed"):
         run_pytest(root, Path(sys.executable), binding)
+    prior_fixture = Path((root / "fixture-location").read_text())
+    bank = next((root / ".pytest_cache/lattice-source").iterdir())
+    assert prior_fixture.is_relative_to(bank / "temporary")
     (root / "allow").touch()
     home = run_pytest(root, Path(sys.executable), binding)
+    assert (prior_fixture / "retained.txt").read_text() == "native failure evidence"
     assert (root / "dispatches").read_text().splitlines() == ["pass", "retry", "retry"]
     summary = json.loads((home / "summary.json").read_bytes())
     assert (summary["collected"], summary["reused"], summary["remaining"]) == (2, 1, 0)
