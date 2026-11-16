@@ -311,7 +311,7 @@ class DarwinDescriptors:
         if (ctypes.sizeof(_BSDInfo), ctypes.sizeof(_FDInfo),
                 ctypes.sizeof(_VinfoStat), ctypes.sizeof(_VnodeFDInfo),
                 _VinfoStat.birthtime.offset, _VinfoStat.blocks.offset,
-                _VnodeFDInfo.vnode.offset) != (136, 8, 136, 176, 72, 96, 24):
+                _VnodeFDInfo.vnode.offset, _BSDInfo.status.offset) != (136, 8, 136, 176, 72, 96, 24, 4):
             raise OSError('unsupported libproc descriptor ABI')
         self.mapping_diagnostics = []
         self.mapping_diagnostics_total = 0
@@ -391,13 +391,25 @@ class DarwinDescriptors:
         return set(pids)
 
     def exited(self, pid):
-        # A missing group member can still be alive in another group. Signal 0
-        # checks existence only; permission errors and live PIDs never mean exit.
+        # Signal 0 checks PID existence, including unreaped zombies. XNU's
+        # PROC_PIDTBSDINFO accepts arg=1 to include zombies (proc_info.c).
+        # Confirm SZOMB through that checked ABI; ESRCH/denial alone is not zero
+        # resource use. This observes exit without reaping another owner's child.
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
-        return False
+        value = _BSDInfo()
+        ctypes.set_errno(0)
+        count = self.lib.proc_pidinfo(pid, 3, 1, ctypes.byref(value), ctypes.sizeof(value))
+        if count != ctypes.sizeof(value):
+            error = ctypes.get_errno()
+            if count == 0 and error == 3:
+                return False  # Still unconfirmed; the enclosing census retries.
+            raise OSError(error, f'native exit identity unavailable/short: pid={pid}, bytes={count}')
+        if value.pid != pid or value.start_sec <= 0 or value.start_usec >= 1000000:
+            raise OSError('native exit identity changed')
+        return value.status == 5  # SDK sys/proc.h SZOMB: exited, awaiting collection.
 
     def process(self, pid, pgid):
         value = _BSDInfo()
@@ -586,7 +598,7 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=(),
             try:
                 before = read('identity-before', query.process, pid, pgid)
             except DescriptorTopologyInvalidation as error:
-                # Only exact identity ESRCH plus independent absence can skip a
+                # Only exact identity ESRCH plus independent exit can skip a
                 # stale enumerated member. Later-stage failures still invalidate
                 # the whole round, retaining every measured lower bound.
                 if error.diagnostic.get('errno') != 3 or error.diagnostic.get('exit_confirmed') is not True:
@@ -681,7 +693,7 @@ def observe_group_descriptors(pgid, *, query=None, clock=None, expected_pids=(),
             if not query.exited(departed):
                 raise OSError('native confirmed departure contradicted at final census')
             budget()
-        # A stale final enumeration is harmless only for independently absent
+        # A stale final enumeration is harmless only for independently exited
         # members. A live reused PID, escape or uncertain probe still refuses.
         if observed - departures.keys() != pids - departures.keys():
             if any(not query.exited(pid) for pid in pids-observed):
