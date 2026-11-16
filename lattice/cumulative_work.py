@@ -924,7 +924,8 @@ class CumulativeWorkRegistry:
                 if relation is None:
                     continue
                 candidate = by_ref[disposition.candidate_ref]
-                target_type = "cumulative-work" if candidate["source"] == "work-registry" else "octopus-conversation"
+                target_type = {"work-registry": "cumulative-work", "octopus": "octopus-conversation",
+                               "octopus-materials": "octopus-material"}[candidate["source"]]
                 self.store._insert_edge(
                     conn,
                     project_id=PROJECT_ID,

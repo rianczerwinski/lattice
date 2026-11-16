@@ -73,6 +73,12 @@ def test_union_keeps_material_and_conversation_identities_separate(lattice_env):
     refs = {candidate['candidate_ref'] for candidate in receipt['candidates']}
     assert refs == {'octopus:conversation:conversation-a', 'octopus:material:mver_' + 'a' * 64}
     assert registry.reserve(item['work_id'], reserve_request(item))['state'] == 'active'
+    with lattice_env['store']._connect() as connection:
+        targets = {tuple(row) for row in connection.execute(
+            "SELECT target_type,target_id FROM edges WHERE source_type='cumulative-work' AND source_id=? AND relation='distinct_from'",
+            (item['work_id'],))}
+    assert targets == {('octopus-conversation', 'octopus:conversation:conversation-a'),
+                       ('octopus-material', 'octopus:material:mver_' + 'a' * 64)}
 
 
 @pytest.mark.parametrize('fault', ['page', 'evaluation', 'semantic', 'space', 'scope', 'digest', 'counts', 'coverage', 'cap', 'malformed'])
