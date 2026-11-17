@@ -308,13 +308,28 @@ def test_portable_history_keeps_binary_sidecar_input_and_uncertainty_after_conti
     request=ConversationContinue(expected_revision=preview['revision'],idempotency_key='continue-evidence',expected_preview_sha256=preview['preview_sha256'],effect_dispositions=dispositions)
     receipt=service.seal(identity,continuation=request)
     a=lattice_env['store'].create_attempt(receipt['invocation_id'],'continued','fixture',2_000_000_000)
+    compiled=lattice_env['lattice'].inspect(receipt['invocation_id'])['compiled_prompt']
+    journal=create_run_journal('codex',subject=receipt['invocation_id'],model='fixture',effort='high',timeout=5,runs_dir=tmp_path/'continued-runs')
+    bind_request(journal,prompt=compiled,response_format='json-schema',resume_strategy='codex',metadata={'evidence_channels':channel_declarations(journal.root,'openai',{},has_input=True)})
+    membership=initial_membership(journal.root,lattice_env['store'].blobs)
+    lattice_env['store'].record_event(project_id=lattice_env['project']['project_id'],event_type='attempt.journal',subject_type='attempt',subject_id=a['attempt_id'],payload={'invocation_id':receipt['invocation_id'],**membership})
+    observations.admit_input(a['attempt_id'],0,compiled.encode())
     lattice_env['store'].finish_attempt(a['attempt_id'],state=AttemptState.interrupted,failure_kind='operator_interruption')
     later=ConversationService(lattice_env['store']).preview(identity)
     assert later['history']['uncertain_effects']==effects
     assert later['effect_dispositions']==dispositions
     assert not any(b['code']=='uncertain_mutating_effect' for b in later['blockers'])
-    compiled=lattice_env['lattice'].inspect(receipt['invocation_id'])['compiled_prompt']
+    inputs={o['attempt_id']:o for o in later['history']['unfinished_observations'] if o['channel']=='stdin'}
+    assert inputs[attempt]['content'].encode()==observations.input_bytes(attempt), 'novel input was discarded'
+    reference=inputs[a['attempt_id']]['content_reference']
+    assert 'content' not in inputs[a['attempt_id']]
+    assert lattice_env['store'].blobs.get(reference['ref'].split('/')[-1])==compiled.encode()
+    assert reference['invocation_id']==receipt['invocation_id']
+    assert inputs[a['attempt_id']]['delivery']=='unresolved' and inputs[a['attempt_id']]['replay']=='never'
+    continued=ConversationService(lattice_env['store']).seal(identity,continuation=ConversationContinue(expected_revision=later['revision'],idempotency_key='continue-addressable-evidence',expected_preview_sha256=later['preview_sha256'],confirmed_reason_sha256s=[r['reason_sha256'] for r in later['required_confirmations']]))
+    compiled=lattice_env['lattice'].inspect(continued['invocation_id'])['compiled_prompt']
     assert 'transport-input' in compiled and base64.b64encode(raw).decode() in compiled
+    assert reference['ref'] in compiled and compiled.count('LATTICE-CONVERSATION/10')==1
 
 
 @pytest.mark.oracle
