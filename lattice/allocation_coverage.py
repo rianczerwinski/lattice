@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import sqlite3
 import stat
+import time
 import uuid
 
 from .durability import sync_directory
@@ -116,7 +117,7 @@ class WriterCoverage:
             self.db = sqlite3.connect(self.path, timeout=0.1, isolation_level=None)
             self.store_identity, self.home_identity = _member(self.path), _member(self.home)
             self.db.executescript('''
-                PRAGMA journal_mode=PERSIST;
+                PRAGMA journal_mode=PERSIST; PRAGMA journal_size_limit=-1;
                 PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
                 PRAGMA cache_size=-1024; PRAGMA temp_store=MEMORY;
             ''')
@@ -199,6 +200,49 @@ class WriterCoverage:
             self.db.rollback()
             raise
 
+    def validate_inventory(self, number, *, excluded=()):
+        """Reject dirty reopening of a skipped scope through ANY connection.
+
+        New/current scopes remain supported. A closed historical scope may be
+        written after durable registration between jobs, but cannot authorize a
+        complete observation against the older pin until entry reconciles it.
+        Caller already owns this connection's transaction.
+        """
+        if number is None or self.db.execute("SELECT 1 FROM sqlite_master WHERE name='inv_members'").fetchone() is None:
+            return
+        cursor=''
+        began=time.monotonic()
+        while True:
+            rows=self.db.execute("SELECT token,scopes FROM wc_writers INDEXED BY wc_dirty_tokens WHERE state!='settled' AND token>? ORDER BY token LIMIT 256",(cursor,)).fetchall()
+            if not rows:
+                break
+            self.check()
+            if time.monotonic()-began>=6.0:
+                raise CoverageChanged('inventory coverage validation stale')
+            for token,raw in rows:
+                for scope in map(Path,json.loads(raw)):
+                    if any(scope.is_relative_to(p) for p in excluded):
+                        continue
+                    # Descendant checks cover a broad writer over closed history;
+                    # ancestor lookups cover a narrow file reopened inside it.
+                    low=str(scope).rstrip('/')+'/'
+                    row=self.db.execute("""SELECT 1 FROM inv_members WHERE path>=? AND path<?
+                        AND start<=? AND (until IS NULL OR until>?)
+                        AND domain='control' AND kind='directory' AND recurring=0 AND mutable=0 LIMIT 1""",
+                        (low,low[:-1]+'0',number,number)).fetchone()
+                    if row:
+                        raise CoverageChanged('closed shared history reopened; reconcile before sampling')
+                    for path in (scope,*scope.parents):
+                        if path in (self.repository,self.control):
+                            break
+                        row=self.db.execute("""SELECT recurring,mutable,domain,kind FROM inv_members WHERE path=?
+                            AND start<=? AND (until IS NULL OR until>?) ORDER BY start DESC LIMIT 1""",
+                            (str(path),number,number)).fetchone()
+                        if row==(0,0,'control','directory'):
+                            raise CoverageChanged('closed shared history reopened; reconcile before sampling')
+
+            cursor=rows[-1][0]
+
     def _scopes(self, scopes):
         scopes = tuple(sorted(set(str(_path(path)) for path in scopes)))
         if not scopes or len(scopes) > 32:
@@ -221,6 +265,9 @@ class WriterCoverage:
         owner, token, route = _text(owner), _text(token), _text(route)
         scopes = self._scopes(scopes)
         raw = json.dumps(scopes)
+        guard=getattr(self,'inventory_guard',None)
+        if guard is not None:
+            guard(scopes)
         with self._transaction():
             row = self.db.execute('SELECT owner,route,scopes,revision,state FROM wc_writers WHERE token=?', (token,)).fetchone()
             if row is not None:
@@ -259,6 +306,9 @@ class WriterCoverage:
     def reopen(self, registration):
         with self._transaction():
             row = self._writer(registration)
+            guard=getattr(self,'inventory_guard',None)
+            if guard is not None:
+                guard(json.loads(row[3]))
             if row[2] == 'active':
                 raise CoverageChanged('writer is already active')
             self._revoke_retired(json.loads(row[3]))

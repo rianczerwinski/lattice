@@ -144,6 +144,7 @@ class AllocationLedger:
             'anchors': {p: list(signature(Path(p).stat())[:2]) for p in self.roots},
             'excluded': self.excluded, 'volatile_roots': list(map(str,self.volatile_roots))}, sort_keys=True)
         found = self.get('config')
+        self.new_execution = found is None
         if found is not None and found != config:
             raise OSError('allocation baseline execution/root identity drift')
         if found is None:
@@ -341,6 +342,14 @@ class AllocationLedger:
         row = self.db.execute('SELECT dev,ino,birth,base,mutable FROM files WHERE path=?', (str(path),)).fetchone()
         same = row is not None and tuple(row[:3]) == (info.st_dev, info.st_ino, birth(info))
         base = row[3] if same else amount if baseline else 0
+        shared = getattr(self, 'inventory_entry', None)
+        if not baseline and not same and shared is not None and not path.is_relative_to(shared.coverage.home):
+            retained = self.db.execute('SELECT domain,base FROM files WHERE dev=? AND ino=? AND birth=? LIMIT 1',
+                (info.st_dev,info.st_ino,birth(info))).fetchone()
+            if retained is None:
+                retained = shared.baseline_inode((info.st_dev, info.st_ino, birth(info)))
+            if retained is not None:
+                base = retained[1]
         self.db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?)',
             (str(path),domain,info.st_dev,info.st_ino,birth(info),base,amount,int(mutable or (same and row[4]))))
         if baseline and row is None:
@@ -355,6 +364,8 @@ class AllocationLedger:
                 DO UPDATE SET amount=max(amount,excluded.amount)''',
                 (domain,info.st_dev,info.st_ino,birth(info),max(0,amount-base)))
         if stat.S_ISDIR(info.st_mode):
+            if baseline and shared is not None and shared.skip_directory(path, info):
+                return
             self.db.execute('INSERT OR IGNORE INTO dirs(path,domain,dev,ino,mtime,ctime) VALUES(?,?,?,?,?,?)',
                 (str(path),domain,*signature(info)))
             members = getattr(self, 'member_accounting', None)
@@ -402,7 +413,9 @@ class AllocationLedger:
                         continue
                     self.check()
                     target = path/child.name
-                    if not any(target.is_relative_to(p) for p in self.excluded):
+                    shared = getattr(self, 'inventory_entry', None)
+                    omitted = shared is not None and target.is_relative_to(shared.coverage.home)
+                    if not omitted and not any(target.is_relative_to(p) for p in self.excluded):
                         self._record(target,domain,baseline=baseline,
                             mutable=domain == 'native-repository' and '-tmp-' in target.name)
                     count += 1
@@ -572,6 +585,9 @@ class AllocationLedger:
             finally:
                 self._inventory_recording = False
             return False, persist()
+        shared = getattr(self, 'inventory_entry', None)
+        if shared is not None and not shared.reconcile_step():
+            return False, self._baseline_checkpoint('inventory-delta', {'scope_index': self.get('inventory-dirty-index'), 'path': self.get('inventory-dirty-cursor')})
         if self._baseline_fence_cursor is None:
             # Preserve the existing ordered hash, cursor and legacy baseline.
             cursor = self.get('hash_cursor') or ''
@@ -692,6 +708,9 @@ class AllocationLedger:
             dev, ino, born = identity
             old = self.db.execute('SELECT domain,amount FROM growth WHERE dev=? AND ino=? AND birth=?', identity).fetchone()
             named = self.db.execute('SELECT domain,base FROM files WHERE dev=? AND ino=? AND birth=? LIMIT 1', identity).fetchone()
+            shared = getattr(self, 'inventory_entry', None)
+            if named is None and shared is not None:
+                named = shared.baseline_inode(identity)
             domain = old[0] if old else named[0] if named else default_domain
             increment = max(0, amount-(named[1] if named else 0))
             delta = max(0, increment-(old[1] if old else 0))
@@ -749,6 +768,9 @@ class AllocationLedger:
             self.lease.validate(self.repository)
             if self.get('phase') != 'sealed':
                 raise OSError('allocation baseline incomplete')
+            shared=getattr(self,'inventory_entry',None)
+            if shared is not None and shared.enabled:
+                shared.validate_current()
             def budget(stage=None, amount=1):
                 self.check()
                 if time.monotonic()-began >= self.freshness:
@@ -1791,7 +1813,7 @@ def observed_operation(repository, control, lease, *, execution, resources,
                        outputs=(), min_free_bytes=0, growth_bytes=None, check=lambda: None,
                        native_takeover=None, attempt_id=None, native_guardian=None,
                        control_writers=(), baseline_progress=None, writer_coverage=False, recurring_setup=None, member_setup=None,
-                       installed_setup=None):
+                       installed_setup=None, inventory_setup=None):
     """Fence the pre-write baseline and observe the entire ordinary operation.
 
     Only repository/control and declared operator outputs are owned. The source
@@ -1816,8 +1838,15 @@ def observed_operation(repository, control, lease, *, execution, resources,
             last_floor[0] = now
             if shutil.disk_usage(control).free < min_free_bytes:
                 raise SnapshotResourceRefusal('allocation baseline operating reserve breached')
-    ledger = AllocationLedger(home, roots=roots, excluded=(home,), execution=execution,
-        lease=lease, repository=repository, check=bounded_check, volatile_roots=outputs)
+    entry_stack = ExitStack()
+    try:
+        inventory_entry = entry_stack.enter_context(inventory_setup(repository, control, lease,
+            execution, resources, outputs, bounded_check)) if inventory_setup is not None else None
+        ledger = AllocationLedger(home, roots=roots, excluded=(home,), execution=execution,
+            lease=lease, repository=repository, check=bounded_check, volatile_roots=outputs)
+    except BaseException:
+        entry_stack.close()
+        raise
     installed = ExitStack()
     def publish_baseline(checkpoint):
         try:
@@ -1826,6 +1855,8 @@ def observed_operation(repository, control, lease, *, execution, resources,
             ledger.charge_startup_outputs()
     try:
         ledger.bind_resources(resources)
+        if inventory_entry is not None:
+            inventory_entry.attach(ledger)
         with resources.activate():
             ledger.startup_check(growth_bytes)
             while not ledger.inventory_step(progress=publish_baseline if baseline_progress is not None else None):
@@ -1837,6 +1868,15 @@ def observed_operation(repository, control, lease, *, execution, resources,
             # final tick; the original fallback stays unchanged.
             if installed_setup is not None:
                 installed.enter_context(installed_setup(ledger))
+            if inventory_entry is not None:
+                while not inventory_entry.promote_step():
+                    ledger.startup_check(growth_bytes)
+                    resources.poll(force=True)
+                    if baseline_progress is not None:
+                        with ledger.serialized():
+                            checkpoint=ledger._baseline_checkpoint('inventory-promotion',
+                                {'generation':inventory_entry.number,'path':ledger.get('inventory-export-cursor')})
+                        publish_baseline(checkpoint)
             if recurring_setup is not None:
                 # Installed adapter owns pre-open family accounting and route
                 # qualification. No partial adoption may admit a sample.
@@ -1876,4 +1916,7 @@ def observed_operation(repository, control, lease, *, execution, resources,
         try:
             installed.close()
         finally:
-            ledger.close()
+            try:
+                entry_stack.close()
+            finally:
+                ledger.close()

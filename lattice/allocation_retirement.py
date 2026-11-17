@@ -5,7 +5,7 @@ There is deliberately no production default. A terminal status is not one.
 Adoption writes only ordinary positive observations and private checkpoints.
 Incomplete adoption or reactivation cannot authorize a complete sample.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, nullcontext
 from contextvars import ContextVar
 from functools import wraps
 import json
@@ -355,7 +355,7 @@ class RecurringRetirement:
     @contextmanager
     def sample_guard(self):
         ledger, coverage = self.ledger, self.coverage
-        with coverage._transaction():
+        with (nullcontext() if coverage.db.in_transaction else coverage._transaction()):
             rows = ledger.db.execute('SELECT scope,token,phase,binding,captured FROM recurring_adoption ORDER BY scope LIMIT ?', (PAGE+1,)).fetchall()
             if len(rows) > PAGE:
                 raise CoverageChanged('recurring certificate population exceeds bound')
@@ -372,14 +372,16 @@ class RecurringRetirement:
 
 @contextmanager
 def recurring_guard(ledger):
-    pending = ledger.db.execute("SELECT 1 FROM sqlite_master WHERE name='recurring_adoption'").fetchone()
-    adapter = getattr(ledger, 'recurring_retirement', None)
-    if pending and ledger.db.execute('SELECT 1 FROM recurring_adoption LIMIT 1').fetchone():
-        if adapter is None:
-            raise CoverageChanged('retired ledger requires its bound coverage adapter on reentry')
-        with adapter.sample_guard():
-            yield
-    else:
+    with ExitStack() as guards:
+        entry = getattr(ledger, 'inventory_entry', None)
+        if entry is not None and entry.enabled:
+            guards.enter_context(entry.sample_guard())
+        pending = ledger.db.execute("SELECT 1 FROM sqlite_master WHERE name='recurring_adoption'").fetchone()
+        adapter = getattr(ledger, 'recurring_retirement', None)
+        if pending and ledger.db.execute('SELECT 1 FROM recurring_adoption LIMIT 1').fetchone():
+            if adapter is None:
+                raise CoverageChanged('retired ledger requires its bound coverage adapter on reentry')
+            guards.enter_context(adapter.sample_guard())
         yield
 
 
@@ -388,13 +390,27 @@ def guarded_sample(function):
     def call(ledger, *args, **kwargs):
         previous = ledger.busy
         ledger.busy = True
+        guard = recurring_guard(ledger)
         try:
-            guard = recurring_guard(ledger)
             guard.__enter__()
+        except BaseException:
+            ledger.last = None
+            raise
         finally:
             ledger.busy = previous
         try:
-            return function(ledger, *args, **kwargs)
-        finally:
+            result = function(ledger, *args, **kwargs)
+        except BaseException:
+            import sys
+            guard.__exit__(*sys.exc_info())
+            ledger.last = None
+            raise
+        try:
             guard.__exit__(None, None, None)
+        except BaseException:
+            ledger.last = None
+            if getattr(ledger, 'sampling_work', None) is not None:
+                ledger.sampling_work['complete'] = False
+            raise
+        return result
     return call

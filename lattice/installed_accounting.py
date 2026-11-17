@@ -3,7 +3,7 @@
 The independent qualification is consumed, never minted here. Its allocation
 extension binds the writer source closure and exact cooperative mutation domain.
 Historical adoption is metadata work before the first sample; current capture
-members use the already durable execution ledger. No reusable baseline is made.
+members use the already durable execution ledger. Shared inventory is supplied by the pre-open entry adapter.
 """
 from contextlib import ExitStack, closing, contextmanager
 import fcntl
@@ -23,7 +23,7 @@ from .native_settlement import canonical, digest, source
 # Exact relevant modules, rather than the whole package revision. Changes to an
 # unrelated model catalog do not invalidate accounting qualification. The parent
 # qualifies this declared closure, including native/late writers, independently.
-SOURCES = frozenset(('installed_accounting', 'allocation_members',
+SOURCES = frozenset(('allocation_inventory', 'inventory_entry', 'installed_accounting', 'allocation_members',
     'allocation_retirement', 'allocation_coverage', 'backup_allocation',
     'backup_worker', 'backup_repository', 'snapshot_capture', 'snapshot_index',
     'snapshot_repository', 'repository_online', 'repository_checkpoint',
@@ -87,6 +87,7 @@ class InstalledQualifier:
         self.live = set()
         self.history = {}
         self.history_checks = {}
+        self.lineages = _LineageCache(lambda: self.ledger.check())
         if role not in ('supervisor','capture','finalizer'):
             raise OSError('unsupported installed accounting writer role')
         launch = source(self.attempt/'launch.json')[1]
@@ -126,7 +127,7 @@ class InstalledQualifier:
                 raise CoverageChanged('qualified accounting source changed: '+name)
         self.source_sha = digest(canonical(expected))
         rows = admission.get('closed_scopes',[])
-        if not isinstance(rows,list) or len(rows)>256:
+        if not isinstance(rows,list):
             raise CoverageChanged('bounded closed-history qualification required')
         for item in rows:
             scope = str(Path(item['scope']))
@@ -134,6 +135,9 @@ class InstalledQualifier:
                 raise CoverageChanged('duplicate/current history scope')
             self.history[scope] = item
         self._ownership(ledger.lease)
+
+    def close_readers(self):
+        self.lineages.close()
 
     def _ownership(self, lease):
         lease.validate(self.ledger.repository)
@@ -225,9 +229,12 @@ class InstalledQualifier:
         from .finalization_tail import completed
         from .recovered_quiescence import _validate_intent, _read_state, _recover_ack, _scopes
         self._ownership(lease)
-        item = self.history.get(str(scope))
+        roots=[Path(root) for root in self.history if Path(scope).is_relative_to(root)]
+        root=max(roots,key=lambda p:len(p.parts)) if roots else None
+        item=self.history.get(str(root)) if root is not None else None
         if item is None:
             raise CoverageChanged('unclassified legacy scope retains conservative scan')
+        scope=root
         home = Path(item['home'])
         if home.parent != self.home.parent or home==self.home:
             raise CoverageChanged('historical worker outside qualified exclusion domain')
@@ -256,8 +263,9 @@ class InstalledQualifier:
             if disposal.get('state')!='retired' or disposal.get('effect_intent') is not None:
                 raise CoverageChanged('historical payload retirement remains a late writer')
         allowed = set(_scopes(intent['binding']))
+        allowed.update(self.lineages.scopes(old_ledger,predecessor,intent['binding']['execution'],intent['binding']['baseline']))
         control = Path(old_request['backend']['control'])
-        allowed.update(str(control/(prefix+old_request['job_id'])) for prefix in ('online-','checkpoint-'))
+        allowed.update(str(control/(prefix+old_request['job_id'])) for prefix in ('online-','checkpoint-','allocation-capture-'))
         if str(scope) not in allowed:
             raise CoverageChanged('scope lacks exact historical owner authority')
         closure = dict(request=source(home/'request.json')[0],
@@ -268,6 +276,88 @@ class InstalledQualifier:
         self.history_checks[str(scope)] = closure
         return dict(self._binding(scope),kind='history',closure=closure,
             barriers=self.retirement._barriers(str(scope)))
+
+
+class _LineageCache:
+    """Verified completed chains, scoped to one live qualifier.
+
+    Keep a read-only connection per owning ledger so SQLite data_version is
+    comparable across calls, including WAL commits. Each call ends its read
+    transaction; no stale read snapshot is held between roots. Any database
+    commit conservatively invalidates that ledger's results. The named inode
+    also binds replacement; arbitrary same-user tampering is not certified.
+    """
+    def __init__(self, check):
+        self.check = check
+        self.ledgers = {}
+
+    def close(self):
+        for _, db, _ in self.ledgers.values():
+            db.close()
+        self.ledgers.clear()
+
+    def scopes(self, ledger_home, attempt, execution, baseline):
+        import sqlite3
+        self.check()
+        path = Path(ledger_home)/'ledger.sqlite3'
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        key = str(path)
+        cached = self.ledgers.get(key)
+        if cached is None or cached[0] != identity:
+            if cached is not None:
+                cached[1].close()
+            db = sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)
+            cached = (identity, db, {})
+            self.ledgers[key] = cached
+        _, db, results = cached
+        db.execute('BEGIN')
+        try:
+            version = db.execute('PRAGMA data_version').fetchone()[0]
+            raw = db.execute('SELECT v FROM state WHERE k=?', ('command-lineage:'+attempt,)).fetchone()
+            snapshot = (version, raw)
+            owner = (attempt, execution, baseline)
+            prior = results.get(owner)
+            if prior is not None and prior[0] == snapshot:
+                return prior[1]
+            # A refused revalidation must never leave an eligible old result.
+            results.pop(owner, None)
+            result = _completed_scopes(db, attempt, execution, baseline, raw, self.check)
+            results[owner] = (snapshot, result)
+            return result
+        finally:
+            db.rollback()
+
+
+def _completed_scopes(db, attempt, execution, baseline, raw, check):
+    tip=json.loads(raw[0]) if raw else dict(attempt=attempt,count=0,head=None)
+    rows={};cursor=''
+    while True:
+        check()
+        page=db.execute('SELECT id,record FROM command_history WHERE attempt=? AND id>? ORDER BY id LIMIT 256',(attempt,cursor)).fetchall()
+        if not page:break
+        for identifier,record in page:
+            item=json.loads(record);command=item['command']
+            if (command.get('attempt_id')!=attempt or command.get('execution')!=execution
+                    or command.get('baseline')!=baseline or command.get('registration_id')!=identifier):
+                raise CoverageChanged('completed command owner/baseline lineage differs')
+            rows[digest(record.encode())]=item
+        cursor=page[-1][0]
+    result=set();seen=set()
+    while tip['count']:
+        if len(seen)%256 == 0:
+            check()
+        head=tip['head']
+        if head in seen or head not in rows:
+            raise CoverageChanged('completed command lineage missing/cyclic')
+        seen.add(head);item=rows[head];previous=item['previous']
+        if previous.get('attempt')!=attempt or previous.get('count')!=tip['count']-1:
+            raise CoverageChanged('completed command lineage count differs')
+        result.update(item['command'].get('scopes',[item['command']['home']]))
+        tip=previous
+    if tip!={'attempt':attempt,'count':0,'head':None} or len(seen)!=len(rows):
+        raise CoverageChanged('completed command lineage incomplete/unlinked')
+    return frozenset(result)
 
 
 def close_history_writers(coverage, scope, binding, qualifier):
@@ -302,10 +392,14 @@ def worker_setup(request, attempt, worker_fd, *, role):
     @contextmanager
     def install(ledger):
         with ExitStack() as stack:
-            qualifier = InstalledQualifier(ledger,request,attempt,worker_fd,role=role)
+            entry = getattr(ledger, 'inventory_entry', None)
+            qualifier = entry.qualifier if entry is not None else InstalledQualifier(ledger,request,attempt,worker_fd,role=role)
+            if entry is None:
+                stack.callback(qualifier.close_readers)
             # Same lock order as sampling: execution ledger, then coverage DB.
             with ledger.serialized():
-                coverage = stack.enter_context(closing(WriterCoverage(
+                entry = getattr(ledger, 'inventory_entry', None)
+                coverage = entry.coverage if entry is not None else stack.enter_context(closing(WriterCoverage(
                     ledger.repository,request['backend']['control'],ledger.lease,
                     outputs=(Path(attempt).parent.parent,),resources=ledger.resources,
                     observer=ledger,check=ledger.check)))
@@ -317,6 +411,10 @@ def worker_setup(request, attempt, worker_fd, *, role):
             # bounded root list, never a payload/history census during samples.
             for scope in qualifier.history:
                 binding = qualifier.closed_scope(Path(scope),ledger.lease)
+                entry = getattr(ledger, 'inventory_entry', None)
+                if entry is not None and entry.enabled:
+                    entry.certify_history(scope,binding)
+                    continue
                 close_history_writers(coverage,scope,binding,qualifier)
                 row = ledger.db.execute('SELECT phase FROM recurring_adoption WHERE scope=?',(scope,)).fetchone()
                 if row is None:
@@ -367,4 +465,8 @@ def worker_options(request, attempt, worker_fd, *, role, managed):
     # Managed operation has no dormant opt-in: absence of its independent
     # qualification refuses before first sample/Repository construction.
     setup = worker_setup(request,attempt,worker_fd,role=role) if managed else legacy_setup
-    return dict(installed_setup=setup)
+    options = dict(installed_setup=setup)
+    if managed:
+        from .inventory_entry import setup as inventory_setup
+        options['inventory_setup'] = inventory_setup(request,attempt,worker_fd,role)
+    return options

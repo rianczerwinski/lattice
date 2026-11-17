@@ -25,6 +25,7 @@ from .canonical import generated_object
 from .native_settlement import (MAX_RECORD, bounded_read, canonical, digest,
                                 exact_path, publish_bytes, source)
 from .snapshot_index import SnapshotResourceRefusal
+from .allocation_retirement import guarded_sample
 
 CONTRACT = 'LatticeRecoveredQuiescence/1.0'
 QUALIFICATION = 'LatticeQuiescenceQualification/1.0'
@@ -242,6 +243,7 @@ def _validate_closure(evidence, binding, ownership, qualification, freshness):
 
 
 @ledger_serialized
+@guarded_sample
 def _retire(ledger, intent, dependencies, ownership, worker, home):
     """Keep measured maxima, retire membership/lineage/receipt in one transaction."""
     binding = intent['binding']
@@ -503,7 +505,13 @@ def recover_before_dispatch(home, request, worker, lease, *, dependencies=None):
         from contextlib import ExitStack
         with ExitStack() as accounting:
             managed = ledger.db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('member_roots','recurring_adoption') LIMIT 1").fetchone()
-            if managed is not None:
+            if ledger.get('inventory-pin') is not None:
+                # Reconstruct ONLY the admitted pin. No inventory_step, new
+                # successor, baseline migration or source-input validation.
+                from .inventory_entry import recovery_entry
+                accounting.enter_context(recovery_entry(ledger,request,
+                    home/'attempts'/intent['binding']['predecessor']['attempt_id'],worker.fd))
+            if managed is not None or ledger.get('inventory-pin') is not None:
                 from .installed_accounting import worker_setup
                 accounting.enter_context(worker_setup(request,
                     home/'attempts'/intent['binding']['predecessor']['attempt_id'],
