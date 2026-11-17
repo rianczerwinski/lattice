@@ -9,8 +9,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .canonical import canonical_bytes, sha256_bytes
-from .contracts import OutputContractV2, ProviderRoute
+from .canonical import canonical_bytes, opaque_id, sha256_bytes, stamp
+from .contracts import OutputContractV2, ProviderRoute, RoleCreate
 from .conversation_contracts import ConversationCreate, ConversationSend, ConversationSteer, ConversationMutation, ConversationContinue
 from .conversation_service import ConversationService
 from .conversations import ConversationStore, receipt, replay
@@ -93,6 +93,7 @@ class InquiryStore:
         if target['project_id'] != value.project_id or target['owning_task_ref'] != value.owning_task_ref:
             raise LatticeConflict('respondent is outside the declared project/owning task')
         operator_id = value.operator_conversation_id
+        role_binding = {}
         if operator_id:
             operator = self.conversations.get(operator_id, limit=1)
             if operator['project_id'] != value.project_id or operator['owning_task_ref'] != value.owning_task_ref:
@@ -102,13 +103,15 @@ class InquiryStore:
             if operator['route'] != value.operator_route.model_dump(mode='json'):
                 raise LatticeConflict('operator route differs from the declared route')
         else:
+            role_binding = self._operator_role(inquiry_id, value)
             operator_id = self.conversations.create(ConversationCreate(project_id=value.project_id,
                 title='Inquiry asker / ' + inquiry_id, owning_task_ref=value.owning_task_ref,
+                role_session_id=role_binding['role_session_id'],
                 parent_conversation_id=value.respondent_conversation_id, route=value.operator_route,
                 recovery_policy='portable', idempotency_key=inquiry_id + ':operator'))['conversation_id']
         if operator_id == value.respondent_conversation_id:
             raise LatticeConflict('operator and respondent must be different conversations')
-        payload = {'request': request, 'operator_conversation_id': operator_id,
+        payload = {'request': request, 'operator_conversation_id': operator_id, **role_binding,
             'respondent_conversation_id': value.respondent_conversation_id}
         with self.store.transaction() as conn:
             # Recheck membership under the same single-writer boundary as admission.
@@ -120,6 +123,30 @@ class InquiryStore:
             self.store._event(conn, project_id=value.project_id, event_type='inquiry.created',
                 subject_type='inquiry', subject_id=inquiry_id, payload=payload)
         return self.get(inquiry_id)
+
+    def _operator_role(self, inquiry_id, value):
+        """Provision the existing role/session substrate once, before conversation creation."""
+        native = value.operator_route.execution_profile == 'conversation-operator'
+        role = RoleCreate(name='Inquiry asker / ' + inquiry_id,
+            instructions=NATIVE_OPERATOR_METHOD if native else OPERATOR_METHOD,
+            authority_limits=[value.authorization])
+        request = {'inquiry_id': inquiry_id, 'project_id': value.project_id, 'role': role.model_dump(mode='json')}
+        with self.store.transaction() as conn:
+            old = replay(conn, 'inquiry-role', inquiry_id, request)
+            if old is not None:
+                return {k: old[k] for k in ('role_id', 'role_session_id')}
+            now = stamp()
+            role_id, _ = self.store._insert_operator_role(conn, project_id=value.project_id, value=role, now=now)
+            session_id = opaque_id('session')
+            label = 'Asker / ' + inquiry_id
+            conn.execute('INSERT INTO role_sessions(role_session_id,project_id,role_id,label,created_at) VALUES(?,?,?,?,?)',
+                (session_id, value.project_id, role_id, label, now))
+            self.store._event(conn, project_id=value.project_id, event_type='role-session.created',
+                subject_type='role-session', subject_id=session_id,
+                payload={'project_id': value.project_id, 'role_id': role_id, 'label': label})
+            result = {'role_id': role_id, 'role_session_id': session_id}
+            receipt(conn, 'inquiry-role', inquiry_id, request, result)
+            return result
 
     def list(self, project_id=None):
         with self.store._connect() as conn:
@@ -338,7 +365,8 @@ class InquiryOperator:
             raise LatticeConflict('operator received an external pending request; inspect before resuming automatic control')
         key = f'{inquiry_id}:operator:{len(requests)}'
         if latest is None:
-            prompt = OPERATOR_METHOD + '\n\nAssignment:\n' + inquiry['request']['assignment'] + '\n\nOwner grant and boundary:\n' + inquiry['request']['authorization']
+            method = 'Use your assigned asker role and the scoped action contract.' if inquiry.get('role_session_id') else OPERATOR_METHOD
+            prompt = method + '\n\nAssignment:\n' + inquiry['request']['assignment'] + '\n\nOwner grant and boundary:\n' + inquiry['request']['authorization']
         else:
             prompt = 'The previous scoped operation returned:\n' + canonical_bytes(previous['result']).decode()
         with self.store._connect() as conn:
@@ -419,7 +447,8 @@ class InquiryOperator:
         operator = self.conversations.get(inquiry['operator_conversation_id'], limit=1)
         if operator['pending']:
             raise LatticeConflict('settle the externally admitted asker request before automatic control')
-        prompt = NATIVE_OPERATOR_METHOD if latest is None else 'Continue the assigned consultation from retained work and the current situation.'
+        method = 'Use your assigned asker role and its native tools.' if inquiry.get('role_session_id') else NATIVE_OPERATOR_METHOD
+        prompt = method if latest is None else 'Continue the assigned consultation from retained work and the current situation.'
         if latest is None:
             prompt += '\n\nAssignment:\n' + inquiry['request']['assignment'] + '\n\nOwner grant and boundary:\n' + inquiry['request']['authorization']
         if previous is not None:

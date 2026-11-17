@@ -11,7 +11,7 @@ import uuid
 from .canonical import canonical_bytes, generated_object, sha256_bytes, sha256_json, strict_json_loads
 from .contracts import (ContextAssemblyV1, ContextBlockCreate, ContextSelection, DirectActorBinding,
                         ExecuteRequest, InvocationBatchCreateV1, InvocationBatchPreviewV1, InvocationSpecV1,
-                        OutputContractV2, ProviderRoute)
+                        OutputContractV2, ProviderRoute, RoleSessionActorBinding)
 from .conversation_contracts import ConversationContinue
 from .conversations import ConversationStore, current, pending, replay, bump, admitted_corrections
 from .operations import Lattice
@@ -386,7 +386,8 @@ class ConversationService:
         history_bytes = canonical_bytes(history)
         input_projected = bool(preview.get('input_projections'))
         projected = input_projected or any(item['kind'] == 'disposed_effect_request' for item in preview['omissions'])
-        block = ContextBlockCreate(project_id=self.conversations.get(preview['conversation_id'],limit=1)['project_id'],
+        conversation = self.conversations.get(preview['conversation_id'],limit=1)
+        block = ContextBlockCreate(project_id=conversation['project_id'],
             semantic_type='conversation-history', content=history_bytes.decode(), authority='attributed-history',
             evidence_level='source-bound-history-projection' if projected else 'exact-retained-history',
             transformation={'kind':'input-referenced-conversation-history-v1' if input_projected else ('selected-conversation-history-v1' if projected else 'exact-conversation-history-v1'),
@@ -431,7 +432,9 @@ class ConversationService:
         if preview['mode']=='native':
             route.update(execution_profile='native-continuation',session_policy='visible_native_continuation',continuation_mode='resume',native_parent_invocation_id=preview['native']['invocation_id'],native_session_id=preview['native']['session_id'])
             parents = [preview['native']['invocation_id']]
-        assembly = ContextAssemblyV1(project_id=block.project_id,actor_binding=DirectActorBinding(),prompt=prompt,
+        session_id = conversation.get('role_session_id')
+        actor = RoleSessionActorBinding(role_session_id=session_id) if session_id else DirectActorBinding()
+        assembly = ContextAssemblyV1(project_id=block.project_id,actor_binding=actor,prompt=prompt,
             selections=selections,context_mode='standard' if preview['initial_context'] else 'explicit',response_schema=output,parent_invocation_ids=parents)
         batch_id = 'batch_'+sha256_json({'conversation':preview['conversation_id'],'round':preview['round_id'],'ordinal':preview['execution_ordinal']})[:32]
         value = InvocationBatchPreviewV1(batch_id=batch_id,specifications=[InvocationSpecV1(spec_id='round',assembly=assembly,route=ProviderRoute.model_validate(route))])

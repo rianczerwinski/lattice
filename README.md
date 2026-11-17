@@ -59,6 +59,8 @@ Codex conversations can select `response_transport: "native-text"` in their rout
 
 `lattice inquiry` attaches a service-owned asker to an existing respondent conversation. The asker can read rounds, ask follow-ups, inspect diagnostics, steer, interrupt and continue retained requests, then report its result. Its decisions and operation receipts live in the existing event/conversation ledger; ending the launching chat does not end the service's work. Inquiry creation requires the owning project/task, assignment, retained authorization, respondent identity and a stable idempotency key. The default asker is the available Sol 6.1 subscription route; explicit routes remain pinned.
 
+Creating an asker also creates its existing Lattice role session, bound to the operator conversation. Its role instructions and authority limits enter actual execution manifests through that actor binding; later rounds retain the same identity. Provisioning reuses its retained receipt after an interrupted inquiry admission. Attaching an existing operator conversation preserves that conversation's actor and history.
+
 The asker can page through original admitted provider output, including partial research and exposed tools, without substituting the short live preview or counting an indexed copy as new evidence. It can save an attributed working checkpoint containing its understanding, evidence, disagreements and next action. Original bytes remain referenced separately from decoded inspection text.
 
 The default Codex asker uses native prose and five scoped MCP tools: assignment, conversation reading, observation reading, diagnostics and actions. The executor binds an expiring operator session to one inquiry, asker round and active attempt, then revokes it when execution ends. The gateway admits operations before effects and reuses their receipts after lost acknowledgments; its credential cannot access the general operator API. Shell, web, workspace access and ambient integrations are disabled. Existing explicitly pinned structured-action routes remain supported.
@@ -162,6 +164,8 @@ lattice conversation continue CONVERSATION
 ```
 
 These examples require the committed runtime to be installed and the selected subscription route qualified. `--workspace` uses the provider's declared read-only route. `--route` accepts an exact existing `ProviderRoute` JSON object when other authority is required. `--parent` creates a child anchored to the parent's current revision. `show --after ORDINAL` and `list --after CONVERSATION` page through retained records; `watch --after CURSOR` reconnects to durable observations. `watch` ending leaves the execution running.
+
+The conversation creation API accepts an optional `role_session_id` belonging to the same project. That immutable binding supplies the execution actor and its governing role context across rounds. Omitting it creates a direct conversation and preserves the original admission/replay contract.
 
 Corrections admitted during continuation remain part of the unfinished request across subsequent interruption or dispatch failure, and remain visible in its completed history. CLI and cockpit readers show them as admitted corrections; this does not claim in-flight provider delivery. Ordinary next-round steering already supplies that round's request and is not appended a second time.
 

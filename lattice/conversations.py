@@ -74,11 +74,19 @@ class ConversationStore:
 
     def create(self, value: ConversationCreate) -> dict:
         request = value.model_dump(mode='json')
+        if value.role_session_id is None:
+            # Preserve the original admission bytes for replay across upgrades.
+            request.pop('role_session_id')
         with self.store.transaction() as conn:
             old = replay(conn, 'conversation-create', value.idempotency_key, request)
             if old is not None:
                 return old
             self.store._row(conn.execute('SELECT project_id FROM projects WHERE project_id=?', (value.project_id,)).fetchone(), value.project_id)
+            if value.role_session_id is not None:
+                session = self.store._row(conn.execute('SELECT project_id FROM role_sessions WHERE role_session_id=?',
+                    (value.role_session_id,)).fetchone(), value.role_session_id)
+                if session['project_id'] != value.project_id:
+                    raise LatticeConflict('conversation role session belongs to another project')
             if value.parent_conversation_id:
                 parent = current(self.store, conn, value.parent_conversation_id)
                 if parent['project_id'] != value.project_id:
@@ -105,6 +113,11 @@ class ConversationStore:
             value = current(self.store, conn, conversation_id)
             value['route'] = json.loads(value.pop('route_json'))
             value['anchor'] = json.loads(value.pop('anchor_json') or 'null')
+            created = conn.execute("SELECT payload_json FROM events WHERE event_type='conversation.created' AND subject_id=? ORDER BY seq LIMIT 1",
+                (conversation_id,)).fetchone()
+            role_session_id = json.loads(created[0]).get('role_session_id') if created else None
+            if role_session_id is not None:
+                value['role_session_id'] = role_session_id
             rows = [dict(r) for r in conn.execute('SELECT * FROM conversation_rounds WHERE conversation_id=? AND ordinal>? ORDER BY ordinal LIMIT ?', (conversation_id, after, limit+1))]
             value['has_more'] = len(rows)>limit
             value['rounds'] = rows[:limit]

@@ -8,6 +8,7 @@ class ConversationCreate(StrictModel):
     project_id: str = Field(min_length=1)
     title: str = Field(min_length=1, max_length=300)
     owning_task_ref: str = Field(min_length=1, max_length=1000)
+    role_session_id: str | None = None
     parent_conversation_id: str | None = None
     anchor_type: Literal['invocation', 'context-block', 'artifact'] | None = None
     anchor_id: str | None = None
