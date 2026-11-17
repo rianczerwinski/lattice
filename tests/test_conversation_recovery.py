@@ -121,6 +121,25 @@ def test_unknown_mutating_effect_blocks_both_modes(lattice_env):
             service.seal(identity,continuation=ConversationContinue(expected_revision=preview['revision'],idempotency_key='recover-'+policy,expected_preview_sha256=preview['preview_sha256'],policy=policy))
 
 
+@pytest.mark.regression
+@pytest.mark.parametrize('provider,harness,model,tools', [
+    ('xai', 'grok', 'grok-4.7', ['web_search', 'web_fetch']),
+    ('google', 'antigravity', 'gemini-4-argon-high', ['read_url']),
+])
+def test_read_only_web_route_does_not_invent_mutating_effect_from_opaque_output(lattice_env, provider, harness, model, tools):
+    from lattice.contracts import ProviderRoute
+    route=ProviderRoute(provider=provider,harness=harness,model=model,effort='high',execution_profile='research-fresh',tools=tools,network_policy='provider_managed')
+    env={**lattice_env,'route':route}
+    cs,identity=create(env);service=ConversationService(env['store'])
+    admit(env,cs,identity,1);a=attempt(env,service.seal(identity))
+    raw=b'{"text":"retained partial source analysis","structuredOutputError":"invalid JSON"}'
+    ObservationStore(env['store']).append(a['attempt_id'],'stdout',raw)
+    env['store'].finish_attempt(a['attempt_id'],state=AttemptState.failed,failure_kind='malformed_output')
+    preview=service.preview(identity,policy='portable')
+    assert not any(b['code']=='uncertain_mutating_effect' for b in preview['blockers'])
+    assert preview['history']['unfinished_observations'][0]['content'].encode()==raw
+
+
 @pytest.mark.oracle
 @pytest.mark.parametrize('provider', ['anthropic', 'openai'])
 def test_failed_mutating_tool_result_does_not_prove_no_effect(lattice_env, tmp_path, provider):

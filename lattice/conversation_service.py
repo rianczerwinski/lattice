@@ -19,7 +19,7 @@ from .observations import ObservationStore, normalize, _claude_metadata
 from .store import LatticeConflict
 
 
-READ_ONLY_TOOLS = frozenset({'Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'web_search'})
+READ_ONLY_TOOLS = frozenset({'Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'web_search', 'web_fetch', 'read_url'})
 
 
 def exact_text(raw: bytes) -> dict:
