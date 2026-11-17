@@ -1,4 +1,8 @@
-"""Real worker/native transport with retained interruption boundaries."""
+"""Real worker/native transport with retained interruption boundaries.
+
+Anonymous descriptor measurements are a controlled input. Actual platform
+descriptor qualification has its own native tests and installed obligation.
+"""
 from dataclasses import asdict
 import fcntl
 import hashlib
@@ -47,6 +51,14 @@ sys.path.insert(0, str(Path(sys.argv[1]).parent))
 scope = runpy.run_path(sys.argv[1])
 from lattice import backup_worker as worker, repository_online as online
 from lattice.snapshot_index import check_resources
+from lattice import backup_allocation as allocation
+def descriptor_fixture(pgid, home, *, retain=None):
+    now = time.monotonic()
+    return dict(state='observed-open-unlinked', pgid=pgid, coverage='complete',
+        reference_coverage='lsof-unlinked-cross-check', processes=[], files=[],
+        started_monotonic=now, finished_monotonic=now,
+        fixture_note='Controlled empty descriptor input; actual process lifetime and OS locks are tested separately.')
+allocation.native_unlinked = descriptor_fixture
 mode, home, attempt, *fds = sys.argv[2:]
 home = Path(home)
 if mode == 'capture':
@@ -170,7 +182,8 @@ def test_unassembled_native_runner_refuses_without_launch(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize('supervisor_loss', [False, True], ids=['supported-resume', 'unqualified-orphan-refusal'])
-def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, monkeypatch, supervisor_loss):
+def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, monkeypatch, supervisor_loss, record_property):
+    record_property('native_descriptor_observation', 'controlled fixture; running-OS qualification remains separate')
     def checkpoint(phase, **values):
         worker_checkpoint(tmp_path, phase, **values)
     root = lattice_env['config'].data_root
@@ -198,10 +211,32 @@ def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, mon
     monkeypatch.setattr(subprocess, 'Popen', launch)
     controller = worker.BackupWorker(tmp_path/'jobs')
     reservation = tmp_path/'volume.lock'
+    # This fixture owns a real subprocess worker/native transport, not the
+    # ordinary managed launcher. Its admission/refusal contract has separate
+    # coverage in test_ordinary_managed_launcher; no qualification is minted here.
+    from lattice.snapshot_capture import CaptureLimits
+    from lattice.snapshot_index import InventoryLimits
+    from lattice.snapshot_verification import ValidationLimits
+    verifier = operator.verifier_module()
+    validation = {**asdict(InventoryLimits(**value.get('row_limits', {}))),
+        'spool_bytes': CaptureLimits(**value['capture_limits']).max_spool_bytes}
+    ValidationLimits(**validation)
+    consumer = {'contract_version': 'BackupOperatorRequest/1.0', 'configuration': value,
+        'configuration_path': str(settings), 'independent_validation_required': True,
+        'validation_limits': validation,
+        'external_bindings': {str(path.resolve()): worker._digest(path.resolve())
+            for path in (settings, Path(verifier.__file__))}}
     def start_or_resume(job=None):
         with reservation.open('a+b') as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return operator.resume(controller.root, job, lease_fds=(lease.fileno(),)) if job else operator.start(settings, lease_fds=(lease.fileno(),))
+            if job:
+                controller.resume(job, inherited_fds=(lease.fileno(),))
+            else:
+                job = controller.submit(root, limits=worker.WorkerLimits(**value['worker_limits']),
+                    capture_limits=CaptureLimits(**value['capture_limits']),
+                    row_limits=InventoryLimits(**value.get('row_limits', {})),
+                    reason=value['reason'], consumer=consumer, inherited_fds=(lease.fileno(),), backend=value['backend'])
+            return {'job_id': job}
     first = start_or_resume()['job_id']
     try:
         cold = settled(controller, first)
