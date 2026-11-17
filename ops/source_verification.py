@@ -188,17 +188,24 @@ class _CheckpointPlugin:
 
     def pytest_runtest_logreport(self, report):
         phases = self.reports.setdefault(report.nodeid, [])
-        phases.append({"when": report.when, "outcome": report.outcome,
+        phase = {"when": report.when, "outcome": report.outcome,
                        "duration": report.duration, "wasxfail": getattr(report, "wasxfail", None),
-                       "subtest": isinstance(report, SUBTEST_REPORT_TYPES)})
-        if report.when == "teardown":
+                       "subtest": isinstance(report, SUBTEST_REPORT_TYPES)}
+        if report.failed:
+            phase['diagnostic'] = {'longrepr': report.longreprtext, 'sections': report.sections}
+        phases.append(phase)
+        # Failures are useful evidence before teardown or the full suite ends.
+        # These partial records still fail _terminal and grant no reuse.
+        if report.failed or report.when == "teardown":
             record = {"nodeid": report.nodeid, "phases": phases}
             self.journal.write(_json(record) + b"\n")
             self.journal.flush()
             os.fsync(self.journal.fileno())
+        if report.when == "teardown":
             if _terminal(phases):
                 self.completed[report.nodeid] = record
             self.active = None
+        if report.failed or report.when == "teardown":
             self._status("running")
 
     def _status(self, state: str):

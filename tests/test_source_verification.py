@@ -66,6 +66,47 @@ def test_collection_drift_cannot_be_hidden_by_saved_pass(tmp_path, monkeypatch):
         run_pytest(root, Path(sys.executable), {"fixture": 1})
 
 
+def test_failure_diagnostic_survives_kill_during_its_teardown(tmp_path, monkeypatch):
+    environment(monkeypatch)
+    root = fixture(tmp_path, '''from pathlib import Path
+import sys,time,pytest
+def test_completed(): pass
+@pytest.fixture
+def stalled_teardown():
+    yield
+    Path("teardown-entered").touch()
+    while not Path("release").exists(): time.sleep(.01)
+def test_failed(stalled_teardown):
+    print("CAPTURED_SOURCE_FAILURE",file=sys.stderr)
+    assert False,"RETAINED_SOURCE_ASSERTION"
+''')
+    home = root/'checkpoint'
+    home.mkdir()
+    command = [sys.executable,'-m','pytest','-q','-p','ops.source_verification']
+    with (root/'interrupted.log').open('wb') as output:
+        process = subprocess.Popen(command,cwd=root,
+            env=dict(os.environ,**{CHECKPOINT_ENV:str(home)}),stdout=output,stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic()+15
+            while not (root/'teardown-entered').exists():
+                assert process.poll() is None
+                assert time.monotonic()<deadline
+                time.sleep(.02)
+            process.kill()
+            assert process.wait(timeout=5)==-signal.SIGKILL
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    records = [json.loads(line) for path in home.glob('attempt-*.jsonl') for line in path.read_text().splitlines()]
+    failed = [phase for row in records for phase in row['phases'] if phase['outcome']=='failed']
+    assert len(failed)==1
+    assert 'RETAINED_SOURCE_ASSERTION' in failed[0]['diagnostic']['longrepr']
+    assert any('CAPTURED_SOURCE_FAILURE' in text for name,text in failed[0]['diagnostic']['sections'])
+    assert set(_completed(home))=={'test_sample.py::test_completed'}
+    assert status(home)['state']=='interrupted'
+
+
 def test_real_process_kill_retains_only_completed_tests(tmp_path, monkeypatch):
     environment(monkeypatch)
     root = fixture(tmp_path, '''from pathlib import Path
