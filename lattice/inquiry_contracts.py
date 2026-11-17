@@ -42,9 +42,12 @@ class InquiryAction(StrictModel):
         """Codex requires every field, including nullable fields, in Structured Outputs.
 
         Keep convenient parsing defaults internal; the wire contract is explicit
-        at every object, including referenced recovery-selection definitions.
+        at every object. Inline the one recovery type so embedding the payload
+        in the provider envelope cannot change the root of its local references.
         """
         schema = cls.model_json_schema()
+        recovery = schema.pop('$defs')['RecoveryContextSelection']
+        schema['properties']['context_selection']['anyOf'] = [recovery, {'type': 'null'}]
 
         def explicit(node):
             if isinstance(node, dict):

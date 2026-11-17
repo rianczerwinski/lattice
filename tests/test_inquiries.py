@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 import pytest
+from jsonschema import Draft202012Validator
 
 from lattice.conversation_contracts import ConversationCreate, ConversationSend, ConversationSteer
 from lattice.conversation_service import ConversationService
 from lattice.conversations import ConversationStore
-from lattice.contracts import AttemptState, ProjectCreate
+from lattice.contracts import AttemptState, OutputContractV2, ProjectCreate
 from lattice.inquiries import InquiryOperator, InquiryStore
 from lattice.inquiry_contracts import InquiryAction, InquiryCreate, InquiryControl
 from lattice.store import LatticeConflict
@@ -263,6 +264,12 @@ def test_action_wire_schema_satisfies_native_required_fields():
 
     schema = InquiryAction.response_schema()
     check(schema)
+    provider_schema = OutputContractV2(mode='json', json_schema=schema).provider_schema()
+    validator = Draft202012Validator(provider_schema)
+    validator.validate({'payload': InquiryAction(operation='send', rationale='Next question.').model_dump(mode='json')})
+    selection = {'omitted_round_ids': [], 'omitted_observation_ids': [], 'omitted_artifact_ids': [],
+        'context_block_ids': None, 'reason': 'Use retained context.'}
+    validator.validate({'payload': InquiryAction(operation='continue', rationale='Recover.', context_selection=selection).model_dump(mode='json')})
     assert {'type': 'null'} in schema['properties']['effort']['anyOf']
     assert {'type': 'null'} in schema['properties']['context_selection']['anyOf']
     malformed = InquiryAction.response_schema()
