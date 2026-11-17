@@ -1020,6 +1020,18 @@ def test_regression_rate_limit_is_operational_not_semantic_failure() -> None:
 
 
 @pytest.mark.regression
+def test_codex_exhausted_output_is_not_a_provider_outage() -> None:
+    diagnostic = "Incomplete response returned, reason: max_output_tokens"
+    stream = "\n".join(json.dumps(record) for record in [
+        {"type": "item.completed", "item": {"text": "An earlier source mentions policy refusal"}},
+        {"type": "error", "message": diagnostic},
+        {"type": "turn.failed", "error": {"message": diagnostic}},
+    ])
+    assert classify_provider_failure(1, stream, "") == "output_limit"
+    assert classify_provider_failure(1, json.dumps({"type": "turn.failed", "error": {"message": "connection reset"}}), "") == "outage"
+
+
+@pytest.mark.regression
 def test_claude_exhausted_structured_output_is_not_an_outage() -> None:
     terminal = {
         "type": "result",

@@ -931,6 +931,8 @@ def classify_provider_failure(returncode: int, stdout: str, stderr: str) -> str:
         return "subscription_exhausted"
     if "structured_output_retry_exhausted" in text or "failed to provide valid structured output after" in text:
         return "malformed_output"
+    if "incomplete response returned, reason: max_output_tokens" in text:
+        return "output_limit"
     if _codex_input_too_large(stderr) or any(marker in text for marker in ('prompt is too long', 'context length exceeded', 'context window exceeded', 'maximum context length')):
         return 'context_limit'
     if "rate limit" in text or "too many requests" in text or "quota" in text or _provider_api_error_status(stdout) == 429:
