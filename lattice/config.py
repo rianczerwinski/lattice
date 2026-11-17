@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,13 +18,32 @@ WORKFLOW_PACK_ROOT = PACKAGE_ROOT / "workflow_packs" if (PACKAGE_ROOT / "workflo
 
 
 def discover_axisvi_root(start: Path = PACKAGE_ROOT, environ: Mapping[str, str] = os.environ) -> Path | None:
+    """Infer the workspace only from a source checkout; installed clients opt in.
+
+    Wheel/editable placement alone is not authority to widen allowed_file_roots.
+    A resolved source package has the adjacent project metadata used by Hatch;
+    installed entrypoints explicitly supply AXISVI_ROOT instead.
+    """
     explicit = environ.get("AXISVI_ROOT")
     if explicit:
         root = Path(explicit).expanduser().resolve()
         if not (root / "axis").is_dir() or not (root / "sui").is_dir():
             raise RuntimeError(f"AXISVI_ROOT does not name an AXISVI repository: {root}")
         return root
-    for candidate in (start.resolve(), *start.resolve().parents):
+    package = start.resolve()
+    if package.name != "lattice":
+        return None
+    manifest = package.parent / "pyproject.toml"
+    try:
+        metadata = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+        raise RuntimeError(f"Cannot read Lattice source project metadata: {manifest}") from error
+    project = metadata.get("project")
+    if not isinstance(project, dict) or project.get("name") != "lattice":
+        return None
+    for candidate in (package, *package.parents):
         if (candidate / "axis").is_dir() and (candidate / "sui").is_dir():
             return candidate
     return None
