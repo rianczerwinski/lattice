@@ -2020,7 +2020,7 @@ def read_maintenance_record() -> dict | None:
         return None
     record = json.loads(path.read_bytes())
     validate_maintenance_record(record)
-    if record.get("phase") not in {"admission", "local-preparing", "stopped", "migrating", "launching", "restoring", "restored"}:
+    if record.get("phase") not in {"production-admitting", "admission", "local-preparing", "stopped", "migrating", "launching", "restoring", "restored"}:
         raise RuntimeError(f"unrecognized maintenance phase at {path}; inspect before continuing")
     return record
 
@@ -2337,6 +2337,8 @@ def _recover_maintenance(*, local_preparation_identity=None) -> bool:
     record = read_maintenance_record()
     if record is None:
         return False
+    if record['phase'] == 'production-admitting':
+        raise MaintenanceRecoveryRefused('production marker transition retained; resume admit_production_writers with its exact plan, qualification and reviewed validator; rollback is forbidden')
     phase = record["phase"]
     prior = decode_publication_state(record["prior"])
     if record.get('publication_mode', 'paired') != prior.publication_mode:
@@ -3443,6 +3445,182 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
         if identity is not None:
             identity.close()
         inputs.close()
+
+
+class _ProductionExclusion:
+    """Private live descriptions; no path, JSON receipt or preceding CLI is a lease."""
+
+    def __init__(self, roots):
+        self.paths = (roots['worker_root'] / 'worker.lock', roots['repository'])
+        self.descriptors = []
+        self.owner = os.getpid()
+        self.active = False
+
+    def __enter__(self):
+        try:
+            for path in self.paths:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                self.descriptors.append(descriptor)
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.active = True
+            self.check()
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def check(self):
+        if not self.active or self.owner != os.getpid():
+            raise MaintenanceRecoveryRefused('continuing production exclusion is absent')
+        for path, descriptor in zip(self.paths, self.descriptors, strict=True):
+            opened, named = os.fstat(descriptor), path.lstat()
+            if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino) or path.resolve(strict=True) != path:
+                raise MaintenanceRecoveryRefused('continuing production exclusion identity changed')
+            probe = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise MaintenanceRecoveryRefused('continuing production exclusion was released')
+            finally:
+                os.close(probe)
+
+    def __exit__(self, *_args):
+        self.active = False
+        for descriptor in reversed(self.descriptors):
+            os.close(descriptor)
+        self.descriptors.clear()
+
+
+def _production_marker(path, reference, lease):
+    """Complete-file/no-replace publication; retain prepared bytes on interruption."""
+    from lattice.production_writer_boundary import _document
+    lease.check()
+    expected = {'qualification': reference}
+    try:
+        existing = _document(path)[1]
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if existing != expected:
+            raise MaintenanceRecoveryRefused('existing production marker differs')
+        # A previous link may have become visible just before directory fsync failed.
+        sync_directory(path.parent)
+        return
+    raw = (json.dumps(expected, sort_keys=True) + '\n').encode()
+    prepared = path.with_name(path.name + '.prepared-' + uuid.uuid4().hex)
+    with prepared.open('xb') as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(raw)
+        stream.flush()
+        sync_file(stream.fileno())
+    lease.check()
+    os.link(prepared, path, follow_symlinks=False)
+    sync_directory(path.parent)
+
+
+def admit_production_writers(plan_path, qualification, *, validator, fault=None):
+    """Install four markers through the existing installer maintenance boundary.
+
+    Call inside the exact installed interpreter with the independently reviewed
+    C19 validator module and the sealed qualification reference. Importing this
+    caller starts nothing. Repeating this same call resumes partial publication.
+    No native initialization, service selection, restore or admission generation.
+    """
+    from lattice.production_writer_boundary import MARKER, _document, admission
+
+    def verify(reference):
+        actual, value = _document(reference['ref'])
+        if actual != reference:
+            raise MaintenanceRecoveryRefused('production transition bound bytes changed: ' + reference['ref'])
+        return value
+
+    plan_reference, plan = _document(plan_path)
+    config = verify(plan['configuration'])
+    if qualification['ref'] != config['closure_qualification']:
+        raise MaintenanceRecoveryRefused('production transition qualification path differs')
+    document = verify(qualification)
+    if document['allocation_accounting']['production_basis']['inputs'] != plan:
+        raise MaintenanceRecoveryRefused('production transition plan differs from sealed admission')
+    roots = {'worker_root': Path(config['control_root']),
+             **{key: Path(config['backend'][key]) for key in ('repository', 'control', 'kit')}}
+    # Capture the reviewed execution closure, including the external validator,
+    # without importing a producer or creating a new qualification authority.
+    validator_home = Path(validator.__file__).resolve(strict=True).parent
+    entry_paths = [Path(__file__).resolve(strict=True),
+                   *(validator_home / name for name in
+                     ('validator.py', 'native_witnesses.py', 'evidence.py', 'initialize.py'))]
+    entries = {str(path): exact_sha256(path) for path in entry_paths}
+    sealed_sources = {item['ref']: item['sha256'] for item in document['generated_object']['sources']}
+    if any(sealed_sources.get(str(path)) != entries[str(path)] for path in entry_paths[1:]):
+        raise MaintenanceRecoveryRefused('production validator differs from sealed admission source closure')
+    intent = dict(plan=plan_reference, qualification=qualification, entries=entries)
+    with maintenance_lock(), _ProductionExclusion(roots) as lease:
+        # Validate actual installed origins/configuration/source/domain identities
+        # before any marker write, including recovery and completed retries.
+        admission(config, qualification=qualification, require_markers=False)
+        record = read_maintenance_record()
+        if record is not None:
+            if record['phase'] != 'production-admitting' or record.get('production_markers') != intent:
+                raise MaintenanceRecoveryRefused('another maintenance or changed production transition is retained')
+        else:
+            present = [(root / MARKER).exists() for root in roots.values()]
+            if any(present):
+                if not all(present):
+                    raise MaintenanceRecoveryRefused('partial markers lack retained installer transition')
+                lease.check()
+                return admission(config, qualification=qualification)
+            # The untouched initialized footprint is meaningful only at this
+            # boundary. Once active, ordinary writers may legitimately add data.
+            validator.validate(document, plan)
+            lease.check()
+            write_maintenance_record(phase='production-admitting',
+                prior=capture_publication_state(), snapshot=None,
+                target=Path(plan['runtime']), target_version=installed_runtime_version(Path(plan['runtime'])),
+                extra={'production_markers': intent})
+        # Rebind retained immutable inputs on every continuation. Do not rerun
+        # initial-footprint validation against an already activated domain.
+        for reference in document['generated_object']['sources']:
+            path = Path(reference['ref'])
+            if exact_sha256(path) != reference['sha256'] or path.resolve(strict=True) != path:
+                raise MaintenanceRecoveryRefused('production admission input changed: ' + str(path))
+        census = verify(plan['legacy_census'])
+        for item in census['instances']:
+            verify(dict(ref=item['origin'], revision=None, sha256=item['sha256']))
+        for item in census['retained_requests']:
+            verify(dict(ref=item['request'], revision=None, sha256=item['request_sha256']))
+        # Retained native witnesses remain retrospective evidence, never live
+        # native admission or a replacement for reservation/capacity checks.
+        observations = validator.NativeWitnesses().replay(plan)
+        if set(observations) != set(validator.CASES):
+            raise MaintenanceRecoveryRefused('required retained native lifecycle coverage missing')
+        for name, value in observations.items():
+            store, observation = value['store'], value['observation']
+            if (observation.get('observation_errors') or observation.get('groups')
+                    or any(observation.get('kernel', {}).values())
+                    or any(observation.get('exclusion', {}).get(key) is not True
+                           for key in ('worker', 'repository'))):
+                raise MaintenanceRecoveryRefused('unfinished retained native lifecycle: ' + name)
+            if validator.CASES[name] != 'escaped-refusal':
+                ledger = store.get('ledger')
+                if not ledger or ledger.get('registrations') or ledger.get('integrity') not in ([['ok']], [('ok',)]):
+                    raise MaintenanceRecoveryRefused('unfinished retained native registrations: ' + name)
+            if not value['loaded'] or 'lattice.backup_operator' not in value['loaded']:
+                raise MaintenanceRecoveryRefused('retained imported origin witness missing')
+        verify(plan_reference)
+        verify(qualification)
+        for index, root in enumerate(roots.values(), 1):
+            _production_marker(root / MARKER, qualification, lease)
+            if fault is not None:
+                fault(index)
+        lease.check()
+        result = admission(config, qualification=qualification)
+        # Clearing operational intent never restores old bytes or removes markers.
+        # If interrupted here, continuation accepts writes since activation.
+        clear_maintenance_record()
+        return result
 
 
 def default_candidate_verification(target: Path, snapshot: Path | None) -> None:
