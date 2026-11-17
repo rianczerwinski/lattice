@@ -466,7 +466,7 @@ class SnapshotIndex:
         # work state, never reusable completion or membership authority.
         self._temporary = None
         if work_path is None:
-            self._temporary = tempfile.TemporaryDirectory(prefix="lattice-snapshot-index-", dir=directory)
+            self._temporary = recovery_temporary_directory(prefix="lattice-snapshot-index-", dir=directory)
             work_path = Path(self._temporary.name) / "work.sqlite3"
         else:
             work_path = Path(work_path)
@@ -572,3 +572,8 @@ class SnapshotIndex:
         """).fetchone()
         if row:
             raise OSError(f"Lattice snapshot file disagrees with its inventory: {row[0]}")
+
+
+def recovery_temporary_directory(**kwargs):
+    from .protected_recovery import temporary_directory
+    return temporary_directory(**kwargs)

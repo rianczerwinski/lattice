@@ -235,6 +235,7 @@ def atomic(path, value):
     """Preserve interrupted temporaries for diagnosis; publish only synced bytes."""
     path = Path(path)
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    before_effect((temporary,), 'repository.atomic-temporary')
     from .allocation_members import member_effect
     with member_effect(path, temporary):
         observer = allocation_observer()
@@ -409,6 +410,11 @@ class Repository:
         Disk and free space are sampled once per second. No hard native RSS or
         total-job disk cap is claimed. The enclosing worker must supervise it.
         """
+        from .allocation_retirement import _ACTIVE
+        from .protected_recovery import RecoveryCoverage
+        recovery = _ACTIVE.get()
+        if isinstance(recovery, RecoveryCoverage):
+            recovery.native_command(self, arguments)
         self.commands += 1
         token = uuid.uuid4().hex
         home = self.control / ('native-' + token)
@@ -593,6 +599,7 @@ class Repository:
         payload = getattr(self, 'admission_scratch', None) or getattr(self, 'payload_scratch', None)
         if payload is not None:
             payload.claim(target, 'readback')
+        before_effect((target,), 'repository.readback')
         target.mkdir(mode=0o700)
         if payload is not None:
             payload.created(target)

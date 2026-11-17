@@ -189,6 +189,8 @@ class VerifierWorkspace:
                 raise OSError('verifier workspace is pre-existing/unclassified')
             # Classification is durable before any workspace allocation.
             self.home = self.repo.control / ('verification-' + self.token)
+            from .allocation_retirement import before_effect
+            before_effect((self.home, self.path), 'repository.verifier-workspace')
             self.home.mkdir(mode=0o700)
             atomic(self.home / 'request.json', self.binding)
             # The request binds retention before any readback/native contents.

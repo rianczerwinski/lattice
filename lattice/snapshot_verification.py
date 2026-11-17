@@ -959,7 +959,7 @@ def verify_historical_restore(connection: sqlite3.Connection, blobs_root: Path, 
         value = strict_json_loads(pointer)
         if canonical_bytes(value) != pointer:
             fail('historical pointer is not canonical')
-        with tempfile.TemporaryDirectory(prefix='lattice-independent-restore-',dir=spool_directory) as temporary, closing(validation_spool(Path(temporary)/'spool.sqlite3',limits)) as spool:
+        with recovery_temporary_directory(prefix='lattice-independent-restore-',dir=spool_directory) as temporary, closing(validation_spool(Path(temporary)/'spool.sqlite3',limits)) as spool:
             version = supported_schema(connection)
             contracts,counts = schema_and_ledger(connection,spool,{'schema_version':version},limits)
             required_objects(connection,spool,root,limits,membership=False)
@@ -1140,7 +1140,7 @@ def verify_snapshot_v5(root: Path, *, limits: ValidationLimits = ValidationLimit
         has_admissions = 'admissions.jsonl' in streams
         if set(streams) != {'recovery.jsonl','retained.jsonl','executions.jsonl'} | ({'admissions.jsonl'} if has_admissions else set()):
             fail('membership stream set differs')
-        with tempfile.TemporaryDirectory(prefix='lattice-independent-v5-', dir=spool_directory) as temporary, closing(job_connect(Path(temporary)/'spool.sqlite3', spool=True)) as spool:
+        with recovery_temporary_directory(prefix='lattice-independent-v5-', dir=spool_directory) as temporary, closing(job_connect(Path(temporary)/'spool.sqlite3', spool=True)) as spool:
             spool.execute('PRAGMA cache_size=-2048')
             spool.execute('PRAGMA temp_store=FILE')
             spool.execute('PRAGMA temp.cache_size=-2048')
@@ -1293,3 +1293,6 @@ def verify_snapshot_v5(root: Path, *, limits: ValidationLimits = ValidationLimit
         raise
     except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, sqlite3.Error, OSError) as error:
         raise SnapshotValidationError('invalid/resource-limited Backup/5 input: ' + str(error)) from error
+
+
+from .snapshot_index import recovery_temporary_directory

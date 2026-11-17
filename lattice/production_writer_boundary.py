@@ -158,6 +158,9 @@ def retained_entry(function):
 
 def before_effect(scopes, route, coverage):
     """A late protected writer registers durably or refuses before its effect."""
+    from .protected_recovery import RecoveryCoverage
+    if isinstance(coverage, RecoveryCoverage):
+        coverage.validate_effect(scopes, route)
     for scope in scopes:
         scope = Path(scope).absolute()
         for root in (scope, *scope.parents):

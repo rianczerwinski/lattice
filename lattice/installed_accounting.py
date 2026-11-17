@@ -23,7 +23,7 @@ from .native_settlement import canonical, digest, source
 # Exact relevant modules, rather than the whole package revision. Changes to an
 # unrelated model catalog do not invalidate accounting qualification. The parent
 # qualifies this declared closure, including native/late writers, independently.
-SOURCES = frozenset(('allocation_inventory', 'inventory_entry', 'installed_accounting', 'allocation_members',
+SOURCES = frozenset(('snapshot', 'verifier_workspace', 'protected_recovery', 'restore_custody', 'backup_recovery', 'cli', 'allocation_inventory', 'inventory_entry', 'installed_accounting', 'allocation_members',
     'allocation_retirement', 'allocation_coverage', 'backup_allocation',
     'backup_worker', 'backup_repository', 'snapshot_capture', 'snapshot_index',
     'snapshot_repository', 'repository_online', 'repository_checkpoint',
@@ -49,6 +49,9 @@ def preopen_family(ledger, paths):
     paths = tuple(map(Path, paths))
     if len(paths) > 32:
         raise OSError('finite SQLite/control family required')
+    shared_preopen = getattr(ledger, 'preopen_family', None)
+    if shared_preopen is not None:
+        return shared_preopen(paths)
     with ledger.observation(), ledger.serialized():
         if ledger.get('phase') != 'sealed':
             raise OSError('SQLite writer requires synchronized original baseline')

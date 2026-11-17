@@ -502,7 +502,7 @@ def materialized_snapshot_database(snapshot_root: Path, manifest: dict[str, Any]
     if manifest.get("contract_version") not in {"LatticeBackup/3.0", "LatticeBackup/4.0"}:
         inventory = manifest.get("inventory", [])
         declared = {item["path"] for item in inventory} if isinstance(inventory, list) else set()
-        with tempfile.TemporaryDirectory(prefix="lattice-snapshot-database-", dir=current_resources().directory if current_resources() else None) as temporary_root:
+        with recovery_temporary_directory(prefix="lattice-snapshot-database-", dir=current_resources().directory if current_resources() else None) as temporary_root:
             database = Path(temporary_root) / SNAPSHOT_DATABASE
             with resource_file(database, sqlite=True):
                 _copy_regular(snapshot_root / SNAPSHOT_DATABASE, database, durable=False)
@@ -518,7 +518,7 @@ def materialized_snapshot_database(snapshot_root: Path, manifest: dict[str, Any]
     descriptor = manifest.get("database")
     if not isinstance(descriptor, dict) or set(descriptor) != {"path", "encoding", "sha256", "byte_count"} or descriptor.get("path") != COMPRESSED_SNAPSHOT_DATABASE or descriptor.get("encoding") != "gzip":
         raise OSError("compressed snapshot database descriptor is malformed")
-    with tempfile.TemporaryDirectory(prefix="lattice-snapshot-database-", dir=current_resources().directory if current_resources() else None) as temporary_root:
+    with recovery_temporary_directory(prefix="lattice-snapshot-database-", dir=current_resources().directory if current_resources() else None) as temporary_root:
         database = Path(temporary_root) / SNAPSHOT_DATABASE
         with resource_file(database, sqlite=True):
             _decompress_database(snapshot_root / COMPRESSED_SNAPSHOT_DATABASE, database, descriptor)
@@ -801,7 +801,7 @@ def temporary_restored_snapshot(snapshot_root: Path, *, limits: InventoryLimits 
     file; the immutable source snapshot remains the recovery authority.
     """
 
-    with tempfile.TemporaryDirectory(prefix="lattice-upgrade-migration-") as temporary:
+    with recovery_temporary_directory(prefix="lattice-upgrade-migration-") as temporary:
         root = Path(temporary) / "data"
         _restore_snapshot(snapshot_root, root, durable=False, limits=limits)
         yield root
@@ -961,3 +961,6 @@ def create_online_snapshot(*args, **kwargs):
     """Explicit online capture opt-in; guarded create_snapshot is unchanged."""
     from .snapshot_capture import create_online_snapshot as capture
     return capture(*args, **kwargs)
+
+
+from .snapshot_index import recovery_temporary_directory
