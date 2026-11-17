@@ -231,7 +231,9 @@ class ConversationService:
     def preview(self, conversation_id: str, *, policy: str | None = None, include_steering: bool = True, effect_dispositions: list[dict] | None = None, context_selection: dict | None = None, route: dict | None = None) -> dict:
         conversation, rounds, target, steering, completed, invocations, sources, artifacts, observations, uncertain = self._history(conversation_id)
         selected_policy = policy or conversation['recovery_policy']
-        default_route = json.loads(conversation['route_json'])
+        # Additive defaults describe the same historical route, not new authority.
+        # Normalize for comparison without rewriting its retained declaration.
+        default_route = ProviderRoute.model_validate(json.loads(conversation['route_json'])).model_dump(mode='json')
         selected_route = ProviderRoute.model_validate(route or default_route).model_dump(mode='json')
         if selected_route['route_kind'] != 'execution' or selected_route['execution_profile'] == 'native-continuation':
             raise LatticeConflict('select a fresh executable route; native ancestry is bound by recovery eligibility')
@@ -374,7 +376,9 @@ class ConversationService:
                 for decision in decisions:
                     decision['reason_sha256'] = sha256_json(decision)
                 material['confirmation_reasons'] += decisions
-                material['required_confirmations'] = [r for r in material['confirmation_reasons'] if route_changed or not r['code'].startswith('authority.')]
+                effort_only = route_changed and {k for k in selected_route if selected_route[k] != default_route[k]} == {'effort'}
+                material['required_confirmations'] = [r for r in material['confirmation_reasons']
+                    if (route_changed and not effort_only) or not r['code'].startswith('authority.')]
             except LatticeConflict as error:
                 material['blockers'].append({'code':'context_limit' if 'exceeds' in str(error) else 'context_binding','detail':str(error)})
                 material['required_confirmations'] = []
