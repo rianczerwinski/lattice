@@ -141,8 +141,9 @@ def test_bridge_checks_final_growth_propagates_native_floor_and_fds(tmp_path, mo
     free = [40*G]
     monkeypatch.setattr(pressure.shutil, 'disk_usage', lambda _: SimpleNamespace(free=free[0]))
     class Repo:
-        def __init__(self, *args, limits, cancel, inherited_fds):
+        def __init__(self, *args, limits, cancel, inherited_fds, native_route_required):
             self.path = Path(args[0]); self.control = Path(args[2]); self.cancel = cancel
+            assert native_route_required is False  # This fixture declares the ordinary, unmanaged route.
             assert limits.min_free_bytes == 10*G and len(inherited_fds) == 2
             for fd in inherited_fds: os.fstat(fd)
             assert cancel() is False

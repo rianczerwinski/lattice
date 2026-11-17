@@ -26,6 +26,7 @@ def repo(tmp_path):
     item.binary = item.kit / 'not-executed'
     item.repository_id = 'a' * 64
     item.limits = repository.RepositoryLimits(min_free_bytes=1, command_seconds=30)
+    item.native_route_required = False
     item.inherited_fds = ()
     item._operation = item._lock = None
     item.commands = 0
