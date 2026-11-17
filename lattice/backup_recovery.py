@@ -47,7 +47,7 @@ def candidate(path, *, source, operator=None):
 
 
 @contextmanager
-def repository_store(*, source, operator=None, repository=None, kit=None, control=None):
+def repository_store(*, source, operator=None, repository=None, kit=None, control=None, inherited_fds=()):
     """Open configured custody, or an explicitly supplied separately retained kit.
 
     Control is rebuildable and may be fresh; repository and kit must exist.
@@ -80,7 +80,7 @@ def repository_store(*, source, operator=None, repository=None, kit=None, contro
     for path in paths[:2]:
         if not path.is_dir():
             raise OSError('recovery custody unavailable: ' + str(path))
-    store = Checkpoints(Repository(*paths, limits=RepositoryLimits(**backend.get('limits', {}))))
+    store = Checkpoints(Repository(*paths, limits=RepositoryLimits(**backend.get('limits', {})), inherited_fds=inherited_fds))
     try:
         yield store
     finally:

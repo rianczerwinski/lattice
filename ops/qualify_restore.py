@@ -78,8 +78,9 @@ def _wait_health(base_url: str, *, previous_boot_id: str | None = None, timeout:
     raise RestoreQualificationFailure(f"Lattice service did not reach the required health generation: {last}")
 
 
-def _run_json(command: list[str], *, environment: dict[str, str]) -> dict[str, Any]:
-    completed = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+def _run_json(command: list[str], *, environment: dict[str, str], pass_fds=(), runner=None) -> dict[str, Any]:
+    runner = subprocess.run if runner is None else runner
+    completed = runner(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, pass_fds=tuple(dict.fromkeys(pass_fds)))
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).decode("utf-8", errors="replace")[-8000:]
         raise RestoreQualificationFailure(f"installed command failed: {' '.join(command)}: {detail}")
@@ -92,8 +93,8 @@ def _run_json(command: list[str], *, environment: dict[str, str]) -> dict[str, A
     return value
 
 
-def _project_batch_request(project_id: str, operation_key: str, marker: str, parent_id: str) -> dict[str, Any]:
-    route = {"provider": "openai", "model": "gpt-5.6-sol", "harness": "codex", "effort": "high", "execution_profile": "compiled-fresh", "tools": [], "permissions": [], "workspace": None, "sandbox": "read-only", "approval_policy": "never", "network_policy": "disabled"}
+def _project_batch_request(project_id: str, operation_key: str, marker: str, parent_id: str, *, route: dict[str, Any] | None = None) -> dict[str, Any]:
+    route = route if route is not None else {"provider": "openai", "model": "gpt-5.6-sol", "harness": "codex", "effort": "high", "execution_profile": "compiled-fresh", "tools": [], "permissions": [], "workspace": None, "sandbox": "read-only", "approval_policy": "never", "network_policy": "disabled"}
     return {
         "batch_id": f"batch_{uuid.uuid5(uuid.NAMESPACE_URL, operation_key).hex}",
         "specifications": [{
@@ -112,8 +113,8 @@ def _project_batch_request(project_id: str, operation_key: str, marker: str, par
     }
 
 
-def _project_continuation(client: LatticeClient, *, project_id: str, operation_key: str, marker: str, parent_id: str, timeout: float) -> dict[str, Any]:
-    request = _project_batch_request(project_id, operation_key, marker, parent_id)
+def _project_continuation(client: LatticeClient, *, project_id: str, operation_key: str, marker: str, parent_id: str, timeout: float, route: dict[str, Any] | None = None) -> dict[str, Any]:
+    request = _project_batch_request(project_id, operation_key, marker, parent_id, route=route)
     preview = client._request("POST", "/api/v1/invocation-batches/preview", request)
     reasons = preview.get("confirmation_reasons") if isinstance(preview, dict) else None
     if not isinstance(reasons, list) or reasons:
@@ -420,4 +421,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] in {"native-restore", "native-verify", "native-continue"}:
+        from qualify_restore_native import main as native_main
+        raise SystemExit(native_main(sys.argv[1:]))
     raise SystemExit(main())

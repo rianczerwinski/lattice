@@ -12,6 +12,7 @@ This is a trusted same-user Unix process contract, not a hostile-process sandbox
 from __future__ import annotations
 
 from .allocation_retirement import before_effect, write_route
+from .production_writer_boundary import retained_entry
 
 from contextlib import closing, ExitStack
 from dataclasses import asdict, dataclass
@@ -321,8 +322,9 @@ class BackupWorker:
     def __init__(self, root: Path, *, launch_adapter=None):
         self.launch_adapter = launch_adapter
         self.root = root.expanduser().absolute()
-        before_effect((self.root,), 'worker.constructor-unclassified')
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self.root.is_dir():
+            before_effect((self.root,), 'worker.constructor-unclassified')
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.is_symlink():
             raise OSError('backup control root is redirected')
         self.root = self.root.resolve()
@@ -1053,6 +1055,7 @@ def _finalization_refusal(state, reason):
         state.update(state='refused', failure=reason)
 
 
+@retained_entry
 def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_fd=None):
     # worker.lock is already exclusively inherited. Wait out an observational
     # probe instead of letting that probe crash the only permitted supervisor.
@@ -1387,6 +1390,7 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
                         os.close(source_lease)
 
 
+@retained_entry
 def _capture(home, attempt_id, inherited_fds=(), *, managed_operation_fd=None):
     # EOF after launcher/supervisor loss cannot leave a free-running capture.
     # No parent PID test or PID-based signal is involved.

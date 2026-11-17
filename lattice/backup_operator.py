@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 
 from . import backup_worker as worker
+from .production_writer_boundary import operator_entry, resume_entry
 from .canonical import canonical_bytes, strict_json_loads
 from .snapshot_capture import CaptureLimits
 from .snapshot_index import InventoryLimits, read_bounded_document
@@ -94,7 +95,7 @@ def configuration(path):
     value = strict_json_loads(raw)
     required = {'contract_version', 'source', 'control_root', 'reason', 'worker_limits',
                 'capture_limits', 'max_age_seconds', 'volume_reservation_required'}
-    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {'row_limits', 'source_revision', 'backend', 'integrity', 'closure_qualification'}:
+    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {'row_limits', 'source_revision', 'backend', 'integrity', 'closure_qualification', 'writer_boundary'}:
         raise ValueError('backup operator configuration fields differ')
     if value['contract_version'] != 'BackupOperator/1.0':
         raise ValueError('unsupported backup operator configuration')
@@ -105,6 +106,10 @@ def configuration(path):
         raise ValueError('backup operator reason required')
     if type(value['volume_reservation_required']) is not bool:
         raise ValueError('volume reservation requirement must be explicit')
+    if 'writer_boundary' in value:
+        if (not isinstance(value['writer_boundary'], str) or not Path(value['writer_boundary']).is_absolute()
+                or 'closure_qualification' not in value or value.get('backend', {}).get('kind') != 'restic-online-v1'):
+            raise ValueError('supported writer boundary requires exact repository admission')
     if 'closure_qualification' in value:
         admission_path = value['closure_qualification']
         if not isinstance(admission_path, str) or not Path(admission_path).is_absolute():
@@ -157,6 +162,7 @@ def configure_online(base, output, *, repository, kit, control, max_bytes, max_s
     return {'state': 'configured', 'configuration': str(output.resolve()), 'backend': backend['kind']}
 
 
+@operator_entry
 def start(config_path, *, lease_fds=(), external_paths=(), reason=None):
     path, config = configuration(config_path)
     if reason is not None and (not isinstance(reason, str) or not reason.strip()):
@@ -190,9 +196,13 @@ def start(config_path, *, lease_fds=(), external_paths=(), reason=None):
             'request': str(control.home(job) / 'request.json')}
 
 
+@resume_entry
 def resume(control_root, job_id, *, lease_fds=()):
-    controller = worker.BackupWorker(control_root)
-    request = worker._read(controller.home(job_id) / 'request.json')
+    # Read retained authority before constructing a controller or touching controls.
+    if not isinstance(job_id, str) or len(job_id) != 32 or any(c not in '0123456789abcdef' for c in job_id):
+        raise ValueError('invalid backup job identity')
+    root = control_root.expanduser().resolve(strict=True)
+    request = worker._read(root / job_id / 'request.json')
     consumer = request.get('consumer')
     if not consumer or consumer.get('contract_version') != 'BackupOperatorRequest/1.0':
         raise ValueError('job lacks retained backup operator configuration')

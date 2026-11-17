@@ -37,6 +37,9 @@ def route_coverage(coverage):
 
 def before_effect(scopes, route):
     coverage = _ACTIVE.get()
+    scopes = tuple(map(str, scopes))
+    from .production_writer_boundary import before_effect as supported_effect
+    supported_effect(scopes, route, coverage)
     if coverage is None:
         return None  # Unmediated routes cannot be qualified for retirement.
     scopes = tuple(map(str, scopes))

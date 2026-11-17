@@ -2595,7 +2595,8 @@ def prepare_scheduled_components(target: Path, sources: ScheduledSources | None)
          "p=Path(c['control_root']); "
          "p=next(x for x in (p,*p.parents) if x.exists()); "
          "assert p.stat().st_dev==root.stat().st_dev, 'control volume differs'; "
-         "o.verifier_module()",
+         "o.verifier_module(); "
+         "o.launch_adapter(c)",
          str(home / 'operator.json'), str(DEFAULT_DATA_ROOT)], cwd=target, capture=True)
     if (exact_sha256(target / 'runtime.json') != runtime_hash
             or exact_sha256(target / '.venv/bin/python') != interpreter_hash

@@ -224,6 +224,9 @@ def _adopt_execution(home, request, binding, state, repo, *, expected_digest=Non
 
 
 def run(config, *, lease_fds=(), adopt_invocation=None, expected_request_sha256=None):
+    if config.get('writer_boundary') is not None:
+        from .backup_operator import ManagedRouteUnavailable
+        raise ManagedRouteUnavailable('protected integrity writer requires separately mediated admission before preparation')
     if (adopt_invocation is None) != (expected_request_sha256 is None):
         raise ValueError('integrity adoption requires invocation and expected original request digest')
     if expected_request_sha256 is not None:

@@ -4,6 +4,7 @@ Normal outcome and recovered accounting are deliberately separate records. A
 supervisor's verified zero-exit payload is a candidate, never success authority.
 The supervisor seals its final disposition only after all its late checks.
 """
+from .production_writer_boundary import retained_entry
 import os
 from pathlib import Path
 import sys
@@ -270,6 +271,7 @@ def _finish_owned(home, attempt_id, qualification, ownership, lease, tail):
         return tail.body['result']
 
 
+@retained_entry
 def resume_finalizer(home, attempt_id):
     """Explicit resume dispatches an independent owner, never capture/native work."""
     import plistlib
@@ -336,6 +338,7 @@ def _startup_gate(path, deadline):
             time.sleep(min(0.1,max(0,deadline-time.monotonic())))
 
 
+@retained_entry
 def main(home, attempt_id):
     from . import backup_worker as worker
     from .recovered_quiescence import worker_ownership
@@ -405,6 +408,7 @@ def main(home, attempt_id):
             os.close(fd)
 
 
+@retained_entry
 def entry(home, attempt_id):
     return main(home,attempt_id)
 

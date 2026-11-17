@@ -109,6 +109,8 @@ class InstalledQualifier:
         admission = document.get('allocation_accounting')
         if not isinstance(admission,dict) or admission.get('contract_version') != CONTRACT:
             raise CoverageChanged('independent installed allocation qualification missing')
+        from .production_writer_boundary import admission as writer_admission
+        writer_admission(request.get('consumer', {}).get('configuration', {}), qualification=self.reference)
         self.admission = admission
         self.domain = dict(repository=str(ledger.repository),
             repository_identity=list(ledger.lease.identity),control=request['backend']['control'],

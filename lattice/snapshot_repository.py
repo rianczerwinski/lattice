@@ -302,11 +302,19 @@ class Repository:
         # copies even when capture or supervisor exits abruptly.
         self.native_route_required = native_route_required
         self.inherited_fds = tuple(dict.fromkeys(inherited_fds))
+        from .restore_custody import inherited as restore_custody
+        custody = restore_custody() if os.environ.get("LATTICE_RESTORE_FOREGROUND") == "1" else None
+        self.restore_foreground = custody is not None
+        if custody is not None and custody["fd"] not in self.inherited_fds:
+            raise OSError("restore reservation missing at Repository construction")
         for fd in self.inherited_fds:
             os.fstat(fd)
         self.path, self.kit, self.control = (Path(p).absolute() for p in (repository, kit, control))
         if any(p.is_symlink() for p in (self.path, self.kit, self.control)):
             raise OSError('redirected repository/control/kit')
+        from .allocation_retirement import _ACTIVE
+        from .production_writer_boundary import before_effect as supported_effect
+        supported_effect((self.path, self.kit, self.control), 'repository.entry', _ACTIVE.get())
         self.limits, self.cancel, self.fault = limits, cancel, fault
         # Existing control roots are anchors, not a writer over every retained
         # descendant. Actual files/native homes are registered before effects.
@@ -327,12 +335,15 @@ class Repository:
             raise OSError('wrong native repository')
 
     @classmethod
-    def initialize(cls, repository, kit, control, *, binary, limits=RepositoryLimits()):
+    def initialize(cls, repository, kit, control, *, binary, limits=RepositoryLimits(), inherited_fds=()):
         """One-time local setup; kit copies recover without the source installation.
 
         This creates new fixture/deployment material only. Existing credentials,
         kits and repositories are never overwritten or edited.
         """
+        inherited_fds = tuple(dict.fromkeys(inherited_fds))
+        for fd in inherited_fds:
+            os.fstat(fd)
         repository, kit, control = (Path(p).absolute() for p in (repository, kit, control))
         for a, b in ((repository, kit), (repository, control), (kit, control)):
             if a == b or a.is_relative_to(b) or b.is_relative_to(a):
@@ -355,7 +366,7 @@ class Repository:
         item.path, item.kit, item.control = repository, kit, control
         item.binary, item.limits = kit / 'restic', limits
         item.cancel, item.commands = None, 0
-        item.inherited_fds = ()
+        item.inherited_fds = inherited_fds
         item.native_route_required = False
         item.run(['init', '--repository-version', '2'])
         config = strict_json_loads(item.run(['cat', 'config']).read_bytes())
@@ -363,7 +374,7 @@ class Repository:
                'repository_id': config['id'], 'binary_sha256': identity(item.binary)[0],
                'native_version': item.run(['version']).read_text().strip(),
                'retention': 'all native snapshots; no pruning', 'key_file': 'password'})
-        return cls(repository, kit, control, limits=limits)
+        return cls(repository, kit, control, limits=limits, inherited_fds=inherited_fds)
 
     @contextmanager
     def operation(self, lease=None):
@@ -435,7 +446,7 @@ class Repository:
                 if payload is not None:
                     payload.created(stdout)
                 process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                           start_new_session=native is None, pass_fds=descriptors)
+                                           start_new_session=native is None and not getattr(self, "restore_foreground", False), pass_fds=descriptors)
                 command_error = settlement_error = None
                 try:
                     if native is not None:
@@ -474,11 +485,11 @@ class Repository:
                     command_error = error
                     try:
                         if process.poll() is None:
-                            process.terminate() if native is not None else os.killpg(process.pid, signal.SIGTERM)
+                            process.terminate() if native is not None or getattr(self, "restore_foreground", False) else os.killpg(process.pid, signal.SIGTERM)
                             try:
                                 process.wait(timeout=2)
                             except subprocess.TimeoutExpired:
-                                process.kill() if native is not None else os.killpg(process.pid, signal.SIGKILL)
+                                process.kill() if native is not None or getattr(self, "restore_foreground", False) else os.killpg(process.pid, signal.SIGKILL)
                                 process.wait(timeout=2)
                     except BaseException as termination:
                         command_error = BaseExceptionGroup('native command and termination failed', [error, termination])

@@ -5,6 +5,7 @@ Immutable native application records bind each protocol boundary. A consumed
 gate is never repaired into permission to run again. Recovery is H6's separate
 fresh-exclusion path, never launchctl kickstart, status, or group-absence proof.
 """
+from .production_writer_boundary import retained_entry
 from contextlib import closing
 from dataclasses import dataclass
 import array
@@ -347,6 +348,7 @@ class LaunchdAdapter:
             endpoint.rmdir()
 
 
+@retained_entry
 def bootstrap(home, attempt_id):
     """Run as launchd's foreground job leader, then supervise in this process."""
     from . import backup_worker as worker

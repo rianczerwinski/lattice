@@ -435,6 +435,10 @@ def command_backup_legacy(args: argparse.Namespace) -> int:
 
 
 def command_restore(args: argparse.Namespace) -> int:
+    from .restore_custody import descriptors
+    inherited_fds = descriptors()
+    if inherited_fds:
+        os.environ["LATTICE_RESTORE_FOREGROUND"] = "1"
     config = LatticeConfig.from_environment()
     destination = Path(args.to).expanduser()
     from .backup_recovery import settings, limits as recovery_limits, discover, repository_store, native_candidate, retained_native_reference
@@ -450,7 +454,7 @@ def command_restore(args: argparse.Namespace) -> int:
     destination = destination.absolute()
     if native_reference or not args.snapshot or any((args.repository, args.recovery_kit, args.recovery_control)):
         with repository_store(source=config.data_root, operator=operator, repository=args.repository,
-                              kit=args.recovery_kit, control=args.recovery_control) as store:
+                              kit=args.recovery_kit, control=args.recovery_control, inherited_fds=inherited_fds) as store:
             retained = retained_native_reference(raw)
             if args.snapshot:
                 if not native_reference:

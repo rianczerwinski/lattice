@@ -115,6 +115,11 @@ def _runtime_settings(runtime: Path, *, data_root: Path) -> ScheduledSettings:
     path, operator = configuration(home / 'operator.json')
     if Path(operator['source']).resolve() != data_root.expanduser().resolve() or operator['volume_reservation_required'] is not True:
         raise ValueError('scheduled operator source/reservation binding differs')
+    if operator.get('writer_boundary') is not None:
+        from .production_writer_boundary import _document
+        boundary = _document(operator['closure_qualification'])[1]['allocation_accounting']['supported_writers']
+        if boundary['runtime'] != str(target):
+            raise RuntimeError('scheduled executable and protected domain differ')
     return ScheduledSettings(target, home, home / 'lattice_backup.py', home / 'storage.py', path, operator)
 
 
