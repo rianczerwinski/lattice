@@ -82,6 +82,21 @@ class LatticeClient:
     def conversation_observations(self, conversation_id: str, *, after: int = 0, limit: int = 100):
         return self._request("GET",f"/api/v1/conversations/{urllib.parse.quote(conversation_id,safe='')}/observations?"+urllib.parse.urlencode({"after":after,"limit":limit}))
 
+    def inquiry_create(self, request):
+        payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
+        return self._request('POST', '/api/v1/inquiries', payload)
+
+    def inquiry(self, inquiry_id: str):
+        return self._request('GET', '/api/v1/inquiries/' + urllib.parse.quote(inquiry_id, safe=''))
+
+    def inquiry_list(self, project_id: str | None = None):
+        query = '?' + urllib.parse.urlencode({'project_id': project_id}) if project_id else ''
+        return self._request('GET', '/api/v1/inquiries' + query)
+
+    def inquiry_control(self, inquiry_id: str, request):
+        payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
+        return self._request('POST', '/api/v1/inquiries/' + urllib.parse.quote(inquiry_id, safe='') + '/control', payload)
+
     def work_propose(self, request: Any) -> dict[str, Any]:
         from .cumulative_work_contracts import WorkProposalV1, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, cumulative_work_id
 

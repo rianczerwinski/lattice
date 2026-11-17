@@ -53,6 +53,21 @@ Service readiness is independent of optional provider installations. `/api/healt
 
 The implemented durable-run control plane and repository cockpit, together with the remaining work required before Lattice can replace provider-native coding surfaces as the ordinary UX, are specified in [`DURABLE-WORK-AND-PRIMARY-UX-PLAN.md`](DURABLE-WORK-AND-PRIMARY-UX-PLAN.md).
 
+## Delegated inquiry
+
+`lattice inquiry` attaches a service-owned asker to an existing respondent conversation. The asker can read rounds, ask follow-ups, inspect diagnostics, steer, interrupt and continue retained requests, then report its result. Its decisions and operation receipts live in the existing event/conversation ledger; ending the launching chat does not end the service's work. Inquiry creation requires the owning project/task, assignment, retained authorization, respondent identity and a stable idempotency key. The default asker is the available Sol 6.1 subscription route; explicit routes remain pinned.
+
+```bash
+lattice inquiry create --request inquiry.json
+lattice inquiry list
+lattice inquiry show INQUIRY_ID
+lattice inquiry pause INQUIRY_ID
+lattice inquiry resume INQUIRY_ID
+lattice inquiry stop INQUIRY_ID
+```
+
+The first slice transports scoped controls through structured operator turns; it does not yet expose native MCP tools, automated lieutenant supervision or cockpit inquiry controls. Those extend the same operations under the [delegated-inquiry design](DURABLE-WORK-AND-PRIMARY-UX-PLAN.md#delegated-inquiry-and-backend-harness-normalization). A failed operator or unresolved authority boundary stays visible as `needs_attention`. Source behavior and installed availability remain separate; the installed CLI must include the inquiry commands before using them.
+
 ## Cumulative work
 
 [`CUMULATIVE-WORK.md`](CUMULATIVE-WORK.md) defines the domain-neutral protocol for doing expensive research or agent work once and making later work reuse, join, or explicitly extend it. Octopus supplies shared corpus retrieval; Lattice retains the utility declaration, exact coverage, adjudicated relations, atomic reservation, active lease, checkpoints, positive or negative result, and immutable generation history. Similarity produces candidates but never decides equivalence. Required retrieval failure is visible and blocks reservation rather than appearing as an empty corpus.

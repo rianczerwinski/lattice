@@ -390,6 +390,8 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     app.state.supervisor = supervisor
     from .conversation_api import conversation_router
     app.include_router(conversation_router(store, supervisor))
+    from .inquiry_api import inquiry_router
+    app.include_router(inquiry_router(store, supervisor))
     from .cumulative_work_api import cumulative_work_router
     app.include_router(cumulative_work_router(store))
     app.state.run_supervisor = run_supervisor

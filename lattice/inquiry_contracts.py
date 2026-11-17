@@ -1,0 +1,43 @@
+"""The first service-owned inquiry slice uses existing conversations and events."""
+from typing import Literal
+
+from pydantic import Field, model_validator
+
+from .contracts import ProviderRoute, StrictModel
+from .conversation_contracts import RecoveryContextSelection
+
+
+class InquiryCreate(StrictModel):
+    project_id: str
+    owning_task_ref: str = Field(min_length=1)
+    assignment: str = Field(min_length=1, max_length=200_000)
+    authorization: str = Field(min_length=1, max_length=100_000)
+    respondent_conversation_id: str
+    operator_conversation_id: str | None = None
+    operator_route: ProviderRoute = Field(default_factory=lambda: ProviderRoute(
+        provider='openai', harness='codex', model='gpt-6.1-sol', effort='high'))
+    idempotency_key: str = Field(min_length=8, max_length=250)
+
+    @model_validator(mode='after')
+    def isolated_operator(self):
+        route = self.operator_route
+        if route.execution_profile != 'compiled-fresh' or route.tools or route.workspace:
+            raise ValueError('MVP operators use scoped action packets, without ambient tools or workspace')
+        return self
+
+
+class InquiryAction(StrictModel):
+    operation: Literal['read', 'diagnostics', 'send', 'steer', 'continue', 'interrupt', 'wait', 'finish', 'escalate']
+    content: str = Field(default='', max_length=200_000)
+    rationale: str = Field(min_length=1, max_length=4000)
+    after: int = Field(default=0, ge=0)
+    limit: int = Field(default=3, ge=1, le=20)
+    offset: int = Field(default=0, ge=0)
+    characters: int = Field(default=12_000, ge=100, le=24_000)
+    effort: str | None = None
+    context_selection: RecoveryContextSelection | None = None
+
+
+class InquiryControl(StrictModel):
+    action: Literal['pause', 'resume', 'stop']
+    idempotency_key: str = Field(min_length=8, max_length=250)

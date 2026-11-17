@@ -119,6 +119,8 @@ class ExecutionSupervisor:
             for component in ('batch', 'conversations', 'observations')
         }
         self._observation_progress = {'quanta':0,'failures':0,'queue_highwater':0,'active':None,'discovered':0}
+        from .inquiry_supervisor import InquirySupervisor
+        self.inquiries = InquirySupervisor(store, self)
 
     @property
     def startup_recovery_failures(self) -> list[dict[str, str]]:
@@ -172,6 +174,8 @@ class ExecutionSupervisor:
     async def dispatch_pending(self) -> int:
         if await asyncio.to_thread(Maintenance(self.store).held):
             return 0
+        if await asyncio.to_thread(self.inquiries.has_work):
+            self.inquiries.start()
         self._set_startup_recovery_state('batch', 'running')
         try:
             from .historical_restore import is_historical
@@ -518,6 +522,7 @@ class ExecutionSupervisor:
 
     async def stop(self) -> None:
         self._stopping = True
+        await self.inquiries.stop()
         self._recovery_stop.set()
         if self._conversation_dispatch_tasks:
             await asyncio.gather(*list(self._conversation_dispatch_tasks),return_exceptions=True)
@@ -593,6 +598,7 @@ class ExecutionSupervisor:
         return result
 
     def _complete_task(self, attempt_id: str) -> None:
+        self.inquiries.kick()
         self._tasks.pop(attempt_id, None)
         self._cancellations.pop(attempt_id, None)
         if not self._stopping:
