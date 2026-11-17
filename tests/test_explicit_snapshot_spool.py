@@ -40,6 +40,12 @@ def test_explicit_spool_admission_precedes_first_allocation(tmp_path, monkeypatc
     path = tmp_path / "closure.sqlite3"
     observer = AdmittedNames(path, family(path))
     monkeypatch.setattr(backup_allocation, "current", lambda: observer)
+    # This name-admission oracle is not an installed allocation ledger. Keep
+    # the real SQLite/open path while checking the ledger handoff separately.
+    def preopen(ledger, paths):
+        assert ledger is observer
+        assert set(paths) == family(path) == observer.watched
+    monkeypatch.setattr('lattice.installed_accounting.preopen_family', preopen)
     opened, connected = [], []
     real_open, real_connect = os.open, sqlite3.connect
 
