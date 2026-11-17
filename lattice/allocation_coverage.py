@@ -87,6 +87,7 @@ class WriterCoverage:
         self.home = _path(self.control / 'allocation-inventory')
         self.path = self.home / 'ledger.sqlite3'
         self.resources, self.tracked, self.db = resources, None, None
+        self.observer = observer
         # Capture existing allocation before mkdir, open, recovery or migration.
         # The ordinary ledger retains its own original inode bases/highwaters.
         self.preopen = []
@@ -105,7 +106,8 @@ class WriterCoverage:
             # Queue observation outside this connection's transactions. Keep
             # the finite family mutable, including after resource unregister.
             if observer is not None:
-                observer.watch(self.home, tree=True)
+                from .installed_accounting import preopen_family
+                preopen_family(observer, family(self.home))
             if resources is not None:
                 self.tracked = resources.register(self.path, sqlite=True)
                 resources.poll(force=True)
@@ -142,6 +144,7 @@ class WriterCoverage:
                 self.db.execute('CREATE INDEX IF NOT EXISTS wc_scope_tokens ON wc_scopes(token)')
                 self.db.execute('''CREATE TABLE IF NOT EXISTS wc_barriers(
                     key TEXT PRIMARY KEY,scope TEXT NOT NULL,reason TEXT NOT NULL,revision INTEGER NOT NULL)''')
+                self.db.execute('CREATE INDEX IF NOT EXISTS wc_barrier_scopes ON wc_barriers(scope,key)')
                 if existing is None:
                     for key, value in (('schema', str(SCHEMA)), ('binding', binding),
                                        ('epoch', uuid.uuid4().hex), ('revision', '0'),
@@ -204,6 +207,16 @@ class WriterCoverage:
             raise OSError('coverage scope outside declared ownership')
         return scopes
 
+    def _revoke_retired(self, scopes):
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='wc_retired'").fetchone() is None:
+            return
+        for scope in scopes:
+            prefix = scope.rstrip('/') + '/'
+            self.db.execute("UPDATE wc_retired SET state='invalid' WHERE scope>=? AND scope<?",
+                            (prefix, prefix[:-1]+'0'))
+            for parent in (Path(scope), *Path(scope).parents):
+                self.db.execute("UPDATE wc_retired SET state='invalid' WHERE scope=?", (str(parent),))
+
     def begin(self, owner, token, scopes, *, route):
         owner, token, route = _text(owner), _text(token), _text(route)
         scopes = self._scopes(scopes)
@@ -214,6 +227,7 @@ class WriterCoverage:
                 if row[:3] != (owner, route, raw) or row[4] != 'active':
                     raise CoverageChanged('writer token collision/reopen requires exact revision')
                 return Registration(owner, token, row[3])
+            self._revoke_retired(scopes)
             revision = self._bump()
             self.db.execute('INSERT INTO wc_writers VALUES(?,?,?,?,?,?,NULL,NULL)',
                             (token, owner, route, revision, 'active', raw))
@@ -247,6 +261,7 @@ class WriterCoverage:
             row = self._writer(registration)
             if row[2] == 'active':
                 raise CoverageChanged('writer is already active')
+            self._revoke_retired(json.loads(row[3]))
             revision = self._bump()
             self.db.execute("UPDATE wc_writers SET state='active',revision=?,closure=NULL,measurement=NULL WHERE token=?",
                             (revision, registration.token))
@@ -265,6 +280,7 @@ class WriterCoverage:
             old = self.db.execute('SELECT scope FROM wc_barriers WHERE key=?', (key,)).fetchone()
             if old is not None and old[0] != scope:
                 raise CoverageChanged('invalidation key cannot replace a different affected scope')
+            self._revoke_retired((scope,))
             revision = self._bump()
             self.db.execute('INSERT OR REPLACE INTO wc_barriers VALUES(?,?,?,?)',
                             (key, scope, reason, revision))
@@ -339,12 +355,20 @@ class WriterCoverage:
     def close(self):
         try:
             if self.db is not None:
+                if self.observer is not None:
+                    from .installed_accounting import preopen_family
+                    preopen_family(self.observer, family(self.home))
                 self.db.close()
                 self.db = None
         finally:
-            if self.tracked is not None:
-                tracked, self.tracked = self.tracked, None
-                self.resources.unregister(tracked)
+            try:
+                if self.tracked is not None:
+                    tracked, self.tracked = self.tracked, None
+                    self.resources.unregister(tracked)
+            finally:
+                if self.observer is not None:
+                    from .installed_accounting import preopen_family
+                    preopen_family(self.observer, family(self.home))
 
 
 @contextmanager

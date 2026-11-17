@@ -228,7 +228,7 @@ def validate_fds(intent, fds, home, request):
     return result
 
 
-def bound(home, attempt_id):
+def bound(home, attempt_id, *, require_source=True):
     from .backup_worker import _check_binding, _digest
     attempt = home/'attempts'/attempt_id
     intent = read(attempt/'dispatch-intent.json')
@@ -246,7 +246,10 @@ def bound(home, attempt_id):
             or request['python']['executable'] != sys.executable
             or request['python']['version'] != sys.version):
         raise OSError('launchd immutable request/runtime/definition binding differs')
-    _check_binding(request)
+    if require_source:
+        _check_binding(request)
+    else:
+        _check_binding(request, require_source=False)
     return intent, request
 
 

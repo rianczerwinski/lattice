@@ -23,7 +23,7 @@ import stat
 import sys
 import time
 import uuid
-from itertools import zip_longest
+from itertools import islice, zip_longest
 
 from .canonical import canonical_bytes, generated_object, stamp, strict_json_loads, validate_generated_object_envelope
 from .durability import sync_checkpoint, sync_directory, sync_file, sync_tree_directories
@@ -94,7 +94,7 @@ def _hash(path, check=None):
 
 def _producer():
     digest = hashlib.sha256()
-    for name in ("snapshot.py", "snapshot_index.py", "snapshot_capture.py", "snapshot_reuse.py", "recovery_references.py", "historical_restore.py", "durability.py", "canonical.py", "run_protocol.py", "contracts.py", "__about__.py"):
+    for name in ("allocation_members.py", "backup_allocation.py", "payload_scratch.py", "repository_online.py", "snapshot_repository.py", "snapshot.py", "snapshot_index.py", "snapshot_capture.py", "snapshot_reuse.py", "recovery_references.py", "historical_restore.py", "durability.py", "canonical.py", "run_protocol.py", "contracts.py", "__about__.py"):
         digest.update(name.encode())
         digest.update(bytes.fromhex(_hash(Path(__file__).with_name(name))[0]))
     return digest.hexdigest()
@@ -104,17 +104,19 @@ def _atomic(path, value, *, temporary_directory=None, durable=True):
     # Keep interrupted temporary versions as diagnostic evidence.
     temporary = (temporary_directory or path.parent) / (path.name + '.' + uuid.uuid4().hex + '.tmp')
     raw = canonical_bytes(value)
-    with resource_file(temporary), temporary.open('xb') as stream:
-        os.chmod(temporary, 0o600)
-        stream.write(raw)
-        stream.flush()
+    from .allocation_members import member_effect
+    with member_effect(path, temporary):
+        with resource_file(temporary), temporary.open('xb') as stream:
+            os.chmod(temporary, 0o600)
+            stream.write(raw)
+            stream.flush()
+            if durable:
+                sync_file(stream.fileno())
+        os.replace(temporary, path)
         if durable:
-            sync_file(stream.fileno())
-    os.replace(temporary, path)
-    if durable:
-        sync_directory(path.parent)
-        if temporary.parent != path.parent:
-            sync_directory(temporary.parent)
+            sync_directory(path.parent)
+            if temporary.parent != path.parent:
+                sync_directory(temporary.parent)
 
 
 def _ro(path):
@@ -137,6 +139,11 @@ def _replaceable_projection(path):
 
 
 class Capture:
+    def make_directory(self, target):
+        from .allocation_members import member_effect
+        with member_effect(target):
+            target.mkdir(parents=True, exist_ok=True, mode=0o700)
+
     @contextmanager
     def working_file(self, path, *, sqlite=False):
         """Each writer owns its registration, including nested projections.
@@ -173,7 +180,10 @@ class Capture:
         if self.resources is not None:
             self.resources.poll(force=True)
         previous = target.stat().st_size if target.exists() else 0
-        os.replace(temporary, target)
+        from .allocation_members import member_effect
+        with member_effect(target):
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.replace(temporary, target)
         self.payload_bytes += size - previous
 
     def __init__(self, source, backup, resume, config, rows, reason, revision, *, payload_scratch=None):
@@ -203,7 +213,7 @@ class Capture:
             self.work.mkdir(mode=0o700)
             if payload_scratch is not None:
                 payload_scratch.claim(self.staging, 'capture')
-            self.staging.mkdir(mode=0o700)
+            self.make_directory(self.staging)
             if payload_scratch is not None:
                 payload_scratch.created(self.staging)
             sync_directory(backup)
@@ -221,6 +231,9 @@ class Capture:
         state_path = self.work / 'state.sqlite3'
         if state_path.is_symlink():
             raise OSError('online capture state is redirected')
+        if not fresh:
+            from .allocation_members import reenter_capture
+            reenter_capture(self.staging)
         if self.resources is not None:
             self.resources.directory = self.work / 'spools'
             self.resources.directory.mkdir(mode=0o700, exist_ok=True)
@@ -543,6 +556,9 @@ class Capture:
             # No completion mutation is submitted until the bytes AND their
             # namespace entries have passed the filesystem publication barrier.
             sync_checkpoint(self.staging, [self.staging / row[0] for row in pending], directories)
+            # Files and namespace are durable before allocation intent is
+            # retired; capture completion is committed only after both.
+            settle_publication_group()
             at = stamp()
             try:
                 self.db.executemany('UPDATE files SET sha256=?,byte_count=?,completed_at=? WHERE path=?',
@@ -563,56 +579,62 @@ class Capture:
             directories.clear()
             pending_bytes = 0
             last_checkpoint = time.monotonic()
-        for relative, kind, raw_identity, expected_sha, expected_size, complete, source_path in self.db.execute('SELECT path,kind,identity,sha256,byte_count,completed_at,source_path FROM files ORDER BY path'):
-            self.active = relative
-            target = self.staging / relative
-            if kind == 'directory':
-                target.mkdir(parents=True, exist_ok=True, mode=0o700)
-                changed_directory(target)
-                if len(directories) >= self.config.checkpoint_files * self.rows.path_depth:
-                    checkpoint()
-                continue
-            inherited = self.inherited_file(relative)
-            if inherited is not None:
-                # The inherited member remains in native custody, not staging.
-                # Mutable diagnostics must never use this seam.
-                if _address(relative) != inherited[0]:
-                    raise OSError('only exact immutable CAS extents may be inherited')
-                self.db.execute('UPDATE files SET sha256=?,byte_count=?,completed_at=? WHERE path=?',
-                                (*inherited, stamp(), relative))
-                continue
-            if complete:
-                if target.is_symlink() or _hash(target, self.check) != (expected_sha, expected_size):
-                    raise OSError(f'completed retained unit changed: {relative}')
-                continue
-            expected = strict_json_loads(raw_identity)
-            expected_address = _address(relative)
-            source = Path(source_path)
-            if not source.exists() and expected_address:
-                source = self.fallback(expected_address)
-                expected = _identity(source.stat())
-            self.check()
-            temporary = self.work / ('extent-' + uuid.uuid4().hex)
-            with self.working_file(temporary):
-                options = {}
-                if _replaceable_projection(relative):
-                    def observe(identity):
-                        # Preserve the original census identity. This records a
-                        # new interval observation, never recovery of lost bytes.
-                        self.db.execute('UPDATE files SET copy_observation=? WHERE path=?',
-                                        (canonical_bytes({'semantics': 'opened-replaceable-projection',
-                                                          'source_identity': identity, 'observed_at': stamp(),
-                                                          'census_version_claimed': False}), relative))
-                    options['observe'] = observe
-                digest, size = copy_extent(source, temporary, expected, self.check, expected_sha=expected_address, durable=False, **options)
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if target.exists() and target.is_symlink():
-                    raise OSError(f'retained target is redirected: {relative}')
-                self.publish_file(temporary, target, size)
-            changed_directory(target.parent)
-            pending.append((relative, digest, size))
-            pending_bytes += size
-            if len(pending) >= self.config.checkpoint_files or pending_bytes >= self.config.checkpoint_bytes or time.monotonic() - last_checkpoint >= self.config.checkpoint_seconds:
+        from .allocation_members import PUBLICATION_MEMBERS, publication_group, settle_publication_group
+        cursor = self.db.execute('SELECT path,kind,identity,sha256,byte_count,completed_at,source_path FROM files ORDER BY path')
+        # Only this bounded, already known cursor window is predeclared. Byte
+        # and time checkpoints may settle subsets while later intents stay live.
+        while batch := list(islice(cursor, min(self.config.checkpoint_files, PUBLICATION_MEMBERS))):
+            with publication_group(self.staging/row[0] for row in batch):
+                for relative, kind, raw_identity, expected_sha, expected_size, complete, source_path in batch:
+                    self.active = relative
+                    target = self.staging / relative
+                    if kind == 'directory':
+                        self.make_directory(target)
+                        changed_directory(target)
+                        if len(directories) >= self.config.checkpoint_files * self.rows.path_depth:
+                            checkpoint()
+                        continue
+                    inherited = self.inherited_file(relative)
+                    if inherited is not None:
+                        # The inherited member remains in native custody, not staging.
+                        # Mutable diagnostics must never use this seam.
+                        if _address(relative) != inherited[0]:
+                            raise OSError('only exact immutable CAS extents may be inherited')
+                        self.db.execute('UPDATE files SET sha256=?,byte_count=?,completed_at=? WHERE path=?',
+                                        (*inherited, stamp(), relative))
+                        continue
+                    if complete:
+                        if target.is_symlink() or _hash(target, self.check) != (expected_sha, expected_size):
+                            raise OSError(f'completed retained unit changed: {relative}')
+                        continue
+                    expected = strict_json_loads(raw_identity)
+                    expected_address = _address(relative)
+                    source = Path(source_path)
+                    if not source.exists() and expected_address:
+                        source = self.fallback(expected_address)
+                        expected = _identity(source.stat())
+                    self.check()
+                    temporary = self.work / ('extent-' + uuid.uuid4().hex)
+                    with self.working_file(temporary):
+                        options = {}
+                        if _replaceable_projection(relative):
+                            def observe(identity):
+                                # Preserve the original census identity. This records a
+                                # new interval observation, never recovery of lost bytes.
+                                self.db.execute('UPDATE files SET copy_observation=? WHERE path=?',
+                                                (canonical_bytes({'semantics': 'opened-replaceable-projection',
+                                                                  'source_identity': identity, 'observed_at': stamp(),
+                                                                  'census_version_claimed': False}), relative))
+                            options['observe'] = observe
+                        digest, size = copy_extent(source, temporary, expected, self.check, expected_sha=expected_address, durable=False, **options)
+                        if target.exists() and target.is_symlink():
+                            raise OSError(f'retained target is redirected: {relative}')
+                        self.publish_file(temporary, target, size)
+                    changed_directory(target.parent)
+                    pending.append((relative, digest, size))
+                    pending_bytes += size
+                    if len(pending) >= self.config.checkpoint_files or pending_bytes >= self.config.checkpoint_bytes or time.monotonic() - last_checkpoint >= self.config.checkpoint_seconds:
+                        checkpoint()
                 checkpoint()
         checkpoint()
         self.active = None
@@ -649,9 +671,7 @@ class Capture:
         temp_root.mkdir(mode=0o700)
         inventory = _write_inventory(temp_root, iter_inventory(self.staging, limits=self.rows), limits=self.rows)
         inventory_path = self.staging / 'inventory.jsonl'
-        previous_size = inventory_path.stat().st_size if inventory_path.exists() else 0
-        os.replace(temp_root / 'inventory.jsonl', inventory_path)
-        self.payload_bytes += inventory['byte_count'] - previous_size
+        self.publish_file(temp_root / 'inventory.jsonl', inventory_path, inventory['byte_count'])
         binding = self.get('binding')
         sealed = self.get('sealed')
         envelope = generated_object(kind='lattice-backup', schema_name='lattice-backup', schema_version=5,
@@ -683,6 +703,10 @@ class Capture:
         final = Path(self.get('final'))
         if final.exists():
             raise FileExistsError(final)
+        from .backup_allocation import current
+        members = getattr(current(), 'member_accounting', None)
+        if members is not None and members.owner(self.staging) is not None:
+            raise OSError('incremental tree final rename requires a qualified alias transition')
         os.rename(self.staging, final)
         sync_directory(self.backup)
         self.put('phase', 'complete')
@@ -1248,7 +1272,6 @@ class _Projection:
             self.output.close()
             self.output = None
             target = self.capture.staging / self.path
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.capture.publish_file(self.temporary, target, self.size)
             parent = target.parent
             while parent != self.capture.staging.parent:

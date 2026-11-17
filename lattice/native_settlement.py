@@ -4,6 +4,8 @@ This module never samples, reconciles, starts commands or grants import success.
 SQLite's existing FULL retirement transaction owns the evidence. Publication
 uses the existing file/directory durability primitives under caller exclusion.
 """
+from .allocation_retirement import before_effect, write_route
+
 from contextlib import closing
 import hashlib
 import json
@@ -59,6 +61,7 @@ def source(path):
     return {'ref':str(path), 'revision':None, 'sha256':digest(raw)}, json.loads(raw)
 
 
+@write_route(lambda path, raw: (Path(path),), 'native.settlement-publication')
 def publish_bytes(path, raw):
     """Same bytes on normal/recovery paths; an existing conflict never changes.
 

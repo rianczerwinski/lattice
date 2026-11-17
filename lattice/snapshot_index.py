@@ -335,11 +335,35 @@ def job_connect(path, *, spool=False, **kwargs):
     """Thread/context-local propagation includes legacy nested index callers."""
     job = current_resources()
     if job is None:
+        if spool:
+            from .allocation_retirement import before_effect
+            from .installed_accounting import sqlite_family, preopen_family
+            from .backup_allocation import current
+            before_effect(sqlite_family(Path(path)), 'sqlite.family-open')
+            if current() is not None:
+                preopen_family(current(), sqlite_family(Path(path)))
         return sqlite3.connect(path, **kwargs)
-    job.poll()
-    connection = sqlite3.connect(path, factory=_JobConnection, **kwargs)
+    # Register and charge the finite family BEFORE SQLite can recover a hot
+    # journal or create its main file. URI/read-only callers are not writers.
+    tracked = None
+    if spool:
+        from .backup_allocation import current
+        from .installed_accounting import preopen_family, sqlite_family
+        from .allocation_retirement import before_effect
+        family = sqlite_family(Path(path))
+        before_effect(family, 'sqlite.family-open')
+        if current() is not None:
+            preopen_family(current(), family)
+        tracked = job.register(path, sqlite=True)
+    try:
+        job.poll()
+        connection = sqlite3.connect(path, factory=_JobConnection, **kwargs)
+    except BaseException:
+        if tracked is not None:
+            job.unregister(tracked)
+        raise
     connection.job = job
-    connection.tracked_paths = job.register(path, sqlite=True) if spool else None
+    connection.tracked_paths = tracked
     try:
         if spool:
             # Per-database page guard limits a single growth statement even

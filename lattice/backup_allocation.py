@@ -6,7 +6,7 @@ membership and explicit mutable writers; unchanged retained files are not walked
 The native backend is append-only Restic (no prune/unlock/repair). Existing
 native objects are immutable; in-place application writers must register.
 """
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import json
@@ -26,6 +26,7 @@ from functools import wraps
 
 from .backup_attribution import CONTRACT, DOMAINS, owned_growth
 from .canonical import stamp
+from .allocation_retirement import guarded_sample
 from .snapshot_index import SnapshotResourceRefusal
 
 _ACTIVE = ContextVar('backup_allocation', default=None)
@@ -356,6 +357,9 @@ class AllocationLedger:
         if stat.S_ISDIR(info.st_mode):
             self.db.execute('INSERT OR IGNORE INTO dirs(path,domain,dev,ino,mtime,ctime) VALUES(?,?,?,?,?,?)',
                 (str(path),domain,*signature(info)))
+            members = getattr(self, 'member_accounting', None)
+            if members is not None and members.owner(path) is not None:
+                self.db.execute('UPDATE dirs SET recurring=0,scanned=1 WHERE path=?', (str(path),))
 
     def _page(self, row, *, baseline, deadline, visit=lambda: None):
         """Use PayloadScratch's kernel-block/in-block directory cursor rule."""
@@ -614,6 +618,12 @@ class AllocationLedger:
             raise OSError('writes forbidden before synchronized allocation baseline')
         path = Path(path)
         domain = self.domain(path)
+        from .allocation_members import bound_members
+        members = bound_members(self, path)
+        if tree and members is not None and members.owner(path) is not None:
+            raise OSError('unmediated tree watch inside incremental capture')
+        if members is not None:
+            members.require_effect(path)
         info = path.lstat() if path.exists() else None
         self._queue(('watch', path, domain, info, tree))
 
@@ -621,6 +631,12 @@ class AllocationLedger:
     def settle(self, path):
         path = Path(path)
         domain = self.domain(path)
+        from .allocation_members import bound_members
+        members = bound_members(self, path)
+        if members is not None and members.owner(path) == str(path):
+            if not members.close_step(path):
+                raise SnapshotResourceRefusal('capture closure pending; resume close_step')
+            return
         began = _OBSERVATION.get()[1]
         visited = 0
         def budget():
@@ -720,6 +736,7 @@ class AllocationLedger:
             _ACTIVE.reset(token)
 
     @ledger_serialized
+    @guarded_sample
     def sample(self, native_observer=None, resources=None):
         if self.busy:
             raise OSError('recursive allocation observation')
@@ -752,6 +769,8 @@ class AllocationLedger:
                 if [info.st_dev,info.st_ino] != anchor:
                     raise OSError('allocation ownership root replaced')
                 self._record(Path(root),self.roots[root],info=info)
+            from .allocation_members import sample_members
+            sample_members(self,budget)
             # BINARY prefix ranges use state.k's index even when native-birth
             # history grows. Default SQLite LIKE need not use that index.
             # Read a bounded registration population once, not once per watch.
@@ -1771,7 +1790,8 @@ def native_unlinked(pgid, home, *, observer=None, retain=None):
 def observed_operation(repository, control, lease, *, execution, resources,
                        outputs=(), min_free_bytes=0, growth_bytes=None, check=lambda: None,
                        native_takeover=None, attempt_id=None, native_guardian=None,
-                       control_writers=(), baseline_progress=None, writer_coverage=False):
+                       control_writers=(), baseline_progress=None, writer_coverage=False, recurring_setup=None, member_setup=None,
+                       installed_setup=None):
     """Fence the pre-write baseline and observe the entire ordinary operation.
 
     Only repository/control and declared operator outputs are owned. The source
@@ -1798,6 +1818,7 @@ def observed_operation(repository, control, lease, *, execution, resources,
                 raise SnapshotResourceRefusal('allocation baseline operating reserve breached')
     ledger = AllocationLedger(home, roots=roots, excluded=(home,), execution=execution,
         lease=lease, repository=repository, check=bounded_check, volatile_roots=outputs)
+    installed = ExitStack()
     def publish_baseline(checkpoint):
         try:
             baseline_progress(checkpoint, ledger.note_startup_output)
@@ -1811,6 +1832,17 @@ def observed_operation(repository, control, lease, *, execution, resources,
                 ledger.startup_check(growth_bytes)
                 resources.poll(force=True)
             ledger.startup_check(growth_bytes)
+            # Install the actual worker adapter before ANY post-seal sample,
+            # including coverage-SQLite startup. Its context outlives yield and
+            # final tick; the original fallback stays unchanged.
+            if installed_setup is not None:
+                installed.enter_context(installed_setup(ledger))
+            if recurring_setup is not None:
+                # Installed adapter owns pre-open family accounting and route
+                # qualification. No partial adoption may admit a sample.
+                ledger.recurring_retirement = recurring_setup(ledger)
+            if member_setup is not None:
+                ledger.member_accounting = member_setup(ledger)
             ledger.native_observer = native_unlinked
             ledger.control_trees = tuple(map(Path, outputs))
             if native_takeover is not None:
@@ -1841,4 +1873,7 @@ def observed_operation(repository, control, lease, *, execution, resources,
                     yield ledger
                     ledger.tick(force=True)
     finally:
-        ledger.close()
+        try:
+            installed.close()
+        finally:
+            ledger.close()

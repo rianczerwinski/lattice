@@ -104,7 +104,8 @@ class PayloadScratch:
         try:
             if observer is not None:
                 for (name,) in self.db.execute('SELECT path FROM roots WHERE scope=?', (self.scope,)):
-                    observer.settle(self.control/name)
+                    from .allocation_members import settle_capture
+                    settle_capture(observer,self.control/name)
         finally:
             self.db.close()
 
@@ -138,7 +139,9 @@ class PayloadScratch:
         self.lease.validate(self.repository)
         from .backup_allocation import current
         observer = current()
-        if observer is not None:
+        members = getattr(observer, 'member_accounting', None)
+        incremental = members is not None and kind == 'capture'
+        if observer is not None and not incremental:
             observer.watch(path, tree=True)
         if self.db.execute('SELECT authority FROM scopes WHERE id=?',(self.scope,)).fetchone()[0] is not None:
             raise OSError('successful payload scope is closed to new allocation')
@@ -174,6 +177,8 @@ class PayloadScratch:
             return True
         if os.path.lexists(path):
             return False  # Never adopt pre-existing/unclassified bytes.
+        if incremental:
+            members.claim(path)
         self.db.execute('INSERT INTO roots(scope,path,kind) VALUES(?,?,?)',(self.scope,relative,kind))
         self.db.commit()
         return True
@@ -195,7 +200,8 @@ class PayloadScratch:
         from .backup_allocation import current
         observer = current()
         if observer is not None:
-            observer.settle(path)
+            from .allocation_members import settle_capture
+            settle_capture(observer,path)
         relative = self.relative(path)
         self.db.execute('UPDATE roots SET ready=1 WHERE scope=? AND path=? AND dev IS NOT NULL',(self.scope,relative))
         self.db.commit()

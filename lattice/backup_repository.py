@@ -142,9 +142,15 @@ def capture(request, attempt, *, inherited_fds, managed_operation_fd=None):
         managed_operation_fd if managed else launch['operation_fd'])
     resources = JobResources(directory=attempt, max_spool_bytes=config.max_spool_bytes,
         deadline=time.monotonic()+config.deadline_seconds, cancel=cancelled)
+    from .installed_accounting import worker_options
+    if not inherited_fds:
+        raise OSError('capture accounting requires inherited live worker exclusion')
+    accounting_options = worker_options(request,attempt,inherited_fds[0],
+        role='capture',managed=managed)
     with operation(backend['repository'], borrow=lease), observed_operation(
             backend['repository'], backend['control'], lease,
-            execution='capture-'+request['job_id'], resources=resources, outputs=(attempt.parent.parent,), min_free_bytes=limits.min_free_bytes) as ledger:
+            execution='capture-'+request['job_id'], resources=resources, outputs=(attempt.parent.parent,),
+            min_free_bytes=limits.min_free_bytes,**accounting_options) as ledger:
         if managed:
             from .launchd_backup import guardian
             authority = guardian(ledger, attempt, inherited_fds)

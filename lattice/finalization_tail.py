@@ -5,6 +5,8 @@ discard an inode. The last writer only overwrites these already charged extents.
 This is max(logical, reported blocks) accounting, not APFS exclusive allocation.
 No completed tail admits more writes; payload disposal belongs to a later owner.
 """
+from .allocation_retirement import before_effect, write_route
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
@@ -101,6 +103,7 @@ class Tail:
         if name not in {'finalizer-tail.bin', 'payload-retirement.bin'}:
             raise ValueError('unsupported finite control arena')
         self.path = self.attempt/name
+        before_effect((self.path, self.path.with_suffix('.init')), 'finalizer.arena-open')
         self.request_ref, self.request = source(self.home/'request.json')
         self.fd = None
         self.accepted = False
@@ -162,6 +165,7 @@ class Tail:
                 raise OSError('short finalizer journal write')
             raw, offset = raw[count:], offset+count
 
+    @write_route(lambda self, **k: (self.path,), 'finalizer.arena-save')
     def save(self, *, validate=None):
         if self.accepted or self.committed:
             raise OSError('completed finalizer tail is read only')
@@ -307,6 +311,7 @@ class Tail:
         if shutil.disk_usage(self.home).free<floor:
             raise SnapshotResourceRefusal('finalizer operating reserve breached')
 
+    @write_route(lambda self, path, raw, **k: (Path(path),), 'finalizer.atomic')
     def atomic(self, path, raw, *, immutable=False):
         if self.body['phase'] == 'complete':
             raise OSError('completed finalizer tail is read only')
@@ -341,33 +346,67 @@ class Tail:
         return 'published'
 
     def ingest_ledger(self, ledger_home):
-        """Merge retained per-inode maxima; no deletion credits or new baseline."""
+        """Pin committed growth plus indexed overlap with finite late writers.
+
+        Closed payload inodes stay in the execution ledger. Copying those rows
+        into this finite control arena imposes an archive-size ceiling. Totals
+        are maintained in the same FULL transactions as positive inode maxima;
+        exact overlap lookups prevent double charging controls already in both.
+        The caller holds independent worker/repository exclusion after H6.
+        """
         dbpath = Path(ledger_home)/'ledger.sqlite3'
         if not dbpath.exists():
             return False
         db = sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True,timeout=0.1)
         try:
+            db.execute('BEGIN')
             if db.execute("SELECT 1 FROM state WHERE k>='native:' AND k<'native;' LIMIT 1").fetchone():
                 raise OSError('successful capture still has registered native owners')
-            for domain,dev,ino,born,amount in db.execute('SELECT domain,dev,ino,birth,amount FROM growth LIMIT 8193'):
-                if [dev,ino] == self.body['arena_identity']:
-                    continue  # Exact same prepaid inode, already fully charged.
-                key=json.dumps([dev,ino,born],separators=(',',':'))
-                row=self.body['members'].setdefault(key,dict(amount=0,base=0,domain=domain))
-                # Ledger growth already subtracts the retained baseline.
-                row['amount']=max(row['amount'],amount+row['base'])
-                if len(self.body['members'])>MAX_MEMBERS:
-                    raise SnapshotResourceRefusal('finalizer ledger merge capacity exceeded')
-            high=db.execute("SELECT v FROM state WHERE k='control_highwater'").fetchone()
-            self.body['ledger_control_floor']=max(self.body['ledger_control_floor'],int(high[0]) if high else 0)
-            self.body['ledger_identity']=[dbpath.stat().st_dev,dbpath.stat().st_ino]
+            values = dict(db.execute("SELECT k,v FROM state WHERE k IN ('phase','baseline','config','control_highwater')"))
+            if values.get('phase')!='sealed':
+                raise OSError('finalizer requires sealed original allocation baseline')
+            config = json.loads(values['config'])
+            identity = [dbpath.stat().st_dev,dbpath.stat().st_ino]
+            binding = dict(identity=identity,baseline=values['baseline'],execution=config['execution'])
+            if config['execution']!='capture-'+self.request['job_id']:
+                raise OSError('finalizer execution ledger differs')
+            old = self.body.get('ledger_growth_binding')
+            if old is not None and old!=binding:
+                raise OSError('finalizer original growth ledger changed')
+            from .backup_attribution import DOMAINS
+            totals = db.execute('SELECT domain,growth FROM totals ORDER BY domain LIMIT ?', (len(DOMAINS)+1,)).fetchall()
+            if ([row[0] for row in totals]!=sorted(DOMAINS)
+                    or any(type(amount) is not int or amount<0 for _,amount in totals)):
+                raise OSError('complete committed allocation totals required')
+            total = sum(amount for _,amount in totals)
+            if total<self.body.get('ledger_growth_floor',0):
+                raise OSError('committed execution growth decreased')
+            overlaps = {}
+            # Finite controls only: no retained payload row scan or materialization.
+            for key in self.body['members']:
+                dev,ino,born = json.loads(key)
+                row = db.execute('SELECT amount FROM growth WHERE dev=? AND ino=? AND birth=?',(dev,ino,born)).fetchone()
+                overlaps[key] = row[0] if row else 0
+            arena = self.body['arena_identity']
+            arena_row = db.execute('SELECT amount FROM growth WHERE dev=? AND ino=? AND birth=?',
+                (*arena,birth(os.fstat(self.fd)))).fetchone()
+            self.body.update(ledger_growth_binding=binding,ledger_growth_floor=total,
+                ledger_overlap=overlaps,ledger_arena_overlap=arena_row[0] if arena_row else 0,
+                ledger_identity=identity,
+                ledger_control_floor=max(self.body['ledger_control_floor'],int(values.get('control_highwater',0))))
         finally:
             db.close()
         self.save()
         return True
 
     def total(self):
-        return self.body['arena_charge']+sum(max(0,r['amount']-r['base']) for r in self.body['members'].values())
+        if 'ledger_growth_floor' not in self.body:
+            return self.body['arena_charge']+sum(max(0,r['amount']-r['base']) for r in self.body['members'].values())
+        overlap = self.body['ledger_overlap']
+        return (self.body['ledger_growth_floor']
+            + max(0,self.body['arena_charge']-self.body.get('ledger_arena_overlap',0))
+            + sum(max(0,r['amount']-r['base']-overlap.get(key,0))
+                  for key,r in self.body['members'].items()))
 
     def accept(self, ledger_home):
         import shutil

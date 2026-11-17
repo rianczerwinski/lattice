@@ -137,17 +137,22 @@ class _Capture(capture.Capture):
             if identity(target,self.check)[0] != digest:
                 raise OSError('retained semantic input changed')
             return target
-        target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-        old = self.inheritance.choose(name)
-        if old:
-            self.inheritance.fetch({'sha256':old[0],'byte_count':old[1],'snapshot':old[3],'member':old[4]},target)
-            os.chmod(target,old[2])
-            self.metrics['inherited_semantic_files_read'] += 1
-            self.metrics['inherited_semantic_bytes_read'] += old[1]
-        else:
-            source = self.source/name
-            info = source.stat(follow_symlinks=False)
-            capture.copy_extent(source,target,capture._identity(info),self.check,expected_sha=digest)
+        # Materialize semantic input in the existing work spool, then use the
+        # same intent/charge boundary as finite-extent capture publication.
+        temporary = self.work/('semantic-'+uuid.uuid4().hex)
+        with self.working_file(temporary):
+            old = self.inheritance.choose(name)
+            if old:
+                self.inheritance.fetch({'sha256':old[0],'byte_count':old[1],'snapshot':old[3],'member':old[4]},temporary)
+                os.chmod(temporary,old[2])
+                size = old[1]
+                self.metrics['inherited_semantic_files_read'] += 1
+                self.metrics['inherited_semantic_bytes_read'] += old[1]
+            else:
+                source = self.source/name
+                info = source.stat(follow_symlinks=False)
+                _, size = capture.copy_extent(source,temporary,capture._identity(info),self.check,expected_sha=digest)
+            self.publish_file(temporary,target,size)
         return target
 
     def references(self):
@@ -207,7 +212,7 @@ class _Capture(capture.Capture):
         temp.mkdir(mode=0o700)
         inventory = _write_inventory(temp,({'path':p,'sha256':h,'byte_count':s,'mode':m}
             for p,h,s,m in self.db.execute('SELECT * FROM membership ORDER BY path')),limits=self.rows)
-        os.replace(temp/'inventory.jsonl',self.staging/'inventory.jsonl')
+        self.publish_file(temp/'inventory.jsonl',self.staging/'inventory.jsonl',inventory['byte_count'])
         sync_directory(self.staging)
         binding, sealed = self.get('binding'),self.get('sealed')
         envelope = generated_object(kind='lattice-backup',schema_name='lattice-backup',schema_version=5,

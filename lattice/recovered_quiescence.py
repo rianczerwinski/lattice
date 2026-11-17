@@ -287,7 +287,27 @@ def _retire(ledger, intent, dependencies, ownership, worker, home):
             budget('roots')
             if _identity(Path(root)) != anchor:
                 raise OSError('recovery filesystem ownership root changed')
-        ledger._sample_membership(budget, ownership['started_monotonic'])
+        from .allocation_retirement import recurring_guard
+        with recurring_guard(ledger):
+            ledger._sample_membership(budget, ownership['started_monotonic'])
+            members = getattr(ledger,'member_accounting',None)
+            if members is not None:
+                # OS closure is independently checked again below. Measure the
+                # finite unresolved delta without clearing any member intent.
+                # A failed member write is unknown effect, not an empty sample.
+                roots = ledger.db.execute('SELECT scope FROM member_roots LIMIT 257').fetchall()
+                if len(roots)>256:
+                    raise OSError('closed member root bound exceeded')
+                for (scope,) in roots:
+                    budget('closed-member-roots')
+                    members._root(scope)
+                rows = ledger.db.execute('SELECT scope,paths FROM member_effects LIMIT 257').fetchall()
+                if len(rows)>256:
+                    raise OSError('closed member effect bound exceeded')
+                for scope,paths in rows:
+                    for name in json.loads(paths):
+                        budget('closed-member-effects')
+                        ledger._record(Path(name),ledger.domain(Path(name)))
         # Preserve the ledger's own previous charge; recovery SQL/publication
         # remains covered by the live control writer, never a retired scope.
         own = 0
@@ -361,7 +381,7 @@ def _retire(ledger, intent, dependencies, ownership, worker, home):
     return raw
 
 
-def _recover_ack(raw, intent, ledger_home, home):
+def _recover_ack(raw, intent, ledger_home, home, *, publish=True):
     """Stored bytes only, with independent structure/identity/membership checks."""
     record = _decode(raw)
     body = record['body']
@@ -396,6 +416,10 @@ def _recover_ack(raw, intent, ledger_home, home):
         if (history or binding['lineage']['count']) and (lineage is None or json.loads(lineage[0]) != lineage_after):
             raise OSError('committed command lineage no longer matches retirement')
     receipt = home/'recovered-quiescence-ack.json'
+    if not publish:
+        if bounded_read(receipt) != record['acknowledgment_utf8'].encode():
+            raise OSError('retained recovery acknowledgment differs')
+        return record
     publication = publish_bytes(receipt, record['acknowledgment_utf8'].encode())
     return dict(state='recovered-quiescence-acknowledged', publication=publication,
         execution_outcome='unknown', receipt=str(receipt), acknowledgment_sha256=digest(record['acknowledgment_utf8'].encode()),
@@ -473,5 +497,16 @@ def recover_before_dispatch(home, request, worker, lease, *, dependencies=None):
             excluded=config['excluded'], volatile_roots=config.get('volatile_roots', ()),
             lease=lease, repository=request['backend']['repository'], freshness=freshness,
             persistent_journal=(home/'attempts'/intent['binding']['predecessor']['attempt_id']/'finalizer-intent.json').exists())) as ledger:
-        raw = _retire(ledger, intent, dependencies, ownership, worker, home)
+        # New managed ledgers require the same source/domain and historical
+        # coverage adapter at independent-owner recovery. Legacy ledgers retain
+        # their original path and are never silently upgraded here.
+        from contextlib import ExitStack
+        with ExitStack() as accounting:
+            managed = ledger.db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('member_roots','recurring_adoption') LIMIT 1").fetchone()
+            if managed is not None:
+                from .installed_accounting import worker_setup
+                accounting.enter_context(worker_setup(request,
+                    home/'attempts'/intent['binding']['predecessor']['attempt_id'],
+                    worker.fd,role='finalizer')(ledger))
+            raw = _retire(ledger, intent, dependencies, ownership, worker, home)
     return _recover_ack(raw, intent, ledger_home, home)

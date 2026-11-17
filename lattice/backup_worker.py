@@ -8,7 +8,10 @@ a pre-generation interruption retries the same immutable request. Incompatible
 jobs can be explicitly abandoned without deleting any generation or evidence.
 This is a trusted same-user Unix process contract, not a hostile-process sandbox.
 """
+
 from __future__ import annotations
+
+from .allocation_retirement import before_effect, write_route
 
 from contextlib import closing, ExitStack
 from dataclasses import asdict, dataclass
@@ -96,6 +99,7 @@ def _input_identity(source):
     return [[p.stat().st_dev, p.stat().st_ino] for p in (source, source / 'lattice.sqlite3')]
 
 
+@write_route(lambda path, *a, **k: (Path(path),), 'worker.atomic')
 def _atomic(path, value, *, durable=True, observe=True, startup_output=None):
     from .finalization_tail import current as current_tail
     tail = current_tail()
@@ -317,6 +321,7 @@ class BackupWorker:
     def __init__(self, root: Path, *, launch_adapter=None):
         self.launch_adapter = launch_adapter
         self.root = root.expanduser().absolute()
+        before_effect((self.root,), 'worker.constructor-unclassified')
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.is_symlink():
             raise OSError('backup control root is redirected')
@@ -330,6 +335,7 @@ class BackupWorker:
             raise OSError('backup job is redirected')
         return home
 
+    @write_route(lambda self, *a, **k: (self.root,), 'worker.submit-unclassified')
     def submit(self, source: Path, *, limits: WorkerLimits, capture_limits: CaptureLimits,
                row_limits: InventoryLimits = InventoryLimits(), reason: str,
                source_revision: str | None = None, consumer=None, inherited_fds=(), backend=None):
@@ -413,6 +419,7 @@ class BackupWorker:
             operations.close()
             os.close(lease)
 
+    @write_route(lambda self, job_id, *a, **k: (self.home(job_id),), 'worker.resume')
     def resume(self, job_id, *, inherited_fds=(), recovery=None):
         inherited_fds = _open_descriptors(inherited_fds)
         home = self.home(job_id)
@@ -506,6 +513,7 @@ class BackupWorker:
         # for this launcher's reap; the filesystem lease governs reattachment.
         threading.Thread(target=process.wait, daemon=True).start()
 
+    @write_route(lambda self, job_id, *a, **k: (self.home(job_id),), 'worker.cancel')
     def cancel(self, job_id):
         home = self.home(job_id)
         current = self.status(job_id)
@@ -525,6 +533,7 @@ class BackupWorker:
         finally:
             os.close(gate)
 
+    @write_route(lambda self, job_id, *a, **k: (self.home(job_id),), 'worker.abandon')
     def abandon(self, job_id, *, reason):
         """Release an incompatible/orphaned job without deleting any evidence."""
         if not isinstance(reason, str) or not reason.strip():
@@ -568,6 +577,7 @@ class BackupWorker:
         finally:
             os.close(lease)
 
+    @write_route(lambda self, job_id, *a, **k: (self.home(job_id),), 'worker.reconcile')
     def reconcile(self, job_id, *, cancel=None):
         """Explicitly verify a raced publication; never replay or signal work.
 
@@ -776,9 +786,11 @@ def _check_runtime_binding(request):
         raise OSError('backup code/runtime binding changed')
 
 
-def _check_binding(request):
+def _check_binding(request, *, require_source=True):
     _check_runtime_binding(request)
-    if _input_identity(Path(request['source'])) != request['source_identity']:
+    # Independent finalization closes retained effects without reading input.
+    # Runtime, backend and external bindings remain mandatory for every role.
+    if require_source and _input_identity(Path(request['source'])) != request['source_identity']:
         raise OSError('backup source identity changed')
     from .backup_repository import check
     check(request)
@@ -1103,13 +1115,16 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
                 max_spool_bytes=min(capture_limits.max_spool_bytes,
                     limits.max_volume_growth_bytes or capture_limits.max_spool_bytes),
                 deadline=started+limits.wall_seconds)
+            from .installed_accounting import worker_options
+            accounting_options = worker_options(request,attempt,lease,
+                role='supervisor',managed=managed_operation_fd is not None)
             allocation = allocation_stack.enter_context(observed_operation(
                 request['backend']['repository'],request['backend']['control'],repository_lease,
                 execution='capture-'+request['job_id'],resources=resources,outputs=(home,),
                 min_free_bytes=capture_limits.min_free_bytes,
                 growth_bytes=limits.max_volume_growth_bytes,check=accounting_check,
                 native_takeover=launch.get('native_takeover'), attempt_id=attempt_id,
-                baseline_progress=baseline_progress))
+                baseline_progress=baseline_progress,**accounting_options))
             if managed_operation_fd is not None:
                 from .launchd_backup import cover_controls
                 cover_controls(allocation, attempt)

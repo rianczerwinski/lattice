@@ -4,7 +4,10 @@ This is a repository backend, not a Backup/5 verifier or a protection receipt.
 No forget/prune/unlock operation is exposed. Native snapshots are retention roots.
 The recovery kit is separate from both the repository and the rebuildable catalog.
 """
+
 from __future__ import annotations
+
+from .allocation_retirement import before_effect, write_route
 
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -227,27 +230,30 @@ def identity(path, check=None):
     return h.hexdigest(), size
 
 
+@write_route(lambda path, value: (Path(path),), 'repository.atomic')
 def atomic(path, value):
     """Preserve interrupted temporaries for diagnosis; publish only synced bytes."""
     path = Path(path)
-    observer = allocation_observer()
-    if observer is not None:
-        observer.watch(path)
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    if observer is not None:
-        observer.watch(temporary)
-    with temporary.open('xb') as target:
-        os.chmod(temporary, 0o600)
-        target.write(canonical_bytes(value))
-        target.flush()
-        sync_file(target.fileno())
-    if observer is not None:
-        observer.replace(path)
-    os.replace(temporary, path)
-    sync_directory(path.parent)
-    if observer is not None:
-        observer.settle(path)
-        observer.settle(temporary)
+    from .allocation_members import member_effect
+    with member_effect(path, temporary):
+        observer = allocation_observer()
+        if observer is not None:
+            observer.watch(path)
+        if observer is not None:
+            observer.watch(temporary)
+        with temporary.open('xb') as target:
+            os.chmod(temporary, 0o600)
+            target.write(canonical_bytes(value))
+            target.flush()
+            sync_file(target.fileno())
+        if observer is not None:
+            observer.replace(path)
+        os.replace(temporary, path)
+        sync_directory(path.parent)
+        if observer is not None:
+            observer.settle(path)
+            observer.settle(temporary)
 
 
 def document(path):
@@ -302,7 +308,11 @@ class Repository:
         if any(p.is_symlink() for p in (self.path, self.kit, self.control)):
             raise OSError('redirected repository/control/kit')
         self.limits, self.cancel, self.fault = limits, cancel, fault
-        self.control.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Existing control roots are anchors, not a writer over every retained
+        # descendant. Actual files/native homes are registered before effects.
+        if not self.control.is_dir():
+            before_effect((self.control,), 'repository.constructor-unclassified')
+            self.control.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.settings = document(self.kit / 'recovery.json')
         self.binary = self.kit / 'restic'
         if identity(self.binary)[0] != self.settings['binary_sha256']:
@@ -391,6 +401,7 @@ class Repository:
         self.commands += 1
         token = uuid.uuid4().hex
         home = self.control / ('native-' + token)
+        before_effect((home,), 'repository.native-command')
         observer = allocation_observer()
         native = observer.prepare_native(self.path,self.control,home,arguments) if observer is not None and hasattr(observer,'prepare_native') else None
         if self.native_route_required and native is None:
