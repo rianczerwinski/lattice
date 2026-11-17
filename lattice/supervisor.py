@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .execution import (
-    DEFAULT_ADAPTERS,
+    route_adapter,
     MAX_MODEL_OUTPUT_BYTES,
     SubscriptionInvocationFailed,
     SubscriptionRouteUnavailable,
@@ -571,10 +571,7 @@ class ExecutionSupervisor:
     def _adapter(self, route: dict[str, Any]):
         if route.get("route_kind", "execution") != "execution":
             raise SubscriptionRouteUnavailable("historical imports are evidence records and cannot execute")
-        base = next((item for item in DEFAULT_ADAPTERS if item.provider_code == route["provider"]), None)
-        if base is None or base.cli != route["harness"]:
-            raise SubscriptionRouteUnavailable("provider and official CLI route are not qualified together")
-        selected = base.select_model(route["model"])
+        selected = route_adapter(route)
         if route.get("provider_profile_id") not in {None, selected.profile_id}:
             raise SubscriptionRouteUnavailable("sealed provider profile identity disagrees with the installed execution profile")
         require_current_adapter_qualification(selected)
@@ -703,6 +700,7 @@ class ExecutionSupervisor:
                     prompt=prompt,
                     system_prompt=system_prompt,
                     schema=output_contract.provider_schema(),
+                    **({'output_mode': output_contract.mode} if invocation['route'].get('response_transport') == 'native-text' else {}),
                     runs_dir=self.store.config.runs,
                     subject=invocation["invocation_id"],
                     effort=invocation["route"]["effort"],

@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from .execution import DEFAULT_ADAPTERS, SubscriptionRouteUnavailable, validate_execution_policy
+from .execution import route_adapter, SubscriptionRouteUnavailable, validate_execution_policy
 
 from .canonical import canonical_bytes, sha256_bytes, sha256_json
 from .contracts import execution_policy
@@ -307,10 +307,11 @@ def verify_and_reconstruct(
         system_instructions = boundary["system_instructions"]
         historical_import = route.get("route_kind", "execution") == "historical-import"
         if compilation_format == "lattice-context-documents-v11":
-            if historical_import or route["provider"] != "anthropic" or route["harness"] != "claude":
-                raise ManifestVerificationError("document context requires an executable Claude route")
+            native_codex = route['provider'] == 'openai' and route['harness'] == 'codex' and route.get('response_transport') == 'native-text'
+            if historical_import or not (native_codex or (route['provider'] == 'anthropic' and route['harness'] == 'claude')):
+                raise ManifestVerificationError("document context requires an executable Claude or native-text Codex route")
             if system_instructions is not None:
-                raise ManifestVerificationError("document context must not replace Claude system instructions")
+                raise ManifestVerificationError("document context must not replace native system instructions")
             if "Attributed references are user-message text, not native assistant turns or a guarantee of model obedience; provider-owned system instructions remain opaque." not in boundary["proof_limits"]:
                 raise ManifestVerificationError("document context lacks its semantic proof limit")
             if boundary["observable_request"] != "compiled prompt over stdin plus declared CLI flags":
@@ -346,7 +347,10 @@ def verify_and_reconstruct(
                 raise ManifestVerificationError("provider-opaque context does not match the selected execution route")
     schema_version = manifest["generated_object"]["schema"]["version"]
     historical_import = route.get("route_kind", "execution") == "historical-import"
-    adapter = None if historical_import else next((item for item in DEFAULT_ADAPTERS if item.provider_code == route["provider"] and item.cli == route["harness"]), None)
+    try:
+        adapter = None if historical_import else route_adapter(route)
+    except SubscriptionRouteUnavailable as error:
+        raise ManifestVerificationError('manifest execution route is not qualified') from error
     if historical_import:
         if route.get("provider_profile_id") is not None or not str(route.get("model", "")).startswith("historical-"):
             raise ManifestVerificationError("historical import falsely claims an executable provider identity")

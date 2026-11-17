@@ -12,7 +12,7 @@ import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -309,6 +309,35 @@ DEFAULT_ADAPTERS = (
 
 
 EXECUTION_PROFILES = {"compiled-fresh", "research-fresh", "workspace-agent", "native-continuation"}
+
+
+def native_text_profile(base: ProviderProfile) -> ProviderProfile:
+    """An explicit transport variant; existing structured profile pins stay valid."""
+    if base.provider_code != 'openai':
+        raise SubscriptionRouteUnavailable('native-text currently requires the official Codex route')
+    return replace(base, response_mode='native_output_file',
+        qualified_profiles=('compiled-fresh', 'research-fresh'),
+        capability_compiler='codex-native-text/1',
+        parser_revision='codex-native-terminal/1')
+
+
+def admitted_provider_profiles(bases=None) -> tuple[ProviderProfile, ...]:
+    bases = DEFAULT_ADAPTERS if bases is None else bases
+    return (*bases, *(native_text_profile(p) for p in bases if p.provider_code == 'openai'))
+
+
+def route_adapter(route: dict[str, Any]) -> ProviderProfile:
+    base = next((p for p in DEFAULT_ADAPTERS if p.provider_code == route['provider'] and p.harness == route['harness']), None)
+    if base is None:
+        raise SubscriptionRouteUnavailable('provider and official CLI route are not qualified together')
+    transport = route.get('response_transport', 'structured')
+    if transport == 'native-text':
+        base = native_text_profile(base)
+    elif transport != 'structured':
+        raise SubscriptionRouteUnavailable('unsupported provider response transport')
+    return base.select_model(route['model'])
+
+
 CONTINUATION_MODES = {"resume", "fork"}
 SANDBOX_MODES = {"read-only", "workspace-write", "provider-permissions"}
 APPROVAL_POLICIES = {"never", "on-request"}
@@ -771,24 +800,27 @@ def build_command(
             ]
         for feature in CODEX_DISABLED_FEATURES:
             command.extend(["--disable", feature])
-        if policy["execution_profile"] == "compiled-fresh":
+        if policy["execution_profile"] == "compiled-fresh" or adapter.response_mode == 'native_output_file':
             command.extend(["--disable", "shell_tool", "--disable", "unified_exec"])
+        if adapter.response_mode == 'native_output_file':
+            web = 'live' if policy['execution_profile'] == 'research-fresh' else 'disabled'
+            command.extend(['--config', f'web_search="{web}"'])
         command.append("exec")
         if policy["execution_profile"] == "native-continuation":
             command.extend([policy["continuation_mode"], policy["native_session_id"]])
-        if policy["execution_profile"] == "compiled-fresh":
+        if policy["execution_profile"] == "compiled-fresh" or adapter.response_mode == 'native_output_file':
             command.append("--ephemeral")
         command.extend([
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--ignore-rules",
             "--json",
-            "--output-schema",
-            str(schema_path),
             "--output-last-message",
             str(output_path),
             "-",
         ])
+        if adapter.response_mode != 'native_output_file':
+            command[-1:-1] = ['--output-schema', str(schema_path)]
         return command, prompt, {"structured-output": output_path}
     if adapter.provider_code == "google":
         raise SubscriptionRouteUnavailable("Antigravity command construction requires its isolated subscription-home boundary")
@@ -1191,6 +1223,7 @@ def invoke_subscription(
     approval_policy: str = "never",
     network_policy: str = "disabled",
     native_approval_callback: NativeApprovalCallback | None = None,
+    output_mode: str | None = None,
 ) -> tuple[dict[str, Any], Path]:
     total_input_bytes = len(prompt.encode("utf-8")) + (len(system_prompt.encode("utf-8")) if system_prompt is not None else 0)
     if total_input_bytes > MAX_MODEL_INPUT_BYTES:
@@ -1198,6 +1231,9 @@ def invoke_subscription(
     if system_prompt is not None and adapter.provider_code != "anthropic":
         raise SubscriptionRouteUnavailable(f"{adapter.provider_code} official CLI has no qualified separate system-instruction channel")
     _schema_validator(schema)
+    native_text = adapter.response_mode == 'native_output_file'
+    if native_text and output_mode not in {'conversation', 'text', 'markdown'}:
+        raise SubscriptionRouteUnavailable('native-text requires a conversation, text or Markdown output contract')
     effective_policy = validate_execution_policy(
         adapter,
         execution_profile=execution_profile,
@@ -1326,13 +1362,14 @@ def invoke_subscription(
             prompt=prompt,
             provider_prompt=provider_prompt,
             system_prompt=system_prompt,
-            response_format="json-schema",
+            response_format="native-text" if native_text else "json-schema",
             resume_strategy=adapter.harness,
             tool_policy="isolated-subscription-cli",
             metadata={
                 "evidence_channels": channel_declarations(journal.root, adapter.provider_code, observed_files, has_input=input_text is not None),
                 "adapter": adapter.definition(),
                 "schema": transport_schema,
+                **({'output_mode': output_mode} if native_text else {}),
                 "binary": binary,
                 "binary_sha256": _binary_sha256(binary),
                 "cli_version": _cli_version(binary),
@@ -1388,7 +1425,7 @@ def invoke_subscription(
         except ProcessOutputLimit as error:
             finish_run_journal(journal, "failed", failure_kind="output_limit", max_output_bytes=error.max_output_bytes)
             raise SubscriptionInvocationFailed(
-                "output_limit", f"{adapter.provider_code} exceeded the model output limit", journal=journal.root
+                "output_limit", f"{adapter.provider_code} output capture exceeded {error.max_output_bytes} bytes", journal=journal.root
             ) from error
         except NativeSDKFailure as error:
             finish_run_journal(journal, "failed", failure_kind="harness_failure", error=str(error))
@@ -1441,7 +1478,17 @@ def invoke_subscription(
                 payload = parse_claude_sdk_response(result.stdout, schema, required_tools=required_tools, expected_model=adapter.model_code)
             else:
                 required_tools = tuple(effective_policy["tools"]) if effective_policy["execution_profile"] == "research-fresh" else ()
-                payload = parse_structured_response(adapter, result.stdout, output_path, schema, required_tools=required_tools)
+                if native_text:
+                    try:
+                        text = codex.parse_native_text(result.stdout, output_path)
+                    except ValueError as error:
+                        raise SubscriptionInvocationFailed('malformed_output', str(error)) from error
+                    payload = {'response': text, 'artifacts': []} if output_mode == 'conversation' else {'content': text}
+                    validation_error = next(_schema_validator(schema).iter_errors(payload), None)
+                    if validation_error is not None:
+                        raise SubscriptionInvocationFailed('harness_failure', 'native text does not match its bound output contract: ' + validation_error.message[:500])
+                else:
+                    payload = parse_structured_response(adapter, result.stdout, output_path, schema, required_tools=required_tools)
         except (SubscriptionInvocationFailed, antigravity.AntigravityBoundaryError, grok.GrokBoundaryError, muse.MuseBoundaryError) as error:
             if not isinstance(error, SubscriptionInvocationFailed):
                 error = SubscriptionInvocationFailed("malformed_output", str(error))

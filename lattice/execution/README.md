@@ -23,6 +23,14 @@ Provider adapters admit at most 64 MiB of input and 64 MiB of combined provider 
 
 Process ownership covers the whole same-session process group, not just its leader or standard pipes. Normal completion, cancellation, deadlines, and observation/setup failures all end that ownership before retiring the parent-death watchdog. Cleanup escalates to the group even when its leader has exited, and runs once after a successful stop. Sidecar read/projection failures remain visible while the provider is stopped; they cannot skip cleanup. This is not a sandbox for detached processes or a rollback of actions already performed.
 
+## Codex native prose
+
+Set a Codex route's `response_transport` to `native-text` for a `conversation`, `text` or `markdown` output contract. This selects a separate immutable provider profile without changing existing structured profiles. The native profile admits `compiled-fresh` and `research-fresh`; workspace and native-session continuation retain their existing structured routes. A structured JSON output contract is rejected before native-text dispatch.
+
+The adapter keeps official Codex instructions, emits JSONL execution observations, and requests `--output-last-message` without `--output-schema`. Its document context contains no instruction to return JSON. Exactly one successful native terminal and the last completed agent message bind the final-message file; incomplete turns, tool-only text, malformed native records and a mismatched sidecar remain failures. The response bytes are preserved exactly, including Unicode and a permitted trailing LF. Lattice constructs the declared response envelope locally; it never guesses a JSON object from the prose.
+
+Fresh native-text calls disable shell execution and provider-session persistence. Web search is explicitly disabled for isolated conversation and set to live for the declared web-only research route. Raw native events and the observed final-message sidecar use the existing admission, output-capture budget and journal. A native generation allowance and the local byte-capture ceiling remain different failure causes.
+
 ## Bidirectional process input
 
 `run_bounded` accepts either one `input_text` value or a thread-safe `input_messages` FIFO of byte messages, never both. An empty FIFO keeps stdin open; `None` closes it. This permits a provider to request input after receiving the task. The same guardian, raw output journals, output cap, deadline, and cancellation controls apply. Input has a 64 MiB cumulative byte cap by default, checked before each queued message is delivered. A request already cancelled at entry never launches a process.

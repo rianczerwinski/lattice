@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+from pathlib import Path
 from typing import Any
 
 CODEX_DISABLED_FEATURES = ("hooks", "apps", "plugins", "memories", "multi_agent", "multi_agent_v2")
@@ -10,6 +12,47 @@ CODEX_REQUIRED_EXEC_OPTIONS = (
     "--strict-config", "--ignore-user-config", "--ignore-rules", "--output-schema",
     "--output-last-message", "--ephemeral", "--json",
 )
+
+
+def parse_native_text(stdout: str, output_path: Path) -> str:
+    """Bind native prose to the single successful CLI turn, never a tool result.
+
+    The official exec JSONL protocol reports completed agent messages followed
+    by turn.completed. The output-last-message sidecar is the response source;
+    the stream independently binds it to the last completed agent message.
+    """
+    terminal = None
+    answer = None
+    for line in stdout.split('\n'):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError as error:
+            raise ValueError('Codex native output contains invalid JSONL') from error
+        if not isinstance(event, dict) or not isinstance(event.get('type'), str):
+            raise ValueError('Codex native output contains an invalid event')
+        if terminal is not None:
+            raise ValueError('Codex native output continued after its terminal event')
+        if event['type'] in {'error', 'turn.failed'}:
+            raise ValueError('Codex native turn reported failure')
+        if event['type'] == 'item.completed':
+            item = event.get('item')
+            if isinstance(item, dict) and item.get('type') == 'agent_message':
+                if not isinstance(item.get('text'), str):
+                    raise ValueError('Codex native agent message has no text')
+                answer = item['text']
+        elif event['type'] == 'turn.completed':
+            terminal = event
+    if terminal is None or answer is None:
+        raise ValueError('Codex native output lacks a completed turn and agent message')
+    try:
+        text = output_path.read_bytes().decode('utf-8', errors='strict')
+    except (OSError, UnicodeDecodeError) as error:
+        raise ValueError('Codex native final-message file is unavailable or invalid UTF-8') from error
+    if not text.strip() or text not in (answer, answer + '\n'):
+        raise ValueError('Codex native final-message file disagrees with the terminal agent message')
+    return text
 
 
 def _json_type(value: Any) -> str:

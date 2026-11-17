@@ -1353,8 +1353,8 @@ def candidate_provider_profile_catalog(target: Path) -> dict:
 
     result = run([
         *candidate_python(target, "-c"),
-        "import json; from lattice.execution import DEFAULT_ADAPTERS; from lattice.canonical import canonical_bytes,sha256_bytes; "
-        "profiles=[base.select_model(model) for base in DEFAULT_ADAPTERS for model in base.supported_models or (base.model_code,)]; "
+        "import json; from lattice.execution import admitted_provider_profiles; from lattice.canonical import canonical_bytes,sha256_bytes; "
+        "profiles=[base.select_model(model) for base in admitted_provider_profiles() for model in base.supported_models or (base.model_code,)]; "
         "print(json.dumps({p.profile_id:dict(profile_id=p.profile_id,provider_code=p.provider_code,harness=p.harness,model_code=p.model_code,definition_json=canonical_bytes(p.definition()).decode(),definition_sha256=sha256_bytes(canonical_bytes(p.definition()))) for p in profiles}))",
     ], cwd=target, capture=True)
     catalog = json.loads(result.stdout)

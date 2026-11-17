@@ -17,7 +17,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
-from .execution import DEFAULT_ADAPTERS, SubscriptionRouteUnavailable, validate_execution_policy
+from .execution import DEFAULT_ADAPTERS, admitted_provider_profiles, route_adapter, SubscriptionRouteUnavailable, validate_execution_policy
 
 from .blob_store import BlobStore
 from .recovery_references import referenced_blob_digests
@@ -1074,7 +1074,7 @@ class LatticeStore:
     def _register_provider_profiles(conn: sqlite3.Connection, *, admit: bool = True) -> None:
         """Materialize every admitted model binding once and reject definition drift."""
 
-        for base in DEFAULT_ADAPTERS:
+        for base in admitted_provider_profiles(DEFAULT_ADAPTERS):
             for model in base.supported_models or (base.model_code,):
                 profile = base.select_model(model)
                 definition = profile.definition()
@@ -1573,9 +1573,10 @@ class LatticeStore:
             if role is None or "read-only historical import" not in role["authority_limits"]:
                 raise LatticeConflict("historical routes are reserved for the read-only conversation importer")
             return normalized
-        adapter = next((item for item in DEFAULT_ADAPTERS if item.provider_code == route["provider"] and item.cli == route["harness"]), None)
-        if adapter is None:
-            raise LatticeConflict("provider and official CLI route are not qualified together")
+        try:
+            adapter = route_adapter(route)
+        except SubscriptionRouteUnavailable as error:
+            raise LatticeConflict(str(error)) from error
         execution_profile = normalized.get("execution_profile", "native-continuation" if normalized.get("session_policy") == "visible_native_continuation" else "compiled-fresh")
         native_parent = None
         if execution_profile == "native-continuation":

@@ -21,7 +21,9 @@ def test_current_open_does_not_accept_missing_provider_definition(lattice_env, m
     store = lattice_env['store']
     hold(store)
     profile = SimpleNamespace(profile_id='new-profile', provider_code='openai', harness='codex', model_code='new-model', definition=lambda: {'fixture': 'not admitted'})
-    monkeypatch.setattr(module, 'DEFAULT_ADAPTERS', [SimpleNamespace(supported_models=('new-model',), select_model=lambda _: profile)])
+    # A different provider keeps this fixture about missing admission rather
+    # than constructing Codex's additional response-transport variant.
+    monkeypatch.setattr(module, 'DEFAULT_ADAPTERS', [SimpleNamespace(provider_code='fixture', supported_models=('new-model',), select_model=lambda _: profile)])
     with pytest.raises(OSError, match='provider profile.*not admitted'):
         LatticeStore(lattice_env['config'])
     with store._connect() as conn:

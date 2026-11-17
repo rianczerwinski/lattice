@@ -291,9 +291,9 @@ def reopen(store, conn, *, profile_additions=None):
         admitted_reference(store, _schema(conn), version=17)
         if profile_additions is not None:
             from .canonical import canonical_bytes, sha256_bytes
-            from .store import DEFAULT_ADAPTERS
+            from .execution import admitted_provider_profiles
             expected = {}
-            for base in DEFAULT_ADAPTERS:
+            for base in admitted_provider_profiles():
                 for model in base.supported_models or (base.model_code,):
                     profile = base.select_model(model)
                     encoded = canonical_bytes(profile.definition())

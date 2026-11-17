@@ -38,7 +38,13 @@ def old_google():
         profiles[entry['model']] = SimpleNamespace(profile_id=entry['old_profile_id'],
             provider_code=definition['provider_code'], harness=definition['harness'],
             model_code=entry['model'], definition=lambda d=definition: d)
-    return SimpleNamespace(supported_models=tuple(profiles), select_model=profiles.__getitem__)
+    # The fixture changes eleven historical definitions. Later model families
+    # are unchanged baseline rows, not additional transitions under this test.
+    current = next(p for p in store_module.DEFAULT_ADAPTERS if p.provider_code == 'google')
+    for model in current.supported_models:
+        if model not in profiles:
+            profiles[model] = current.select_model(model)
+    return SimpleNamespace(provider_code='google', supported_models=tuple(profiles), select_model=profiles.__getitem__)
 
 
 @pytest.fixture
@@ -298,7 +304,7 @@ def test_lying_candidate_cannot_bypass_parent_outcome_oracle(legacy,candidate,tm
     before=rows(store)
     module=target/'package/lattice/store.py'
     source=module.read_text()
-    needle='''        for base in DEFAULT_ADAPTERS:
+    needle='''        for base in admitted_provider_profiles(DEFAULT_ADAPTERS):
             for model in base.supported_models or (base.model_code,):'''
     assert source.count(needle)==1
     module.write_text(source.replace(needle,'''        if admit:

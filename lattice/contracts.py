@@ -483,6 +483,7 @@ class ProviderRoute(StrictModel):
     harness: Literal["claude", "codex", "antigravity", "grok", "muse"]
     provider_profile_id: str | None = Field(default=None, pattern=r"^provider-profile:[0-9a-f]{64}$")
     effort: Literal["low", "medium", "high", "xhigh", "max", "ultra"] = "high"
+    response_transport: Literal['structured', 'native-text'] = 'structured'
     execution_profile: Literal["compiled-fresh", "research-fresh", "workspace-agent", "native-continuation"] = "compiled-fresh"
     session_policy: Literal["fresh", "visible_native_continuation"] = "fresh"
     continuation_mode: Literal["resume", "fork"] | None = None
@@ -501,6 +502,8 @@ class ProviderRoute(StrictModel):
         if expected[self.provider] != self.harness:
             raise ValueError(f"{self.provider} is qualified only through {expected[self.provider]}")
         if self.route_kind == "historical-import":
+            if self.response_transport != 'structured':
+                raise ValueError('historical imports cannot claim a native response transport')
             if self.provider_profile_id is not None:
                 raise ValueError("historical imports cannot claim a current executable provider profile")
             if not self.model.startswith("historical-"):
@@ -508,19 +511,17 @@ class ProviderRoute(StrictModel):
             if self.execution_profile != "compiled-fresh" or self.session_policy != "fresh" or self.continuation_mode is not None or self.native_parent_invocation_id is not None or self.native_session_id is not None or self.tools or self.permissions or self.workspace is not None or self.sandbox != "read-only" or self.approval_policy != "never" or self.network_policy != "disabled":
                 raise ValueError("historical imports cannot carry executable authority")
             return self
-        from .execution import DEFAULT_ADAPTERS
-
-        base = next((profile for profile in DEFAULT_ADAPTERS if profile.provider_code == self.provider and profile.harness == self.harness), None)
-        if base is None:
-            raise ValueError(f"{self.provider}/{self.harness} has no immutable provider profile")
+        from .execution import route_adapter
         try:
-            profile = base.select_model(self.model)
+            profile = route_adapter(self.model_dump(mode='json'))
         except RuntimeError as error:
             raise ValueError(str(error)) from error
         if self.provider_profile_id is None:
             self.provider_profile_id = profile.profile_id
         elif self.provider_profile_id != profile.profile_id:
             raise ValueError("provider profile identity disagrees with provider, harness, and model")
+        if self.response_transport == 'native-text' and self.execution_profile not in profile.qualified_profiles:
+            raise ValueError('response transport does not admit this execution profile')
         native = self.execution_profile == "native-continuation"
         if native:
             if self.session_policy != "visible_native_continuation":
@@ -711,9 +712,9 @@ def standard_response_contract() -> dict[str, Any]:
 class OutputContractV2(StrictModel):
     """Lossless result shape requested by a caller.
 
-    Providers still receive a strict JSON Schema in every mode. Text and
-    Markdown are wrapped only at the provider boundary, then persisted as
-    their exact UTF-8 content and a content-addressed artifact.
+    Structured routes receive a JSON Schema. Explicit native-text routes
+    accept native terminal prose and construct the persistence envelope locally.
+    Text and Markdown retain exact UTF-8 content and a content-addressed artifact.
     """
 
     contract_version: Literal["OutputContract/2.0"] = "OutputContract/2.0"

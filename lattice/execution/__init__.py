@@ -20,6 +20,8 @@ from .journal import (
 from .process import MAX_MODEL_OUTPUT_BYTES, ProcessCancelled, ProcessOutputLimit, run_bounded, terminate_process_group
 from .adapters import (
     DEFAULT_ADAPTERS,
+    admitted_provider_profiles,
+    route_adapter,
     EXECUTION_PROFILES,
     MAX_MODEL_INPUT_BYTES,
     ProviderProfile,
@@ -58,6 +60,8 @@ __all__ = [
     "write_new_file",
     "write_new_json",
     "DEFAULT_ADAPTERS",
+    "admitted_provider_profiles",
+    "route_adapter",
     "EXECUTION_PROFILES",
     "SubscriptionAdapter",
     "SubscriptionInvocationFailed",

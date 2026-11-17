@@ -5,11 +5,11 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from .execution import DEFAULT_ADAPTERS, validate_execution_policy
+from .execution import route_adapter, validate_execution_policy
 
 from .canonical import canonical_bytes, generated_object, sha256_bytes, sha256_json
 from .context_rendering import CLAUDE_DOCUMENT_FORMAT, claude_document_bytes
-from .contracts import BlockDisposition, ContextSelection, execution_policy
+from .contracts import BlockDisposition, ContextSelection, OutputContractV2, execution_policy
 from .store import LatticeConflict, LatticeStore
 
 
@@ -205,7 +205,10 @@ class ContextCompositor:
         segments: list[dict[str, Any]] = []
         omitted: list[dict[str, Any]] = []
         route = draft["route"]
-        claude_documents = route.get("route_kind", "execution") != "historical-import" and route["provider"] == "anthropic" and route["harness"] == "claude"
+        native_text = route.get('response_transport') == 'native-text'
+        if native_text and OutputContractV2.from_stored(draft['response_schema']).mode == 'json':
+            raise LatticeConflict('native-text cannot satisfy a structured JSON output contract')
+        claude_documents = route.get("route_kind", "execution") != "historical-import" and ((route["provider"] == "anthropic" and route["harness"] == "claude") or native_text)
         sole_request = sum(selection.plane == "current_prompt" and selection.disposition in {BlockDisposition.selected, BlockDisposition.summarized} for _, selection, _ in entries) == 1
         protocol = b"" if claude_documents else CONTEXT_PROTOCOL_V10
         prompt_parts: list[bytes] = [protocol]
@@ -268,7 +271,7 @@ class ContextCompositor:
         prompt_sha = sha256_bytes(compiled_prompt)
         route = draft["route"]
         historical_import = route.get("route_kind", "execution") == "historical-import"
-        adapter = None if historical_import else next((item for item in DEFAULT_ADAPTERS if item.provider_code == route["provider"] and item.cli == route["harness"]), None)
+        adapter = None if historical_import else route_adapter(route)
         proof_limits = ["This is an imported historical turn, not an executable provider route; its original model, effort, tools, instructions, and hidden context are unverified."] if historical_import else list(adapter.proof_limits) if adapter else ["provider route has not been qualified"]
         effective_policy = {"route_kind": "historical-import", "executable": False} if historical_import else validate_execution_policy(adapter, **execution_policy(route)) if adapter else None
         if not historical_import and effective_policy and effective_policy["execution_profile"] != "compiled-fresh":
