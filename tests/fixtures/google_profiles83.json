@@ -2,7 +2,7 @@
   {
     "model": "gemini-3.8-flash-high",
     "old_profile_id": "provider-profile:586baf0eb0d0599e876b5c31f039d0a6372c52fc1d1dcb32f5d74c6d30d69a40",
-    "new_profile_id": "provider-profile:5dca2e6af58924986c515bf2891a3aa60ad83ca54593c6c46f590b774d29c204",
+    "new_profile_id": "provider-profile:d70365d93c482cd3567f5ca181c9ef1301f5f256b77f74149a53049473f8457b",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -58,6 +58,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.8-flash-high",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -73,7 +80,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -99,7 +107,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:5dca2e6af58924986c515bf2891a3aa60ad83ca54593c6c46f590b774d29c204"
+      "profile_id": "provider-profile:d70365d93c482cd3567f5ca181c9ef1301f5f256b77f74149a53049473f8457b"
     },
     "new_definition_sha256": "f9ff9efb3277ca69ff9bee5d597ccdcdc5d79ffc6d2333808ab99bd84ac810ef",
     "changed_fields": [
@@ -114,7 +122,7 @@
   {
     "model": "gemini-3.8-flash-medium",
     "old_profile_id": "provider-profile:d491183d90948162bdd9157ca81a529f7f828744f6ca4dbf2dff7ab3cfbe9b0f",
-    "new_profile_id": "provider-profile:4e0646fa966c2283fca23d4f6875a60e8a7b282400b8c762870578fb6dc717ee",
+    "new_profile_id": "provider-profile:297f33292d8b332c3321089e37d7b78b1cd7d7a63cf16aac66578e924f88c2e1",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -170,6 +178,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.8-flash-medium",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -185,7 +200,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -211,7 +227,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:4e0646fa966c2283fca23d4f6875a60e8a7b282400b8c762870578fb6dc717ee"
+      "profile_id": "provider-profile:297f33292d8b332c3321089e37d7b78b1cd7d7a63cf16aac66578e924f88c2e1"
     },
     "new_definition_sha256": "ba3eb791fa80cfad0f92436e771f3516cb327e07504d534dd64a6c980adf5786",
     "changed_fields": [
@@ -226,7 +242,7 @@
   {
     "model": "gemini-3.8-flash-low",
     "old_profile_id": "provider-profile:53c1d3a0534e695428ae27942a1e6d58ad959b54891e8419d90d9b962b0e0b52",
-    "new_profile_id": "provider-profile:46af6a17be8f79396e01e71cd75139d3a404a3a22d558a6b761a90f92c896905",
+    "new_profile_id": "provider-profile:23ec90f0d55338cd1f15f0e0bde122351d100cf86df99cd4c36bdc5caf6f0d61",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -282,6 +298,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.8-flash-low",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -297,7 +320,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -323,7 +347,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:46af6a17be8f79396e01e71cd75139d3a404a3a22d558a6b761a90f92c896905"
+      "profile_id": "provider-profile:23ec90f0d55338cd1f15f0e0bde122351d100cf86df99cd4c36bdc5caf6f0d61"
     },
     "new_definition_sha256": "44f341fc7f5225691a5df68200901f66ddd126d14adc521ccfae1fc5fc527f84",
     "changed_fields": [
@@ -338,7 +362,7 @@
   {
     "model": "gemini-3.7-flash-high",
     "old_profile_id": "provider-profile:f017bbb6bf6b0fb38e4f8c163ba64285f2056c20dc5451fdcb24c883917eb343",
-    "new_profile_id": "provider-profile:36f50c21e4e94d4aa8bf1d5a65d1d39f85732afa04325028c8ee0ab287363e3a",
+    "new_profile_id": "provider-profile:63508d10d14b410b560e30100eab7adaea8b77249c8f24e0ea1a7317d2da1b6f",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -394,6 +418,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.7-flash-high",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -409,7 +440,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -435,7 +467,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:36f50c21e4e94d4aa8bf1d5a65d1d39f85732afa04325028c8ee0ab287363e3a"
+      "profile_id": "provider-profile:63508d10d14b410b560e30100eab7adaea8b77249c8f24e0ea1a7317d2da1b6f"
     },
     "new_definition_sha256": "473d83bf6bb5337ce59464352202f1577b0989c1f243e2407f91baf62971b94e",
     "changed_fields": [
@@ -450,7 +482,7 @@
   {
     "model": "gemini-3.7-flash-medium",
     "old_profile_id": "provider-profile:07aaa6e084ebcb931902954366eadfae500a74da644b03ef0340959e38caf55e",
-    "new_profile_id": "provider-profile:030991e0c5656909a3a5723c3ccf3167fa46432f512bbaefd87ede8cad45ed62",
+    "new_profile_id": "provider-profile:07edc009a98cbc2622e06fbf8c68c1b9717dfaf6fb38c62a972d9297f8db4611",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -506,6 +538,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.7-flash-medium",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -521,7 +560,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -547,7 +587,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:030991e0c5656909a3a5723c3ccf3167fa46432f512bbaefd87ede8cad45ed62"
+      "profile_id": "provider-profile:07edc009a98cbc2622e06fbf8c68c1b9717dfaf6fb38c62a972d9297f8db4611"
     },
     "new_definition_sha256": "33157c3331d05fd7f84ea6c68ffcf4772f9ae470396bef83415771606178d653",
     "changed_fields": [
@@ -562,7 +602,7 @@
   {
     "model": "gemini-3.7-flash-low",
     "old_profile_id": "provider-profile:d7d027f33fb14afc4b17ed285555cf98d48711bf31bec694cdb11a0a37183f3f",
-    "new_profile_id": "provider-profile:fd39eaeabcf69e0f7ec9ea8cd15bea1c601b16a91c502ae7510d15848a7d3381",
+    "new_profile_id": "provider-profile:fe72894cb419e5f74f95e173bf67749bcad49737217f50989da0d4c6f6f61337",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -618,6 +658,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.7-flash-low",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -633,7 +680,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -659,7 +707,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:fd39eaeabcf69e0f7ec9ea8cd15bea1c601b16a91c502ae7510d15848a7d3381"
+      "profile_id": "provider-profile:fe72894cb419e5f74f95e173bf67749bcad49737217f50989da0d4c6f6f61337"
     },
     "new_definition_sha256": "69aab41047c220a839e0ebfcc0d97f72a6f9dce660b9f003094fb86c99fe79ee",
     "changed_fields": [
@@ -674,7 +722,7 @@
   {
     "model": "gemini-3.6-flash-high",
     "old_profile_id": "provider-profile:501c0a4c411fc852a0a6defe61d019257f6d5f94cc30d17bb1659e8106e898c1",
-    "new_profile_id": "provider-profile:be44e2a0ef5ff7ca3c81061d005f49f1a98de5a215a2c4d0df2cafe177c06a7a",
+    "new_profile_id": "provider-profile:669cebcc29d89e8c145538923f5350198e06e477d5562239dae1649e2e344064",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -730,6 +778,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.6-flash-high",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -745,7 +800,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -771,7 +827,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:be44e2a0ef5ff7ca3c81061d005f49f1a98de5a215a2c4d0df2cafe177c06a7a"
+      "profile_id": "provider-profile:669cebcc29d89e8c145538923f5350198e06e477d5562239dae1649e2e344064"
     },
     "new_definition_sha256": "02484f678ba8636e97e3d516eb46e530115d46ebe14c33530956eff816ea114d",
     "changed_fields": [
@@ -786,7 +842,7 @@
   {
     "model": "gemini-3.6-flash-medium",
     "old_profile_id": "provider-profile:4c7542389edd17684855be654e09264a7b5f1ecb3a86e9edb77dea89d50c1f55",
-    "new_profile_id": "provider-profile:8963c91cf239f396348e343b3bce2730ae9e9a503b18217af807876fde7c471c",
+    "new_profile_id": "provider-profile:b24f49516df8c7c3082f75142089c04347e5481fafa79ccde0414a404af4be92",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -842,6 +898,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.6-flash-medium",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -857,7 +920,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -883,7 +947,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:8963c91cf239f396348e343b3bce2730ae9e9a503b18217af807876fde7c471c"
+      "profile_id": "provider-profile:b24f49516df8c7c3082f75142089c04347e5481fafa79ccde0414a404af4be92"
     },
     "new_definition_sha256": "ccf4a6a8cbf33a08c435c4e637eeba864c27869cf5b531aa7e6fba8640df7384",
     "changed_fields": [
@@ -898,7 +962,7 @@
   {
     "model": "gemini-3.6-flash-low",
     "old_profile_id": "provider-profile:17c9e68858aa0d8b00d57442c04d2c3927f9581ae6e6712e1cd7175c6e92489f",
-    "new_profile_id": "provider-profile:56d9986ed1fdb283126347dc186243c4d21afea4ea05a5ee80a3f7d461174c5a",
+    "new_profile_id": "provider-profile:4123b1bcedff36ad8671ceae212c9493f6afb29d05f230dc716dee6a73f114b4",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -954,6 +1018,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.6-flash-low",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -969,7 +1040,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -995,7 +1067,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:56d9986ed1fdb283126347dc186243c4d21afea4ea05a5ee80a3f7d461174c5a"
+      "profile_id": "provider-profile:4123b1bcedff36ad8671ceae212c9493f6afb29d05f230dc716dee6a73f114b4"
     },
     "new_definition_sha256": "179f6c4338a7cb16e4820dbe24152629559e93b4c721322c702636548fc4345d",
     "changed_fields": [
@@ -1010,7 +1082,7 @@
   {
     "model": "gemini-3.1-pro-high",
     "old_profile_id": "provider-profile:9637aed21c2ffe1d62e9031dccdbe101ab9b28cfb6071dceeb658d45f52d37f7",
-    "new_profile_id": "provider-profile:437b95f7762a4111163893d7e09b33870a10b121b7e3eea9738361f4fc3ae814",
+    "new_profile_id": "provider-profile:b25aa0ca5fcafaaeae58bf5fdd9879aa3625125d9c9a36a8700f230e6444ba15",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -1066,6 +1138,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.1-pro-high",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -1081,7 +1160,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -1107,7 +1187,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:437b95f7762a4111163893d7e09b33870a10b121b7e3eea9738361f4fc3ae814"
+      "profile_id": "provider-profile:b25aa0ca5fcafaaeae58bf5fdd9879aa3625125d9c9a36a8700f230e6444ba15"
     },
     "new_definition_sha256": "0f86db3f63f8c83fc13340d83fd733d6938421c3bda8f14e3a6f033c985ab557",
     "changed_fields": [
@@ -1122,7 +1202,7 @@
   {
     "model": "gemini-3.1-pro-low",
     "old_profile_id": "provider-profile:e3efd2a032993221ecfe8cf37842dc8dcea443f85072297b6cc0c42fe5d32f2c",
-    "new_profile_id": "provider-profile:37a1cc9b5ef25a23106b50a3400c9b07d39971dc4d76858df78f920d4aa91944",
+    "new_profile_id": "provider-profile:61e7958876c805b9843e5b8cec0b8ded4dd42e4389c86b41e7a9682017062de0",
     "old_definition": {
       "contract_version": "ProviderProfile/1.0",
       "provider_code": "google",
@@ -1178,6 +1258,13 @@
       "official_cli": "agy",
       "default_model": "gemini-3.1-pro-low",
       "supported_models": [
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -1193,7 +1280,8 @@
       "supported_efforts": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "auth_surface": "consumer_subscription_cli",
       "response_mode": "antigravity_stream_json",
@@ -1219,7 +1307,7 @@
       "qualification_blocker": null,
       "capability_compiler": "antigravity-isolation/2",
       "parser_revision": "antigravity-stream-json/2",
-      "profile_id": "provider-profile:37a1cc9b5ef25a23106b50a3400c9b07d39971dc4d76858df78f920d4aa91944"
+      "profile_id": "provider-profile:61e7958876c805b9843e5b8cec0b8ded4dd42e4389c86b41e7a9682017062de0"
     },
     "new_definition_sha256": "d0396592a0b74f681e43f96d932f8f53f0c4e20246dac2b6d6e29aab0ffa0245",
     "changed_fields": [
