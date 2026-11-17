@@ -333,6 +333,10 @@ class AllocationLedger:
         amount = allocation(info)
         if baseline and any(path.is_relative_to(p) for p in self.volatile_roots):
             baseline = False  # Live operator logs never become retained credit.
+        if not baseline and getattr(self, '_inventory_recording', False):
+            # Reuse the finite pending-measurement path if SQLite aborts this
+            # inventory transaction. Positive observations are not rollback credit.
+            self.pending.append(('record', path, domain, info, False))
         row = self.db.execute('SELECT dev,ino,birth,base,mutable FROM files WHERE path=?', (str(path),)).fetchone()
         same = row is not None and tuple(row[:3]) == (info.st_dev, info.st_ino, birth(info))
         base = row[3] if same else amount if baseline else 0
@@ -503,16 +507,67 @@ class AllocationLedger:
             return True, self._baseline_checkpoint('sealed', {'baseline': self.baseline})
         row = self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE scanned=0 LIMIT 1').fetchone()
         if row is not None:
-            visited = 0
+            pages = visited = 0
+            cursor = None
             def visit():
                 nonlocal visited
                 visited += 1
-            self._page(row, baseline=True, deadline=deadline, visit=visit)
-            offset, skipped, scanned = self.db.execute(
-                'SELECT offset,skipped,scanned FROM dirs WHERE path=?', (row[0],)).fetchone()
-            return False, self._baseline_checkpoint('inventory',
-                {'path': row[0], 'offset': offset, 'skipped': skipped, 'directory_complete': bool(scanned)},
-                inventory_pages=1, inventory_entry_visits=visited)
+            def persist(*, checkpoint=True):
+                events, anonymous = list(self.pending), dict(self.pending_anonymous)
+                flushed = False
+                try:
+                    self._flush()
+                    flushed = True
+                    if checkpoint:
+                        return self._baseline_checkpoint('inventory', cursor,
+                            inventory_pages=pages, inventory_entry_visits=visited)
+                    self.db.commit()
+                except BaseException:
+                    if flushed:
+                        # _flush restores on its own failure; retain its drained
+                        # measurements also when the subsequent commit fails.
+                        self.pending = events + self.pending
+                        for identity, amount in anonymous.items():
+                            self.pending_anonymous[identity] = max(amount, self.pending_anonymous.get(identity, 0))
+                    raise
+            self._inventory_recording = True
+            try:
+                while row is not None:
+                    self._page(row, baseline=True, deadline=deadline, visit=visit)
+                    pages += 1
+                    offset, skipped, scanned = self.db.execute(
+                        'SELECT offset,skipped,scanned FROM dirs WHERE path=?', (row[0],)).fetchone()
+                    cursor = {'path': row[0], 'offset': offset, 'skipped': skipped,
+                              'directory_complete': bool(scanned)}
+                    # Match the existing hash/fence page scale. Empty pages
+                    # consume this bound even when the clock does not advance.
+                    if pages >= 256 or time.monotonic() >= deadline:
+                        break
+                    self.lease.validate(self.repository)
+                    self.check()
+                    if time.monotonic() >= deadline:
+                        break
+                    row = self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE scanned=0 LIMIT 1').fetchone()
+            except BaseException:
+                self._inventory_recording = False
+                # Like sample()/close(), retain observed positive increments;
+                # never blanket-rollback a later ownership/resource refusal.
+                # persist() below owns draining and restoring measurements.
+                if cursor is not None:
+                    saved = self.db.execute('SELECT offset,skipped,scanned FROM dirs WHERE path=?',
+                                            (cursor['path'],)).fetchone()
+                    if saved == (cursor['offset'], cursor['skipped'], int(cursor['directory_complete'])):
+                        persist()
+                    else:
+                        # SQLite itself may have aborted the transaction. Its
+                        # rolled-back cursor cannot support completed progress.
+                        persist(checkpoint=False)
+                else:
+                    persist(checkpoint=False)
+                raise
+            finally:
+                self._inventory_recording = False
+            return False, persist()
         if self._baseline_fence_cursor is None:
             # Preserve the existing ordered hash, cursor and legacy baseline.
             cursor = self.get('hash_cursor') or ''
