@@ -66,7 +66,7 @@ lattice inquiry resume INQUIRY_ID
 lattice inquiry stop INQUIRY_ID
 ```
 
-The first slice transports scoped controls through structured operator turns; it does not yet expose native MCP tools, automated lieutenant supervision or cockpit inquiry controls. Those extend the same operations under the [delegated-inquiry design](DURABLE-WORK-AND-PRIMARY-UX-PLAN.md#delegated-inquiry-and-backend-harness-normalization). A failed operator or unresolved authority boundary stays visible as `needs_attention`. Source behavior and installed availability remain separate; the installed CLI must include the inquiry commands before using them.
+The cockpit lists delegated inquiries with their state, both conversation links, retained reports and pause/resume/stop controls. Select a child conversation to delegate its conduct to Sol with an assignment and explicit source/action boundaries; drafts and creation keys survive reloads. Controls travel through structured operator turns. Native MCP tools and automated lieutenant supervision extend those operations under the [delegated-inquiry design](DURABLE-WORK-AND-PRIMARY-UX-PLAN.md#delegated-inquiry-and-backend-harness-normalization). A failed operator or unresolved authority boundary stays visible as `needs_attention`. Source behavior and installed availability remain separate; the installed CLI must include the inquiry commands before using them.
 
 ## Cumulative work
 

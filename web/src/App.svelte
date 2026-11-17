@@ -18,6 +18,7 @@
   import { reconcileSubmittedComposer } from './submissionState';
   import ConversationHistory from './components/ConversationHistory.svelte';
   import DurableConversations from './components/DurableConversations.svelte';
+  import InquirySurface from './components/InquirySurface.svelte';
   let durableSelection: { conversationId: string; invocationId: string | null; model: string | null } | null = null;
   $: durableConversationSelected = durableSelection !== null;
   import ConversationInspector from './components/ConversationInspector.svelte';
@@ -1819,6 +1820,7 @@
           {/if}
 
           {#key project.project_id}
+            <InquirySurface projectId={project.project_id} selectedConversationId={durableSelection?.conversationId ?? null} />
             <DurableConversations projectId={project.project_id} getRoute={() => {
               if (routeChoices.length !== 1) throw new Error('Choose one provider in the current route before creating a child conversation.');
               return routePayload(routeChoices[0]);

@@ -106,6 +106,8 @@ async function installDeterministicLattice(page: Page, options: { secondaryUnava
     const path = url.pathname;
     const body = request.postData() ? request.postDataJSON() as Record<string, any> : {};
 
+    if (path === '/api/v1/inquiries' && request.method() === 'GET') return json(intercepted, { items: [] });
+
     if (path === '/api/v1/conversations' && request.method()==='GET') return json(intercepted,child ? [child] : []);
     if (path === '/api/v1/conversations' && request.method()==='POST') {
       options.onChildCreationRequest?.(body);
@@ -644,4 +646,86 @@ test('durable child: context follows its execution, rejects stale results and su
     await page.reload();
     await expect(inspector).toContainText('invocation_context_b');
   } finally {release();}
+});
+
+test('delegated inquiry: failed reads stay distinct from empty state and controls follow terminal state', async ({ page }) => {
+  await installDeterministicLattice(page);
+  let unavailable = true;
+  const lane = { inquiry_id: 'inquiry_planted', state: 'active', phase: 'respondent_running',
+    operator_conversation_id: 'conversation_asker', respondent_conversation_id: 'conversation_respondent',
+    request: { assignment: 'Obtain a counterexample before revising the proposal.', owning_task_ref: 'task:planted-inquiry' },
+    report: '<img src=x onerror=alert(1)>Retained evidence.', last_event: null };
+  const actions: string[] = [];
+  await page.route('**/api/v1/inquiries**', async route => {
+    if (route.request().method() === 'GET') return unavailable ? json(route, { detail: 'planted inquiry outage' }, 503) : json(route, { items: [lane] });
+    const request = route.request().postDataJSON();
+    actions.push(request.action);
+    lane.state = { pause: 'paused', resume: 'active', stop: 'stopped' }[request.action as 'pause' | 'resume' | 'stop'];
+    lane.phase = lane.state === 'active' ? 'respondent_running' : lane.state;
+    return json(route, lane);
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Inquiry control fixture');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  await expect(surface.getByRole('alert')).toContainText('planted inquiry outage');
+  await expect(surface).not.toContainText('No delegated inquiries');
+  unavailable = false;
+  await surface.getByRole('button', { name: 'Refresh inquiries' }).click();
+  await expect(surface).toContainText('Respondent working');
+  await expect(surface.getByRole('link', { name: 'Asker conversation' })).toHaveAttribute('href', /conversation=conversation_asker/);
+  await expect(surface.getByRole('link', { name: 'Respondent conversation' })).toHaveAttribute('href', /conversation=conversation_respondent/);
+  await surface.getByRole('button', { name: 'Pause asker' }).click();
+  await expect(surface).toContainText('Paused');
+  await surface.getByRole('button', { name: 'Resume asker' }).click();
+  await expect(surface).toContainText('Respondent working');
+  await surface.getByRole('button', { name: 'Stop inquiry' }).click();
+  await expect(surface).toContainText('Stopped');
+  await expect(surface.getByRole('button', { name: /Pause asker|Resume asker|Stop inquiry/ })).toHaveCount(0);
+  expect(actions).toEqual(['pause', 'resume', 'stop']);
+  await surface.getByText('Latest report', { exact: true }).click();
+  await expect(surface.locator('img')).toHaveCount(1);
+  await expect(surface.locator('img')).not.toHaveAttribute('onerror');
+  await surface.screenshot({ path: test.info().outputPath('inquiry-controls.png') });
+});
+
+test('delegated inquiry: drafts and lost creation acknowledgement retain the exact request across reload', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const sent: Array<Record<string, unknown>> = [];
+  let admitted: Record<string, unknown> | null = null;
+  await page.route('**/api/v1/inquiries**', async route => {
+    if (route.request().method() === 'GET') return json(route, { items: admitted ? [admitted] : [] });
+    const request = route.request().postDataJSON(); sent.push(request);
+    if (!admitted) {
+      admitted = { inquiry_id: 'inquiry_retained', state: 'active', phase: 'asker_running',
+        operator_conversation_id: 'conversation_asker', respondent_conversation_id: request.respondent_conversation_id,
+        request, report: null, last_event: null };
+      return route.abort('connectionreset');
+    }
+    return json(route, admitted);
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Inquiry creation fixture');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  await page.getByLabel('Child conversation title').fill('Independent respondent');
+  await page.getByLabel('Owning task reference').fill('task:inquiry-creation');
+  await page.getByRole('button', { name: 'Create with current route' }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  await surface.getByText('Delegate the selected conversation to Sol', { exact: true }).click();
+  await surface.getByLabel('Inquiry assignment').fill('Find an actual counterexample, then obtain a revision.');
+  await surface.getByLabel('Source and action boundaries').fill('Use only the declared synthetic source.');
+  await page.reload();
+  await surface.getByText('Delegate the selected conversation to Sol', { exact: true }).click();
+  await expect(surface.getByLabel('Inquiry assignment')).toHaveValue('Find an actual counterexample, then obtain a revision.');
+  await expect(surface.getByLabel('Source and action boundaries')).toHaveValue('Use only the declared synthetic source.');
+  await surface.getByRole('button', { name: 'Start Sol asker' }).click();
+  await expect(surface.getByRole('alert')).toContainText('Could not start the asker');
+  await page.reload();
+  await surface.getByText('Delegate the selected conversation to Sol', { exact: true }).click();
+  await surface.getByRole('button', { name: 'Start Sol asker' }).click();
+  await expect(surface.getByRole('alert')).toHaveCount(0);
+  await expect(surface).toContainText('Asker working');
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toEqual(sent[0]);
+  expect(sent[0].owning_task_ref).toBe('task:inquiry-creation');
 });
