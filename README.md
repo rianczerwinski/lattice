@@ -61,6 +61,8 @@ The asker can page through original admitted provider output, including partial 
 
 The internal native-tool gateway binds an expiring operator session to one inquiry, asker round and active attempt. It admits scoped operations before effects and reuses their receipts after lost acknowledgments; its credential cannot access the general operator API. This supplies the control boundary for native tools; provider-profile activation remains separate.
 
+Its official-SDK stdio adapter exposes assignment, conversation, observation, diagnostic and action tools using only the executor-supplied scoped credential. Gateway failures return their actual cause to the asker. The adapter accepts a loopback service endpoint and never reads the general owner token.
+
 ```bash
 lattice inquiry create --request inquiry.json
 lattice inquiry list
