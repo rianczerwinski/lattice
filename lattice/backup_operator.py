@@ -24,6 +24,37 @@ class VerifierUnavailable(RuntimeError):
     pass
 
 
+class ManagedRouteUnavailable(RuntimeError):
+    pass
+
+
+def launch_adapter(config, *, qualification=None):
+    """Consume retained admission; never grant closure/accounting authority.
+
+    The managed child validates the actual job, domain and installed sources
+    through InstalledQualifier before its first allocation sample or payload.
+    """
+    if config.get('backend', {}).get('kind') != 'restic-online-v1':
+        return None
+    path = config.get('closure_qualification')
+    if path is None:
+        raise ManagedRouteUnavailable('repository backup requires independent managed accounting admission')
+    from .native_settlement import source
+    reference, document = source(path)
+    if qualification is not None and reference != qualification:
+        raise OSError('managed accounting admission bytes differ')
+    if document.get('contract_version') not in {'LatticeQuiescenceQualification/1.0', 'IsolatedClosureExperiment/1'}:
+        raise ManagedRouteUnavailable('unsupported independent managed accounting admission')
+    if not isinstance(document.get('allocation_accounting'), dict):
+        raise ManagedRouteUnavailable('independent installed allocation qualification missing')
+    from .launchd_backup import LaunchdAdapter
+    return LaunchdAdapter(closure_qualification=reference)
+
+
+def managed_controller(config, *, qualification=None):
+    return worker.BackupWorker(Path(config['control_root']), launch_adapter=launch_adapter(config, qualification=qualification))
+
+
 def verifier_module():
     try:
         module = importlib.import_module('lattice.snapshot_verification')
@@ -63,7 +94,7 @@ def configuration(path):
     value = strict_json_loads(raw)
     required = {'contract_version', 'source', 'control_root', 'reason', 'worker_limits',
                 'capture_limits', 'max_age_seconds', 'volume_reservation_required'}
-    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {'row_limits', 'source_revision', 'backend', 'integrity'}:
+    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {'row_limits', 'source_revision', 'backend', 'integrity', 'closure_qualification'}:
         raise ValueError('backup operator configuration fields differ')
     if value['contract_version'] != 'BackupOperator/1.0':
         raise ValueError('unsupported backup operator configuration')
@@ -74,6 +105,10 @@ def configuration(path):
         raise ValueError('backup operator reason required')
     if type(value['volume_reservation_required']) is not bool:
         raise ValueError('volume reservation requirement must be explicit')
+    if 'closure_qualification' in value:
+        admission_path = value['closure_qualification']
+        if not isinstance(admission_path, str) or not Path(admission_path).is_absolute():
+            raise ValueError('managed accounting admission path must be absolute')
     age = value['max_age_seconds']
     if type(age) not in (int, float) or not math.isfinite(age) or age <= 0:
         raise ValueError('protection age must be finite and positive')
@@ -133,20 +168,26 @@ def start(config_path, *, lease_fds=(), external_paths=(), reason=None):
     descriptors = worker._open_descriptors(lease_fds)
     if config['volume_reservation_required'] and not descriptors:
         raise ValueError('this configuration requires a live volume reservation descriptor')
+    adapter = launch_adapter(config)  # Refuse missing admission before creating a request.
+    admission_paths = () if adapter is None else (Path(adapter.closure_qualification['ref']),)
     bindings = {str(p.resolve(strict=True)): worker._digest(p.resolve(strict=True)) for p in
-                (path, Path(sys.executable), Path(module.__file__), *map(Path, external_paths))}
+                (path, Path(sys.executable), Path(module.__file__), *admission_paths, *map(Path, external_paths))}
     consumer = {'contract_version': 'BackupOperatorRequest/1.0', 'configuration': config,
                 'configuration_path': str(path), 'external_bindings': bindings,
                 'independent_validation_required': True,
                 'validation_limits': validation_limits,
                 'resource_qualification': 'explicit budgets; production calibration pending; no hard total-job cap'}
-    controller = worker.BackupWorker(Path(config['control_root']))
-    job = controller.submit(Path(config['source']), limits=worker.WorkerLimits(**config['worker_limits']),
+    if adapter is not None:
+        # Keep this hash outside configuration: admission itself may bind the
+        # configuration bytes. Resume never resolves a replacement admission.
+        consumer['closure_qualification'] = adapter.closure_qualification
+    control = worker.BackupWorker(Path(config['control_root']), launch_adapter=adapter)
+    job = control.submit(Path(config['source']), limits=worker.WorkerLimits(**config['worker_limits']),
         capture_limits=CaptureLimits(**config['capture_limits']), row_limits=InventoryLimits(**config.get('row_limits', {})),
         reason=config['reason'] if reason is None else reason, source_revision=config.get('source_revision'), consumer=consumer, inherited_fds=descriptors,
         backend=config.get('backend'))
-    return {'job_id': job, 'control_root': str(controller.root), 'state': 'submitted',
-            'request': str(controller.home(job) / 'request.json')}
+    return {'job_id': job, 'control_root': str(control.root), 'state': 'submitted',
+            'request': str(control.home(job) / 'request.json')}
 
 
 def resume(control_root, job_id, *, lease_fds=()):
@@ -155,9 +196,18 @@ def resume(control_root, job_id, *, lease_fds=()):
     consumer = request.get('consumer')
     if not consumer or consumer.get('contract_version') != 'BackupOperatorRequest/1.0':
         raise ValueError('job lacks retained backup operator configuration')
+    # H6/finalization need no source read. Code, backend and external bytes must
+    # still match before either recovery or the worker's early success branch.
+    worker._check_binding(request, require_source=False)
     verifier_module()
     if consumer['configuration']['volume_reservation_required'] and not lease_fds:
         raise ValueError('resume requires a newly admitted live volume reservation')
+    qualification = consumer.get('closure_qualification')
+    if request.get('backend', {}).get('kind') == 'restic-online-v1' and qualification is None:
+        raise ManagedRouteUnavailable('retained job lacks exact managed admission; no implicit upgrade')
+    controller = managed_controller(consumer['configuration'], qualification=qualification)
+    if controller.root != control_root.expanduser().resolve():
+        raise OSError('retained operator control root differs')
     controller.resume(job_id, inherited_fds=lease_fds)
     current = controller.status(job_id)
     if current['state'] == 'complete':
@@ -257,9 +307,9 @@ def main(argv=None):
             return 75
         return 0
     except (OSError, RuntimeError, ValueError) as error:
-        print(canonical_bytes({'state': 'deferred' if isinstance(error, (VerifierUnavailable, worker.BackupJobActive)) else 'failed',
+        print(canonical_bytes({'state': 'deferred' if isinstance(error, (VerifierUnavailable, ManagedRouteUnavailable, worker.BackupJobActive)) else 'failed',
                                'cause': type(error).__name__, 'message': str(error)}).decode())
-        return 75 if isinstance(error, (VerifierUnavailable, worker.BackupJobActive)) else 1
+        return 75 if isinstance(error, (VerifierUnavailable, ManagedRouteUnavailable, worker.BackupJobActive)) else 1
 
 
 if __name__ == '__main__':

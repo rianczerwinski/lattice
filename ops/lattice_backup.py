@@ -211,7 +211,15 @@ def main(*, result_out=None):
                 if Path(config['backend'][name]).stat().st_dev != args.data_root.stat().st_dev:
                     raise ValueError('repository resources must share the admitted storage volume')
         operator.verifier_module()
-    except (FileNotFoundError, operator.VerifierUnavailable) as error:
+        controller = operator.managed_controller(config)
+        if args.resume_job:
+            retained = worker._read(controller.home(args.resume_job) / 'request.json')
+            worker._check_binding(retained, require_source=False)
+            if args.reason is not None and args.reason != retained['reason']:
+                raise ValueError('resume reason differs from retained job')
+            if retained.get('consumer', {}).get('configuration') != config:
+                raise ValueError('resume configuration differs from retained job')
+    except (FileNotFoundError, operator.VerifierUnavailable, operator.ManagedRouteUnavailable) as error:
         report({
             'phase': 'deferred-configuration', 'severity': 'warn', 'checked_at': time.time(),
             'dataRoot': str(args.data_root), 'headline': str(error), 'reason': str(error)})
@@ -221,13 +229,6 @@ def main(*, result_out=None):
             'phase': 'failed', 'severity': 'alert', 'checked_at': time.time(),
             'dataRoot': str(args.data_root), 'headline': str(error), 'reason': str(error)})
         raise
-    controller = worker.BackupWorker(Path(config['control_root']))
-    if args.resume_job:
-        retained = worker._read(controller.home(args.resume_job) / 'request.json')
-        if args.reason is not None and args.reason != retained['reason']:
-            raise ValueError('resume reason differs from retained job')
-        if retained.get('consumer', {}).get('configuration') != config:
-            raise ValueError('resume configuration differs from retained job')
     # A finite selected worker growth threshold permits constant-time admission.
     # Unbounded/legacy configurations retain their existing census route.
     growth = config['worker_limits'].get('max_volume_growth_bytes')
