@@ -59,6 +59,8 @@ The implemented durable-run control plane and repository cockpit, together with 
 
 The asker can page through original admitted provider output, including partial research and exposed tools, without substituting the short live preview or counting an indexed copy as new evidence. It can save an attributed working checkpoint containing its understanding, evidence, disagreements and next action. Original bytes remain referenced separately from decoded inspection text.
 
+The internal native-tool gateway binds an expiring operator session to one inquiry, asker round and active attempt. It admits scoped operations before effects and reuses their receipts after lost acknowledgments; its credential cannot access the general operator API. This supplies the control boundary for native tools; provider-profile activation remains separate.
+
 ```bash
 lattice inquiry create --request inquiry.json
 lattice inquiry list

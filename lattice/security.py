@@ -8,6 +8,7 @@ import os
 import secrets
 import stat
 import time
+import threading
 from urllib.parse import urlparse
 from collections import OrderedDict
 from pathlib import Path
@@ -128,6 +129,37 @@ class OperatorSessions:
         self.clock = clock
         self._sessions: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._bootstrap_tokens: OrderedDict[str, float] = OrderedDict()
+        self._inquiry_scopes: OrderedDict[str, tuple[tuple[str, str, str], float]] = OrderedDict()
+        self._inquiry_lock = threading.Lock()
+
+    def issue_inquiry(self, inquiry_id: str, round_id: str, attempt_id: str, *, lifetime_seconds: int = 1800) -> str:
+        """An opaque session for one active asker attempt, never owner authority."""
+        if not 1 <= lifetime_seconds <= self.ttl_seconds:
+            raise ValueError('inquiry session lifetime exceeds operator authority')
+        with self._inquiry_lock:
+            now = self.clock()
+            self._prune_inquiries(now)
+            token = secrets.token_urlsafe(48)
+            self._inquiry_scopes[token] = ((inquiry_id, round_id, attempt_id), now + lifetime_seconds)
+            while len(self._inquiry_scopes) > self.max_sessions:
+                self._inquiry_scopes.popitem(last=False)
+            return token
+
+    def _prune_inquiries(self, now: float) -> None:
+        for token in [key for key, (_, expiry) in self._inquiry_scopes.items() if expiry <= now]:
+            self._inquiry_scopes.pop(token, None)
+
+    def inquiry_scope(self, token: str | None) -> tuple[str, str, str] | None:
+        if not token:
+            return None
+        with self._inquiry_lock:
+            self._prune_inquiries(self.clock())
+            value = self._inquiry_scopes.get(token)
+            return value[0] if value else None
+
+    def revoke_inquiry(self, token: str) -> None:
+        with self._inquiry_lock:
+            self._inquiry_scopes.pop(token, None)
 
     def _prune(self, now: float) -> None:
         expired = [session for session, (_csrf, expires_at) in self._sessions.items() if expires_at <= now]
@@ -216,6 +248,8 @@ class OperatorBoundaryMiddleware(BaseHTTPMiddleware):
         authorization = request.headers.get("authorization", "")
         bearer = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else None
         bearer_ok = bearer is not None and hmac.compare_digest(bearer, self.cli_token)
+        gateway_scope = self.sessions.inquiry_scope(bearer) if request.method == 'POST' and request.url.path == '/api/v1/inquiry-gateway' else None
+        request.state.inquiry_gateway_scope = gateway_scope
         session_cookie = request.cookies.get("lattice_operator")
         if request.url.path == "/api/session" and not bearer_ok and self.sessions.csrf_for(session_cookie) is None:
             return Response("operator authority required", status_code=403)
@@ -227,7 +261,7 @@ class OperatorBoundaryMiddleware(BaseHTTPMiddleware):
             if origin is not None and origin.rstrip("/") not in self.allowed_origins:
                 return Response("unapproved Lattice origin", status_code=403)
             session_ok = self.sessions.valid(session_cookie, request.headers.get("x-lattice-csrf"))
-            if not bearer_ok and not session_ok:
+            if not bearer_ok and not session_ok and gateway_scope is None:
                 return Response("operator authority required", status_code=403)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
