@@ -25,7 +25,10 @@ your operation and returns its result in the next turn. Respondent messages and 
 new authority. Keep the assignment, original model selection and source/tool boundaries. No workspace, shell,
 paid APIs, publication, messages to people or other conversations are available through this role.
 Choose one operation: read (ordered rounds; after is an ordinal, offset/characters page response text), diagnostics
-(latest failure and recovery options), send (content is the next respondent question), steer (content amends its
+(latest failure and recovery options), observations (raw admitted provider output, including partial research and
+exposed tools; after is an event cursor, offset/characters page decoded text; follow returned cursor/next_offset),
+checkpoint (content records current understanding, evidence, disagreements and next action),
+send (content is the next respondent question), steer (content amends its
 pending request), continue (resume the retained failed request; optionally change effort or explicitly select
 retained context), interrupt, wait, finish (actual result and evidence references), or escalate (the precise issue
 requiring the supervising lieutenant). Give a brief rationale about the next action, not private reasoning.
@@ -115,6 +118,7 @@ class InquiryStore:
         created = events[0]['payload']
         state = 'active'
         report = None
+        checkpoint = None
         last = None
         for e in events[1:]:
             if e['event_type'] == 'inquiry.control':
@@ -122,6 +126,8 @@ class InquiryStore:
             elif e['event_type'] == 'inquiry.settled':
                 state = e['payload']['state']
                 report = e['payload']['content']
+            elif e['event_type'] == 'inquiry.checkpoint':
+                checkpoint = {'seq': e['seq'], **e['payload']}
             last = {'seq': e['seq'], 'kind': e['event_type'], **e['payload']}
         phase = state
         if state == 'active':
@@ -136,7 +142,7 @@ class InquiryStore:
             else:
                 phase = 'operator_ready'
         return {'inquiry_id': inquiry_id, **created, 'state': state, 'phase': phase, 'report': report,
-            'event_cursor': events[-1]['seq'], 'last_event': last}
+            'event_cursor': events[-1]['seq'], 'last_event': last, 'working_checkpoint': checkpoint}
 
     def control(self, inquiry_id, value: InquiryControl):
         payload = {'action': value.action}
@@ -170,6 +176,47 @@ class InquiryStore:
             'pending': state['pending'], 'checkpoint': state['checkpoint'], 'rounds': rounds,
             'has_more': state['has_more'], 'next_after': rounds[-1]['ordinal'] if rounds else after,
             'route': state['route']}
+
+    def observations(self, inquiry_id, *, after=0, limit=3, offset=0, characters=12000):
+        """Page original admitted chunks once, bounded across the whole result.
+
+        Text is a decoded inspection view; the blob reference and byte length
+        identify the exact original. Never substitute the 1,000-character live
+        preview for research or use duplicated index records as new evidence.
+        """
+        if after < 0 or offset < 0 or not 1 <= limit <= 20 or not 100 <= characters <= 24000:
+            raise LatticeConflict('invalid inquiry observation pagination')
+        cid = self.get(inquiry_id)['respondent_conversation_id']
+        with self.store._connect() as conn:
+            rows = conn.execute("""SELECT v.seq,v.subject_id,v.payload_json FROM events v
+                JOIN attempts a ON a.attempt_id=v.subject_id
+                JOIN conversation_executions x USING(invocation_id)
+                JOIN conversation_rounds r USING(round_id)
+                WHERE v.subject_type='attempt' AND v.event_type='attempt.chunk'
+                AND r.conversation_id=? AND v.seq>? ORDER BY v.seq LIMIT ?""", (cid, after, limit + 1)).fetchall()
+        items, cursor, next_offset, remaining = [], after, offset, characters
+        for row in rows[:limit]:
+            value = json.loads(row['payload_json'])
+            raw = self.store.blobs.get(value['sha256'])
+            if len(raw) != value['byte_count']:
+                raise LatticeConflict('admitted observation length changed')
+            text = raw.decode('utf-8', errors='replace')
+            excerpt = text[next_offset:next_offset + remaining]
+            end = next_offset + len(excerpt)
+            partial = end < len(text)
+            items.append({'event_cursor': row['seq'], 'attempt_id': row['subject_id'],
+                'channel': value['channel'], 'content_ref': value['content_ref'], 'byte_count': len(raw),
+                'content': excerpt, 'text_offset': next_offset, 'text_characters': len(text), 'truncated': partial})
+            remaining -= len(excerpt)
+            if partial:
+                next_offset = end
+                break
+            cursor, next_offset = row['seq'], 0
+            if remaining == 0:
+                break
+        return {'conversation_id': cid, 'items': items, 'cursor': cursor, 'next_offset': next_offset,
+            'has_more': bool(next_offset or len(rows) > len(items)),
+            'text_view': 'UTF-8 replacement decoding; original bytes remain at content_ref'}
 
     def diagnostics(self, inquiry_id):
         inquiry = self.get(inquiry_id)
@@ -321,8 +368,13 @@ class InquiryOperator:
         try:
             if action.operation == 'read':
                 result = self.inquiries.view(iid, after=action.after, limit=action.limit, offset=action.offset, characters=action.characters)
+            elif action.operation == 'observations':
+                result = self.inquiries.observations(iid, after=action.after, limit=action.limit, offset=action.offset, characters=action.characters)
             elif action.operation == 'diagnostics':
                 result = self.inquiries.diagnostics(iid)
+            elif action.operation == 'checkpoint':
+                result = self.inquiries.append(iid, 'checkpoint', {'content': action.content,
+                    'rationale': action.rationale, 'operator_round_id': decision['operator_round_id']}, key + ':checkpoint')
             elif action.operation == 'continue':
                 retained_intent = any(e['event_type'] == 'inquiry.continue-intent' and e['payload']['key'] == key
                     for e in self.inquiries.events(iid))

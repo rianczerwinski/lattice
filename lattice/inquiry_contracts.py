@@ -27,7 +27,7 @@ class InquiryCreate(StrictModel):
 
 
 class InquiryAction(StrictModel):
-    operation: Literal['read', 'diagnostics', 'send', 'steer', 'continue', 'interrupt', 'wait', 'finish', 'escalate']
+    operation: Literal['read', 'observations', 'diagnostics', 'checkpoint', 'send', 'steer', 'continue', 'interrupt', 'wait', 'finish', 'escalate']
     content: str = Field(default='', max_length=200_000)
     rationale: str = Field(min_length=1, max_length=4000)
     after: int = Field(default=0, ge=0)

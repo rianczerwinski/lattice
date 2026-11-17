@@ -313,3 +313,50 @@ def test_terminal_inquiry_cannot_be_reopened_by_pause_or_replayed_resume(lattice
         with pytest.raises(LatticeConflict, match='new explicit assignment'):
             records.control(iid, InquiryControl(action=action, idempotency_key='new-control-' + action))
     assert records.get(iid)['event_cursor'] == before
+
+
+@pytest.mark.oracle
+def test_asker_reads_complete_admitted_observations_in_bounded_scoped_pages(lattice_env):
+    from lattice.observations import ObservationStore
+    env = lattice_env
+    inquiry, _ = setup_inquiry(env)
+    cs = ConversationStore(env['store'])
+    other = cs.create(ConversationCreate(project_id=env['project']['project_id'],
+        title='Unrelated respondent', owning_task_ref='task:other-source', route=env['route'],
+        idempotency_key='other-observation-source'))['conversation_id']
+    own_text = 'α' * 1200 + 'useful search result beyond the live preview' + 'β' * 160
+    for cid, raw in [(other, b'FOREIGN PRIVATE SOURCE'), (inquiry['respondent_conversation_id'], own_text.encode())]:
+        cs.send(cid, ConversationSend(expected_revision=cs.get(cid)['revision'], idempotency_key='observe-native-source', prompt='Research this source.'))
+        invocation = ConversationService(env['store']).seal(cid)['invocation_id']
+        attempt = env['store'].create_attempt(invocation, 'observe-' + cid, 'oracle', 2_000_000_000)
+        env['store'].mark_attempt_running(attempt['attempt_id'])
+        ObservationStore(env['store']).append(attempt['attempt_id'], 'stdout', raw, index=False)
+    records = InquiryStore(env['store'])
+    cursor, offset, pieces, identities = 0, 0, [], set()
+    for _ in range(30):
+        page = records.observations(inquiry['inquiry_id'], after=cursor, offset=offset, limit=1, characters=100)
+        assert sum(len(item['content']) for item in page['items']) <= 100
+        pieces.extend(item['content'] for item in page['items'])
+        identities.update(item['content_ref'] for item in page['items'])
+        cursor, offset = page['cursor'], page['next_offset']
+        if not page['has_more']:
+            break
+    else:
+        pytest.fail('observation pagination made no finite progress')
+    assert ''.join(pieces) == own_text
+    assert 'FOREIGN' not in ''.join(pieces)
+    assert len(identities) == 1  # one acquisition, not its duplicated index view
+    assert not records.observations(inquiry['inquiry_id'], after=cursor)['items']
+    assert env['store'].blobs.get(next(iter(identities)).removeprefix('lattice:blob/')) == own_text.encode()
+
+
+@pytest.mark.oracle
+@pytest.mark.asyncio
+async def test_asker_checkpoint_survives_operator_replacement(lattice_env):
+    inquiry, _ = setup_inquiry(lattice_env)
+    op = InquiryOperator(lattice_env['store'], NoProviderSupervisor())
+    await operator_action(lattice_env, op, inquiry, 'checkpoint', 'Cobalt supported; amber unresolved; ask for a counterexample.', [])
+    recovered = InquiryStore(lattice_env['store']).get(inquiry['inquiry_id'])
+    assert recovered['working_checkpoint']['content'] == 'Cobalt supported; amber unresolved; ask for a counterexample.'
+    assert recovered['working_checkpoint']['operator_round_id']
+    assert recovered['state'] == 'active'

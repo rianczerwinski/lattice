@@ -57,6 +57,8 @@ The implemented durable-run control plane and repository cockpit, together with 
 
 `lattice inquiry` attaches a service-owned asker to an existing respondent conversation. The asker can read rounds, ask follow-ups, inspect diagnostics, steer, interrupt and continue retained requests, then report its result. Its decisions and operation receipts live in the existing event/conversation ledger; ending the launching chat does not end the service's work. Inquiry creation requires the owning project/task, assignment, retained authorization, respondent identity and a stable idempotency key. The default asker is the available Sol 6.1 subscription route; explicit routes remain pinned.
 
+The asker can page through original admitted provider output, including partial research and exposed tools, without substituting the short live preview or counting an indexed copy as new evidence. It can save an attributed working checkpoint containing its understanding, evidence, disagreements and next action. Original bytes remain referenced separately from decoded inspection text.
+
 ```bash
 lattice inquiry create --request inquiry.json
 lattice inquiry list
