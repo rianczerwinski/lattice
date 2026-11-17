@@ -196,7 +196,7 @@ def validate_experiment(dependencies, reference, value):
     common.validate_approval(acceptance,d)
     if value['bootstrap_exception_ref']!=acceptance.get('bootstrap_exception_ref'):
         raise OSError('owner bootstrap exception differs')
-    if common.expected_config(Path('/ISOLATED-CASE'))!=d['configuration_policy'] or d['bounds']!=common.BOUNDS:
+    if common.expected_config(Path('/ISOLATED-CASE'), admission_mode=d['admission_mode'])!=d['configuration_policy'] or d['bounds']!=common.BOUNDS:
         raise OSError('experimental configuration/containment policy differs')
     if set(d['mechanics'])!={'common.py','runner.py','roles.py','instrument.py','oracles.py'}:
         raise OSError('experimental mechanics incomplete')
