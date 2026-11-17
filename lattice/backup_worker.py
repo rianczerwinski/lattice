@@ -1042,6 +1042,17 @@ def _sqlite_heap_budget(limits):
             'hard_total_job_cap': False}
 
 
+def _finalization_refusal(state, reason):
+    """Keep the initiating failure while retaining every teardown refusal.
+
+    Accounting still downgrades an otherwise successful publication; a second
+    failure must not erase the deadline/cancellation that initiated teardown.
+    """
+    state.setdefault('finalization_failures', []).append(reason)
+    if not state.get('failure'):
+        state.update(state='refused', failure=reason)
+
+
 def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_fd=None):
     # worker.lock is already exclusively inherited. Wait out an observational
     # probe instead of letting that probe crash the only permitted supervisor.
@@ -1301,8 +1312,8 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
                 from .backup_repository import record_success
                 record_success(request, home, attempt_id)
     except BaseException as error:
-        terminal_state = 'cancelled' if isinstance(error,SnapshotCancelled) else 'refused' if isinstance(error,SnapshotResourceRefusal) else 'failed'
-        state.update(state=terminal_state, failure=f'{type(error).__name__}: {error}',
+        terminal_state = failure[0] if failure else ('cancelled' if isinstance(error,SnapshotCancelled) else 'refused' if isinstance(error,SnapshotResourceRefusal) else 'failed')
+        state.update(state=terminal_state, failure=failure[1] if failure else f'{type(error).__name__}: {error}',
                      supervisor_failure={'type':type(error).__name__,'message':str(error)})
         if process is not None and process.poll() is None:
             state.update(state='active', phase='stopping', termination='capture failure; awaiting proven child exit')
@@ -1345,12 +1356,12 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
                     baseline=allocation.baseline,now=time.monotonic(),freshness_seconds=allocation.freshness)
                 state['final_owned_growth_bytes'] = final_growth
                 if limits.max_volume_growth_bytes is not None and final_growth > limits.max_volume_growth_bytes:
-                    state.update(state='refused',failure='owned allocation growth budget exceeded during finalization')
+                    _finalization_refusal(state,'owned allocation growth budget exceeded during finalization')
                 _atomic(home/'status.json',state)
                 _atomic(attempt/'terminal.json',state)
                 allocation.tick(force=True)
         except (OSError,ValueError,sqlite3.Error) as error:
-            state.update(state='refused',failure='final owned accounting unavailable: '+str(error))
+            _finalization_refusal(state,'final owned accounting unavailable: '+str(error))
             _atomic(home/'status.json',state,observe=False)
             _atomic(attempt/'terminal.json',state,observe=False)
         finally:
@@ -1358,7 +1369,7 @@ def _supervise(home, attempt_id, lease, inherited_fds=(), *, managed_operation_f
                 try:
                     allocation_stack.close()
                 except (OSError,ValueError,sqlite3.Error) as error:
-                    state.update(state='refused',failure='final owned accounting unavailable: '+str(error))
+                    _finalization_refusal(state,'final owned accounting unavailable: '+str(error))
                     _atomic(home/'status.json',state,observe=False)
                     _atomic(attempt/'terminal.json',state,observe=False)
             finally:
