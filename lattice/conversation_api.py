@@ -32,15 +32,15 @@ def conversation_router(store, supervisor):
         return conversations.create(value)
 
     @router.get('/conversations')
-    async def list_conversations(project_id: str, owning_task_ref: str | None = None, after: str = '', limit: int = Query(100,ge=1,le=500)):
+    def list_conversations(project_id: str, owning_task_ref: str | None = None, after: str = '', limit: int = Query(100,ge=1,le=500)):
         return conversations.list(project_id,owning_task_ref,after=after,limit=limit)
 
     @router.get('/conversations/{conversation_id}')
-    async def read(conversation_id: str, after: int = Query(0,ge=0), limit: int = Query(100,ge=1,le=500)):
+    def read(conversation_id: str, after: int = Query(0,ge=0), limit: int = Query(100,ge=1,le=500)):
         return conversations.get(conversation_id,after=after,limit=limit)
 
     @router.get('/conversations/{conversation_id}/observations')
-    async def observations(conversation_id: str, after: int = Query(0,ge=0), limit: int = Query(100,ge=1,le=500)):
+    def observations(conversation_id: str, after: int = Query(0,ge=0), limit: int = Query(100,ge=1,le=500)):
         return conversations.observations(conversation_id,after=after,limit=limit)
 
     @router.post('/conversations/{conversation_id}/send')

@@ -6,6 +6,7 @@ keys across lost acknowledgments and replacement service operators.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -495,11 +496,13 @@ class InquiryOperator:
         cid = inquiry['respondent_conversation_id']
         try:
             if action.operation == 'read':
-                result = self.inquiries.view(iid, after=action.after, limit=action.limit, offset=action.offset, characters=action.characters)
+                result = await asyncio.to_thread(self.inquiries.view, iid, after=action.after,
+                    limit=action.limit, offset=action.offset, characters=action.characters)
             elif action.operation == 'observations':
-                result = self.inquiries.observations(iid, after=action.after, limit=action.limit, offset=action.offset, characters=action.characters)
+                result = await asyncio.to_thread(self.inquiries.observations, iid, after=action.after,
+                    limit=action.limit, offset=action.offset, characters=action.characters)
             elif action.operation == 'diagnostics':
-                result = self.inquiries.diagnostics(iid)
+                result = await asyncio.to_thread(self.inquiries.diagnostics, iid)
             elif action.operation == 'checkpoint':
                 result = self.inquiries.append(iid, 'checkpoint', {'content': action.content,
                     'rationale': action.rationale, 'operator_round_id': decision['operator_round_id']}, key + ':checkpoint')
