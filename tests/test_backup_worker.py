@@ -303,7 +303,9 @@ def test_cancel_completed_batches_and_resume_exact_generation(jobs, tmp_path, mo
 @pytest.mark.oracle
 def test_launcher_loss_reattach_and_supervisor_loss(jobs, tmp_path, monkeypatch):
     # The launcher is a separate process that exits abruptly without waiting.
-    root = source(tmp_path, 64)
+    # Four files leave both completed and unfinished work at the planted first
+    # checkpoint. This tests ownership/recovery, not bulk-copy throughput.
+    root = source(tmp_path, 4)
     script = '''
 import os, sys
 from pathlib import Path
@@ -325,6 +327,11 @@ os._exit(0)
     home = jobs.home(orphan_id)
     wait_for(lambda: (home / 'fault-reached').exists())
     before = jobs.status(orphan_id)
+    generation = Path(before['generation'])
+    work = generation.with_name(generation.name + '.work') / 'state.sqlite3'
+    with sqlite3.connect(work) as db:
+        retained = db.execute("SELECT path,sha256,completed_at FROM files WHERE path LIKE 'model-runs/%' AND completed_at IS NOT NULL").fetchall()
+    assert before['latest_durable_checkpoint'] and 0 < len(retained) < 4
     supervisor = handles[0]  # Deliberately owned Popen, no PID lookup/signalling.
     supervisor.kill()
     supervisor.wait(timeout=5)
@@ -338,6 +345,9 @@ os._exit(0)
     monkeypatch.undo()
     fresh.resume(orphan_id)
     assert settled(fresh, orphan_id)['state'] == 'complete'
+    with sqlite3.connect(work) as db:
+        for path, digest, completed_at in retained:
+            assert db.execute('SELECT sha256,completed_at FROM files WHERE path=?', (path,)).fetchone() == (digest, completed_at)
 
 
 @pytest.mark.oracle
