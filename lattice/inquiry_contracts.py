@@ -37,6 +37,30 @@ class InquiryAction(StrictModel):
     effort: str | None = None
     context_selection: RecoveryContextSelection | None = None
 
+    @classmethod
+    def response_schema(cls):
+        """Codex requires every field, including nullable fields, in Structured Outputs.
+
+        Keep convenient parsing defaults internal; the wire contract is explicit
+        at every object, including referenced recovery-selection definitions.
+        """
+        schema = cls.model_json_schema()
+
+        def explicit(node):
+            if isinstance(node, dict):
+                node.pop('default', None)
+                if node.get('type') == 'object':
+                    node['required'] = list(node.get('properties', {}))
+                    node['additionalProperties'] = False
+                for value in node.values():
+                    explicit(value)
+            elif isinstance(node, list):
+                for value in node:
+                    explicit(value)
+
+        explicit(schema)
+        return schema
+
 
 class InquiryControl(StrictModel):
     action: Literal['pause', 'resume', 'stop']

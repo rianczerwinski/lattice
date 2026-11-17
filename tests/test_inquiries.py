@@ -9,7 +9,7 @@ from lattice.conversation_service import ConversationService
 from lattice.conversations import ConversationStore
 from lattice.contracts import AttemptState, ProjectCreate
 from lattice.inquiries import InquiryOperator, InquiryStore
-from lattice.inquiry_contracts import InquiryCreate, InquiryControl
+from lattice.inquiry_contracts import InquiryAction, InquiryCreate, InquiryControl
 from lattice.store import LatticeConflict
 
 
@@ -242,4 +242,50 @@ async def test_blocked_asker_recovery_does_not_hot_loop(lattice_env, monkeypatch
     assert await op.step(iid)
     assert not await op.step(iid)
     assert calls == [1]
+    assert InquiryStore(env['store']).get(iid)['state'] == 'needs_attention'
+
+
+@pytest.mark.contract
+def test_action_wire_schema_satisfies_native_required_fields():
+    # Independent native contract: Structured Outputs requires ALL properties,
+    # even nullable ones. The captured pre-fix Codex refusal named missing 'after'.
+    # https://developers.openai.com/api/docs/guides/structured-outputs
+    def check(node):
+        if isinstance(node, dict):
+            if node.get('type') == 'object':
+                assert set(node['required']) == set(node['properties'])
+                assert node['additionalProperties'] is False
+            for value in node.values():
+                check(value)
+        elif isinstance(node, list):
+            for value in node:
+                check(value)
+
+    schema = InquiryAction.response_schema()
+    check(schema)
+    assert {'type': 'null'} in schema['properties']['effort']['anyOf']
+    assert {'type': 'null'} in schema['properties']['context_selection']['anyOf']
+    malformed = InquiryAction.response_schema()
+    malformed['required'].remove('after')
+    with pytest.raises(AssertionError):
+        check(malformed)
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+async def test_native_schema_failure_escalates_without_repeated_execution(lattice_env, monkeypatch):
+    env = lattice_env
+    inquiry, _ = setup_inquiry(env)
+    op = InquiryOperator(env['store'], NoProviderSupervisor())
+    iid = inquiry['inquiry_id']
+    assert await op.step(iid)
+    assert not await op.step(iid)
+    provider(env, inquiry['operator_conversation_id'], '', [], failure='harness_failure')
+
+    async def forbidden_retry(*args, **kwargs):
+        pytest.fail('a source contract failure requires repair, not another provider attempt')
+
+    monkeypatch.setattr(op, '_continue', forbidden_retry)
+    assert await op.step(iid)
+    assert not await op.step(iid)
     assert InquiryStore(env['store']).get(iid)['state'] == 'needs_attention'

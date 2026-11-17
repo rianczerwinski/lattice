@@ -239,7 +239,7 @@ class InquiryOperator:
                 return True
             if state['pending'] and state['pending']['state'] == 'needs_attention':
                 attempts = [a for e in row['executions'] for a in e['attempts']]
-                if len(attempts) >= 3 or (attempts and attempts[-1]['failure_kind'] in ('authentication', 'subscription_exhausted', 'policy_refusal')):
+                if len(attempts) >= 3 or (attempts and attempts[-1]['failure_kind'] in ('authentication', 'subscription_exhausted', 'policy_refusal', 'harness_failure')):
                     self.inquiries.append(inquiry_id, 'settled', {'state': 'needs_attention', 'content': 'Asker execution failed; retained request requires lieutenant assistance.', 'attempts': attempts}, latest['key'] + ':failed')
                     return True
                 recovery = await self._continue(inquiry_id, inquiry['operator_conversation_id'], latest['key'] + ':operator-recovery:' + str(len(row['executions'])))
@@ -273,7 +273,7 @@ class InquiryOperator:
         view = self.inquiries.view(inquiry_id, after=max(0, last_ordinal - 2), limit=3)
         prompt += '\n\nCurrent respondent state:\n' + canonical_bytes(view).decode() + '\n\nChoose the next scoped operation.'
         request = ConversationSend(expected_revision=operator['revision'], idempotency_key=key, prompt=prompt,
-            output_contract=OutputContractV2(mode='json', json_schema=InquiryAction.model_json_schema())).model_dump(mode='json')
+            output_contract=OutputContractV2(mode='json', json_schema=InquiryAction.response_schema())).model_dump(mode='json')
         self.inquiries.append(inquiry_id, 'operator-request', {'key': key, 'request': request,
             'respondent_revision': respondent['revision']}, key + ':request')
         return True
