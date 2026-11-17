@@ -139,10 +139,18 @@ class InquiryStore:
             'event_cursor': events[-1]['seq'], 'last_event': last}
 
     def control(self, inquiry_id, value: InquiryControl):
-        current = self.get(inquiry_id)
-        if value.action == 'resume' and current['state'] in ('completed', 'stopped'):
-            raise LatticeConflict('completed or stopped inquiries require a new explicit assignment')
-        self.append(inquiry_id, 'control', {'action': value.action}, value.idempotency_key)
+        payload = {'action': value.action}
+        request = {'kind': 'control', 'payload': payload}
+        scope = 'inquiry:' + inquiry_id
+        with self.store.transaction() as conn:
+            old = replay(conn, scope, value.idempotency_key, request)
+            if old is None:
+                current = self.get(inquiry_id)
+                if current['state'] in ('completed', 'stopped'):
+                    raise LatticeConflict('completed or stopped inquiries require a new explicit assignment')
+                event = self.store._event(conn, project_id=current['request']['project_id'],
+                    event_type='inquiry.control', subject_type='inquiry', subject_id=inquiry_id, payload=payload)
+                receipt(conn, scope, value.idempotency_key, request, {'event_id': event})
         return self.get(inquiry_id)
 
     def view(self, inquiry_id, *, after=0, limit=3, offset=0, characters=12000):

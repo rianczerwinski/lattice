@@ -296,3 +296,20 @@ async def test_native_schema_failure_escalates_without_repeated_execution(lattic
     assert await op.step(iid)
     assert not await op.step(iid)
     assert InquiryStore(env['store']).get(iid)['state'] == 'needs_attention'
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize('terminal', ['completed', 'stopped'])
+def test_terminal_inquiry_cannot_be_reopened_by_pause_or_replayed_resume(lattice_env, terminal):
+    inquiry, _ = setup_inquiry(lattice_env)
+    records = InquiryStore(lattice_env['store'])
+    iid = inquiry['inquiry_id']
+    resume = InquiryControl(action='resume', idempotency_key='retained-resume-control')
+    records.control(iid, resume)
+    records.append(iid, 'settled', {'state': terminal, 'content': 'Retained terminal result.'}, 'terminal-result')
+    before = records.get(iid)['event_cursor']
+    assert records.control(iid, resume)['state'] == terminal  # lost-ack replay
+    for action in ('pause', 'resume', 'stop'):
+        with pytest.raises(LatticeConflict, match='new explicit assignment'):
+            records.control(iid, InquiryControl(action=action, idempotency_key='new-control-' + action))
+    assert records.get(iid)['event_cursor'] == before
