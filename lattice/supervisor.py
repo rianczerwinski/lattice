@@ -121,6 +121,8 @@ class ExecutionSupervisor:
         self._observation_progress = {'quanta':0,'failures':0,'queue_highwater':0,'active':None,'discovered':0}
         from .inquiry_supervisor import InquirySupervisor
         self.inquiries = InquirySupervisor(store, self)
+        self.inquiry_gateway = None
+        self.operator_sessions = None
 
     @property
     def startup_recovery_failures(self) -> list[dict[str, str]]:
@@ -629,6 +631,8 @@ class ExecutionSupervisor:
         project_id = invocation["project_id"]
         journal: Path | None = None
         interrupted = None
+        inquiry_token = None
+        inquiry_tools = None
 
         def bound_runtime_receipt(path: Path) -> dict[str, Any]:
             receipt = _runtime_receipt(path, self.store.blobs)
@@ -670,6 +674,15 @@ class ExecutionSupervisor:
             system_prompt = declared_system["content"] if isinstance(declared_system, dict) else None
             adapter = self._adapter(invocation["route"])
             output_contract = OutputContractV2.from_stored(invocation["response_schema"])
+            if invocation['route']['execution_profile'] == 'conversation-operator':
+                if self.inquiry_gateway is None or self.operator_sessions is None:
+                    raise LatticeConflict('native inquiry gateway is not assembled in this service')
+                from .execution.providers.codex import InquiryTools
+                scope = self.inquiry_gateway.scope_for_attempt(attempt_id)
+                lifetime = min(int(self.store.config.provider_execution_seconds) + 60, self.operator_sessions.ttl_seconds)
+                inquiry_token = self.inquiry_gateway.issue(self.operator_sessions, scope, lifetime_seconds=lifetime)
+                inquiry_tools = InquiryTools(endpoint=f'http://127.0.0.1:{self.store.config.port}',
+                    capability=inquiry_token, inquiry_id=scope[0], round_id=scope[1], attempt_id=scope[2])
 
             observations = ObservationStore(self.store)
 
@@ -701,6 +714,7 @@ class ExecutionSupervisor:
                     system_prompt=system_prompt,
                     schema=output_contract.provider_schema(),
                     **({'output_mode': output_contract.mode} if invocation['route'].get('response_transport') == 'native-text' else {}),
+                    **({'inquiry_tools': inquiry_tools} if inquiry_tools is not None else {}),
                     runs_dir=self.store.config.runs,
                     subject=invocation["invocation_id"],
                     effort=invocation["route"]["effort"],
@@ -752,6 +766,9 @@ class ExecutionSupervisor:
                 journal_path=str(journal) if journal else None,
                 runtime_receipt=await join_work(recover_runtime_receipt, journal),
             )
+        finally:
+            if inquiry_token is not None:
+                self.operator_sessions.revoke_inquiry(inquiry_token)
 
         # Successful work keeps its result even if its waiter was cancelled
         # during derived processing. Re-raise only after actual terminalization.

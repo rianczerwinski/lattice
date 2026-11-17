@@ -48,6 +48,20 @@ class InquiryGateway:
         self.validate_actor(scope)
         return sessions.issue_inquiry(*scope, lifetime_seconds=lifetime_seconds)
 
+    def scope_for_attempt(self, attempt_id):
+        with self.store._connect() as conn:
+            rows = conn.execute("""SELECT e.subject_id,r.round_id FROM attempts a
+                JOIN conversation_executions x USING(invocation_id)
+                JOIN conversation_rounds r USING(round_id)
+                JOIN events e ON e.event_type='inquiry.created'
+                  AND json_extract(e.payload_json,'$.operator_conversation_id')=r.conversation_id
+                WHERE a.attempt_id=?""", (attempt_id,)).fetchall()
+        if len(rows) != 1:
+            raise LatticeConflict('operator execution is not owned by exactly one inquiry')
+        scope = (rows[0][0], rows[0][1], attempt_id)
+        self.validate_actor(scope)
+        return scope
+
     async def invoke(self, scope, value: InquiryGatewayRequest):
         iid, round_id, attempt_id = scope
         key = f'{iid}:gateway:{attempt_id}:{value.request_id}'

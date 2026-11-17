@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 CODEX_DISABLED_FEATURES = ("hooks", "apps", "plugins", "memories", "multi_agent", "multi_agent_v2")
@@ -12,6 +14,48 @@ CODEX_REQUIRED_EXEC_OPTIONS = (
     "--strict-config", "--ignore-user-config", "--ignore-rules", "--output-schema",
     "--output-last-message", "--ephemeral", "--json",
 )
+
+INQUIRY_CAPABILITY_ENV = 'LATTICE_INQUIRY_CAPABILITY'
+INQUIRY_TOOLS = ('assignment', 'conversation_read', 'observations_read', 'diagnostics', 'act')
+INQUIRY_DISABLED_FEATURES = ('view_image', 'image_generation', 'computer_use', 'browser_use',
+    'in_app_browser', 'skill_search', 'skill_mcp_dependency_install', 'workspace_dependencies',
+    'code_mode')
+
+
+@dataclass(frozen=True)
+class InquiryTools:
+    endpoint: str
+    capability: str = field(repr=False)
+    inquiry_id: str
+    round_id: str
+    attempt_id: str
+
+    def __post_init__(self):
+        from ...http_boundary import canonical_origin
+        from urllib.parse import urlsplit
+        origin = canonical_origin(self.endpoint, origin_only=True)
+        parsed = urlsplit(origin)
+        if parsed.scheme != 'http' or parsed.hostname not in {'127.0.0.1', 'localhost'} or not self.capability:
+            raise ValueError('inquiry tools require a scoped capability and loopback HTTP endpoint')
+
+    def configuration(self):
+        # Launch the exact executor package, independent of cwd, user site and
+        # PYTHONPATH. Only the scoped capability is forwarded by the MCP client.
+        package_root = str(Path(__file__).resolve().parents[3])
+        launcher = f'import runpy,sys;sys.path.insert(0,{package_root!r});runpy.run_module("lattice.inquiry_mcp",run_name="__main__")'
+        fields = [f'command={json.dumps(sys.executable)}',
+            f'args={json.dumps(["-I", "-c", launcher, "--endpoint", self.endpoint])}',
+            f'env_vars={json.dumps([INQUIRY_CAPABILITY_ENV])}',
+            f'enabled_tools={json.dumps(INQUIRY_TOOLS)}',
+            'required=true', 'startup_readiness="connection"',
+            # These exact gateway tools already carry the owner's scoped grant.
+            # Native "auto" can require a prompt, which approval_policy=never
+            # correctly refuses. This server-only grant exposes no extra tools.
+            'startup_timeout_sec=20', 'tool_timeout_sec=100', 'default_tools_approval_mode="approve"']
+        return 'mcp_servers={lattice_inquiry={' + ','.join(fields) + '}}'
+
+    def public_scope(self):
+        return dict(inquiry_id=self.inquiry_id, round_id=self.round_id, attempt_id=self.attempt_id)
 
 
 def parse_native_text(stdout: str, output_path: Path) -> str:

@@ -16,9 +16,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from .http_boundary import canonical_origin
 from .inquiry_contracts import InquiryAction
+from .execution.providers.codex import INQUIRY_CAPABILITY_ENV
 
 
-CAPABILITY_ENV = 'LATTICE_INQUIRY_CAPABILITY'
+CAPABILITY_ENV = INQUIRY_CAPABILITY_ENV
 
 
 def build_server(endpoint: str, capability: str, *, transport=None):
@@ -31,7 +32,7 @@ def build_server(endpoint: str, capability: str, *, transport=None):
     server = MCPServer('Lattice inquiry', instructions='Conduct the assigned consultation. Read assignment first. Tools operate only your assigned respondent. Wait yields execution; finish reports substantive completion.')
 
     async def request(ctx, action=None, revision=None):
-        body = {'request_id': ctx.request_id, 'action': action.model_dump(mode='json') if action else None,
+        body = {'request_id': str(ctx.request_id), 'action': action.model_dump(mode='json') if action else None,
             'expected_respondent_revision': revision}
         try:
             async with httpx.AsyncClient(transport=transport, timeout=90, trust_env=False) as client:

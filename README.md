@@ -61,7 +61,7 @@ Codex conversations can select `response_transport: "native-text"` in their rout
 
 The asker can page through original admitted provider output, including partial research and exposed tools, without substituting the short live preview or counting an indexed copy as new evidence. It can save an attributed working checkpoint containing its understanding, evidence, disagreements and next action. Original bytes remain referenced separately from decoded inspection text.
 
-The internal native-tool gateway binds an expiring operator session to one inquiry, asker round and active attempt. It admits scoped operations before effects and reuses their receipts after lost acknowledgments; its credential cannot access the general operator API. This supplies the control boundary for native tools; provider-profile activation remains separate.
+The default Codex asker uses native prose and five scoped MCP tools: assignment, conversation reading, observation reading, diagnostics and actions. The executor binds an expiring operator session to one inquiry, asker round and active attempt, then revokes it when execution ends. The gateway admits operations before effects and reuses their receipts after lost acknowledgments; its credential cannot access the general operator API. Shell, web, workspace access and ambient integrations are disabled. Existing explicitly pinned structured-action routes remain supported.
 
 Its official-SDK stdio adapter exposes assignment, conversation, observation, diagnostic and action tools using only the executor-supplied scoped credential. Gateway failures return their actual cause to the asker. The adapter accepts a loopback service endpoint and never reads the general owner token.
 
@@ -74,7 +74,7 @@ lattice inquiry resume INQUIRY_ID
 lattice inquiry stop INQUIRY_ID
 ```
 
-The cockpit lists delegated inquiries with their state, both conversation links, retained reports and pause/resume/stop controls. Select a child conversation to delegate its conduct to Sol with an assignment and explicit source/action boundaries; drafts and creation keys survive reloads. Controls travel through structured operator turns. Native MCP tools and automated lieutenant supervision extend those operations under the [delegated-inquiry design](DURABLE-WORK-AND-PRIMARY-UX-PLAN.md#delegated-inquiry-and-backend-harness-normalization). A failed operator or unresolved authority boundary stays visible as `needs_attention`. Source behavior and installed availability remain separate; the installed CLI must include the inquiry commands before using them.
+The cockpit lists delegated inquiries with their state, both conversation links, retained reports and pause/resume/stop controls. Select a child conversation to delegate its conduct to Sol with an assignment and explicit source/action boundaries; drafts and creation keys survive reloads. Native askers issue controls through tools and yield while the respondent works; the service wakes them when the conversation changes. A failed operator or unresolved authority boundary stays visible as `needs_attention`. Automated lieutenant supervision extends those operations under the [delegated-inquiry design](DURABLE-WORK-AND-PRIMARY-UX-PLAN.md#delegated-inquiry-and-backend-harness-normalization). Source behavior and installed availability remain separate; the installed CLI must include the inquiry commands before using them.
 
 ## Cumulative work
 

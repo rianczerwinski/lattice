@@ -308,7 +308,7 @@ DEFAULT_ADAPTERS = (
 )
 
 
-EXECUTION_PROFILES = {"compiled-fresh", "research-fresh", "workspace-agent", "native-continuation"}
+EXECUTION_PROFILES = {"compiled-fresh", "research-fresh", "workspace-agent", "native-continuation", "conversation-operator"}
 
 
 def native_text_profile(base: ProviderProfile) -> ProviderProfile:
@@ -321,9 +321,18 @@ def native_text_profile(base: ProviderProfile) -> ProviderProfile:
         parser_revision='codex-native-terminal/1')
 
 
+def conversation_operator_profile(base: ProviderProfile) -> ProviderProfile:
+    native = native_text_profile(base)
+    return replace(native, qualified_profiles=('conversation-operator',),
+        isolation=tuple(x for x in native.isolation if x != 'mcp-disabled') + (
+            'attempt-bound-inquiry-tools-only', 'builtin-media-and-computer-tools-disabled', 'host-skills-disabled'),
+        capability_compiler='codex-inquiry-tools/1')
+
+
 def admitted_provider_profiles(bases=None) -> tuple[ProviderProfile, ...]:
     bases = DEFAULT_ADAPTERS if bases is None else bases
-    return (*bases, *(native_text_profile(p) for p in bases if p.provider_code == 'openai'))
+    return (*bases, *(native_text_profile(p) for p in bases if p.provider_code == 'openai'),
+        *(conversation_operator_profile(p) for p in bases if p.provider_code == 'openai'))
 
 
 def route_adapter(route: dict[str, Any]) -> ProviderProfile:
@@ -332,7 +341,7 @@ def route_adapter(route: dict[str, Any]) -> ProviderProfile:
         raise SubscriptionRouteUnavailable('provider and official CLI route are not qualified together')
     transport = route.get('response_transport', 'structured')
     if transport == 'native-text':
-        base = native_text_profile(base)
+        base = conversation_operator_profile(base) if route.get('execution_profile') == 'conversation-operator' else native_text_profile(base)
     elif transport != 'structured':
         raise SubscriptionRouteUnavailable('unsupported provider response transport')
     return base.select_model(route['model'])
@@ -379,7 +388,7 @@ def _binary_sha256(binary: str) -> str:
     return digest.hexdigest()
 
 
-def _codex_capability_probe(binary: str) -> tuple[bool, str]:
+def _codex_capability_probe(binary: str, *, inquiry_tools: bool = False) -> tuple[bool, str]:
     """Confirm the installed CLI still exposes every qualified isolation control."""
     try:
         features = subprocess.run(
@@ -407,7 +416,10 @@ def _codex_capability_probe(binary: str) -> tuple[bool, str]:
         for line in features.stdout.splitlines()
         if line.strip()
     }
-    missing_features = sorted(set(CODEX_DISABLED_FEATURES) - available_features)
+    required_features = set(CODEX_DISABLED_FEATURES)
+    if inquiry_tools:
+        required_features.update((*codex.INQUIRY_DISABLED_FEATURES, 'skip_host_skill_discovery', 'code_mode_host'))
+    missing_features = sorted(required_features - available_features)
     help_text = help_result.stdout + "\n" + help_result.stderr
     missing_options = [option for option in CODEX_REQUIRED_EXEC_OPTIONS if option not in help_text]
     if missing_features or missing_options:
@@ -465,7 +477,7 @@ def installed_adapter_status(
         compatibility_detail: str | None = None
         if probe_versions and binary and Path(binary).is_file():
             if adapter.provider_code == "openai":
-                compatibility, compatibility_detail = _codex_capability_probe(binary)
+                compatibility, compatibility_detail = _codex_capability_probe(binary, inquiry_tools='conversation-operator' in adapter.qualified_profiles)
             elif adapter.provider_code == "anthropic":
                 compatibility, compatibility_detail = _claude_capability_probe(binary)
             elif adapter.provider_code == "google":
@@ -485,7 +497,7 @@ def installed_adapter_status(
                 version = _cli_version(binary)
                 operational = not version.startswith("unreported:")
                 if adapter.provider_code == "openai":
-                    compatibility, compatibility_detail = _codex_capability_probe(binary)
+                    compatibility, compatibility_detail = _codex_capability_probe(binary, inquiry_tools='conversation-operator' in adapter.qualified_profiles)
                 elif adapter.provider_code == "anthropic":
                     compatibility, compatibility_detail = _claude_capability_probe(binary)
                 elif adapter.provider_code == "google":
@@ -516,7 +528,7 @@ def require_current_adapter_qualification(adapter: SubscriptionAdapter) -> None:
         raise SubscriptionRouteUnavailable(f"{adapter.provider_code} official CLI is unavailable")
     path = Path(binary)
     metadata = path.stat()
-    cache_key = (adapter.provider_code, str(path), metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+    cache_key = (adapter.profile_id, str(path), metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
     cached = _RUNTIME_QUALIFICATION_CACHE.get(cache_key)
     if cached is None:
         status = installed_adapter_status((adapter,), probe_versions=True)[0]
@@ -580,6 +592,13 @@ def validate_execution_policy(
             raise SubscriptionRouteUnavailable("compiled-fresh cannot receive tools, permissions, workspace, network, or write authority")
         if continuation_mode is not None or native_session_id is not None:
             raise SubscriptionRouteUnavailable("compiled-fresh cannot carry provider-session continuation state")
+    elif execution_profile == 'conversation-operator':
+        if adapter.provider_code != 'openai' or adapter.response_mode != 'native_output_file' or normalized_tools != ['lattice_inquiry']:
+            raise SubscriptionRouteUnavailable('conversation-operator requires native Codex and exactly the scoped inquiry gateway')
+        if normalized_permissions or resolved_workspace is not None or sandbox != 'read-only' or network_policy != 'disabled' or approval_policy != 'never':
+            raise SubscriptionRouteUnavailable('conversation-operator has no ambient permissions, workspace, network or write authority')
+        if continuation_mode is not None or native_session_id is not None:
+            raise SubscriptionRouteUnavailable('conversation-operator uses portable role history without native ancestry')
     elif execution_profile == "research-fresh":
         if normalized_permissions or resolved_workspace is not None or sandbox != "read-only":
             raise SubscriptionRouteUnavailable("research-fresh cannot receive permissions, workspace, or write authority")
@@ -639,7 +658,7 @@ def validate_execution_policy(
     elif execution_profile not in {"compiled-fresh", "research-fresh"}:
         raise SubscriptionRouteUnavailable(f"{adapter.provider_code} workspace and native-session execution are not qualified")
 
-    if execution_profile == "compiled-fresh":
+    if execution_profile in {'compiled-fresh', 'conversation-operator'}:
         enforcement = list(adapter.isolation)
     elif execution_profile == "research-fresh":
         enforcement = [
@@ -706,6 +725,7 @@ def build_command(
     prompt: str,
     system_prompt: str | None = None,
     effective_policy: dict[str, Any] | None = None,
+    inquiry_tools: codex.InquiryTools | None = None,
 ) -> tuple[list[str], str | None, dict[str, Path]]:
     # Command construction is independently testable for declared-but-unqualified
     # adapters. Invocation always validates before reaching this boundary.
@@ -774,6 +794,9 @@ def build_command(
     if system_prompt is not None:
         raise SubscriptionRouteUnavailable(f"{adapter.provider_code} official CLI has no qualified separate system-instruction channel")
     if adapter.provider_code == "openai":
+        operator = policy['execution_profile'] == 'conversation-operator'
+        if operator != (inquiry_tools is not None):
+            raise SubscriptionRouteUnavailable('conversation-operator requires its executor-bound inquiry tools')
         command = [
                 binary,
                 "--model",
@@ -792,7 +815,7 @@ def build_command(
                 "--config",
                 "hooks={}",
                 "--config",
-                "mcp_servers={}",
+                inquiry_tools.configuration() if operator else "mcp_servers={}",
                 "--config",
                 "plugins={}",
                 "--config",
@@ -800,6 +823,10 @@ def build_command(
             ]
         for feature in CODEX_DISABLED_FEATURES:
             command.extend(["--disable", feature])
+        if operator:
+            for feature in codex.INQUIRY_DISABLED_FEATURES:
+                command.extend(['--disable', feature])
+            command.extend(['--enable', 'skip_host_skill_discovery', '--enable', 'code_mode_host'])
         if policy["execution_profile"] == "compiled-fresh" or adapter.response_mode == 'native_output_file':
             command.extend(["--disable", "shell_tool", "--disable", "unified_exec"])
         if adapter.response_mode == 'native_output_file':
@@ -1224,6 +1251,7 @@ def invoke_subscription(
     network_policy: str = "disabled",
     native_approval_callback: NativeApprovalCallback | None = None,
     output_mode: str | None = None,
+    inquiry_tools: codex.InquiryTools | None = None,
 ) -> tuple[dict[str, Any], Path]:
     total_input_bytes = len(prompt.encode("utf-8")) + (len(system_prompt.encode("utf-8")) if system_prompt is not None else 0)
     if total_input_bytes > MAX_MODEL_INPUT_BYTES:
@@ -1247,6 +1275,8 @@ def invoke_subscription(
         approval_policy=approval_policy,
         network_policy=network_policy,
     )
+    if (execution_profile == 'conversation-operator') != (inquiry_tools is not None):
+        raise SubscriptionRouteUnavailable('only conversation-operator can receive executor-bound inquiry tools')
     interactive = effective_policy["approval_policy"] == "on-request"
     if interactive and (adapter.provider_code != "anthropic" or native_approval_callback is None or native_approval_callback.cancel is not cancel_event):
         raise SubscriptionRouteUnavailable("native approval execution requires its owned Claude callback and cancellation event")
@@ -1273,6 +1303,8 @@ def invoke_subscription(
         output_path = isolated / "structured-output.json"
         execution_cwd = Path(effective_policy["workspace"]) if effective_policy["workspace"] else isolated
         execution_environment = subscription_environment()
+        if inquiry_tools is not None:
+            execution_environment[codex.INQUIRY_CAPABILITY_ENV] = inquiry_tools.capability
         if adapter.provider_code == 'anthropic':
             # Official controls disable both automatic and manual compaction.
             # Apply per invocation, not to the user's provider configuration.
@@ -1337,6 +1369,7 @@ def invoke_subscription(
                 prompt=prompt,
                 system_prompt=system_prompt,
                 effective_policy=effective_policy,
+                inquiry_tools=inquiry_tools,
             )
         if provider_prompt is not None and len(provider_prompt.encode("utf-8")) > MAX_MODEL_INPUT_BYTES:
             raise ValueError(f"compiled provider input exceeds {MAX_MODEL_INPUT_BYTES} bytes")
@@ -1370,6 +1403,7 @@ def invoke_subscription(
                 "adapter": adapter.definition(),
                 "schema": transport_schema,
                 **({'output_mode': output_mode} if native_text else {}),
+                **({'inquiry_scope': inquiry_tools.public_scope()} if inquiry_tools is not None else {}),
                 "binary": binary,
                 "binary_sha256": _binary_sha256(binary),
                 "cli_version": _cli_version(binary),

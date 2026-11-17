@@ -484,7 +484,7 @@ class ProviderRoute(StrictModel):
     provider_profile_id: str | None = Field(default=None, pattern=r"^provider-profile:[0-9a-f]{64}$")
     effort: Literal["low", "medium", "high", "xhigh", "max", "ultra"] = "high"
     response_transport: Literal['structured', 'native-text'] = 'structured'
-    execution_profile: Literal["compiled-fresh", "research-fresh", "workspace-agent", "native-continuation"] = "compiled-fresh"
+    execution_profile: Literal["compiled-fresh", "research-fresh", "workspace-agent", "native-continuation", "conversation-operator"] = "compiled-fresh"
     session_policy: Literal["fresh", "visible_native_continuation"] = "fresh"
     continuation_mode: Literal["resume", "fork"] | None = None
     native_parent_invocation_id: str | None = None

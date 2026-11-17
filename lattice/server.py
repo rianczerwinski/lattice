@@ -395,6 +395,8 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     from .inquiry_gateway import InquiryGateway, inquiry_gateway_router
     app.state.inquiry_gateway = InquiryGateway(store, supervisor)
     app.state.operator_sessions = sessions
+    supervisor.inquiry_gateway = app.state.inquiry_gateway
+    supervisor.operator_sessions = sessions
     app.include_router(inquiry_gateway_router(app.state.inquiry_gateway))
     from .cumulative_work_api import cumulative_work_router
     app.include_router(cumulative_work_router(store))

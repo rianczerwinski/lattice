@@ -15,14 +15,20 @@ class InquiryCreate(StrictModel):
     respondent_conversation_id: str
     operator_conversation_id: str | None = None
     operator_route: ProviderRoute = Field(default_factory=lambda: ProviderRoute(
-        provider='openai', harness='codex', model='gpt-6.1-sol', effort='high'))
+        provider='openai', harness='codex', model='gpt-6.1-sol', effort='high',
+        response_transport='native-text', execution_profile='conversation-operator', tools=['lattice_inquiry']))
     idempotency_key: str = Field(min_length=8, max_length=250)
 
     @model_validator(mode='after')
     def isolated_operator(self):
         route = self.operator_route
-        if route.execution_profile != 'compiled-fresh' or route.tools or route.workspace:
-            raise ValueError('MVP operators use scoped action packets, without ambient tools or workspace')
+        from .execution import route_adapter, validate_execution_policy
+        from .contracts import execution_policy
+        if route.execution_profile not in {'compiled-fresh', 'conversation-operator'} or route.workspace:
+            raise ValueError('inquiry operators require an isolated action packet or native scoped-tool route')
+        if route.execution_profile == 'compiled-fresh' and (route.tools or route.response_transport != 'structured'):
+            raise ValueError('packet operators require structured output without ambient tools')
+        validate_execution_policy(route_adapter(route.model_dump()), **execution_policy(route.model_dump()))
         return self
 
 
