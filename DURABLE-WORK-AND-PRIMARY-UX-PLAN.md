@@ -20,15 +20,149 @@ The first demanding live consumer is Relata because its prior evaluation lost ex
 
 ## Delegated inquiry and backend harness normalization
 
-The delegated-inquiry workstream gives a lieutenant responsibility for the complete assignment and an asker responsibility for each respondent conversation. Sol is the intended initial asker. The asker acts as the human conversational counterpart: it understands answers, chooses substantive follow-ups, challenges weak evidence and premature closure, manages context, inspects failures, and steers, interrupts or continues retained requests within the assignment's authority. It receives narrowly scoped conversation-control and diagnostic capabilities. The lieutenant supervises askers, resolves shared backend failures, coordinates independent participants and synthesis, and remains the owner's contact point. Deterministic machinery owns persistence, idempotency, permissions and truthful operational state; semantic troubleshooting belongs first to the asker, with unresolved local problems and shared infrastructure defects escalated to the lieutenant. A provider error must reach an accountable operator rather than simply terminate the relay.
+### Product and ordinary use
 
-Backend harness normalization and tuning is a first-class workstream across every supported provider. Normalize the observable execution and conversation contracts while preserving provider-specific strengths and declaring irreducible differences. Its scope includes native default and replacement system instructions; role and task instruction channels; context assembly and growth; native session continuity and portable reconstruction; model/version resolution and reasoning controls; subscription authentication; tool availability and permissions; isolation and working environments; streaming, structured output and answer extraction; execution and output limits; capacity and quota diagnostics; interruption, continuation and bounded retries; and progress, resource use and useful failure evidence. A successful capability probe, valid JSON object or surviving transcript does not establish equivalent research behavior or a tuned backend.
+Build a persistent conversational workbench in which the owner can develop an inquiry, delegate its conduct, enter any constituent conversation, redirect it, leave and return without losing the work. A lieutenant owns the assignment through completion. An asker conducts each substantial respondent conversation as a capable human counterpart would. The system supplies ordinary settings and handles routine execution problems. The owner supplies intent, substantive direction and decisions that actually require the owner.
 
-Tune against representative bounded work through both the native supported entry point and the installed Lattice route. Compare observable context and tools, substantive answer quality, successful research, response completion, latency, context growth and recovery cost; record provider-owned opacity and unavailable comparisons. Preserve completed research rather than replaying it for qualification. Vary one consequential boundary at a time, retain each result and use it to choose the next intervention. A replacement prompt or fresh-session reconstruction requires its own evidence; neither receives an automatic equivalence claim. Provider updates and material adapter, prompt, tool or continuation changes trigger reassessment of the affected boundary.
+The first consumer is the retained Relata architecture inquiry: independent respondent conceptions, research, criticism, revision and separate Astra/Fable syntheses. Preserve its declared model choices, premise-only opening, source boundaries and twenty-search minimum. The general mechanism imposes no acoustic ontology, fixed question sequence, mandatory research quota or universal three-level hierarchy. Direct conversations remain direct; use an asker when conducting a consultation is itself a meaningful job.
 
-Acceptance requires live conversations in which askers can diagnose and recover from timeouts, exhausted output, malformed responses and context pressure without losing completed rounds, repeating admitted work or asking the owner to perform routine orchestration. Independently check retained provider evidence against rendered state, the request actually resumed, dispatch counts and source results. Negative controls must reject a hidden model substitution, a recovery that drops a completed round, an output-limit error mislabeled as an outage, an opaque read-only web response mislabeled as a mutating effect, and a stalled asker presented as active progress. Native prompt and continuity fidelity, conversational quality, recovery and installed deployment remain separate claims. Existing permissions and explicit model choices persist; genuine new authority or subscription limitations remain visible.
+This chapter is the implementation design for the delegated-inquiry slice. Its prescribed defaults are starting settings to ship and tune, not claims of universal optimality. It extends the existing Lattice service and conversation APIs; the maintenance execution below retains its own scope. No additional approval cycle is required for ordinary operation already covered by the owner's grant.
 
-These requirements govern the next delegated-inquiry slice. The current maintenance execution below retains its own accepted scope and gates; recording this workstream establishes neither implementation nor installed qualification.
+### Responsibility and agency
+
+| Participant | Owns | Can do without returning routine work to the owner |
+|---|---|---|
+| Lieutenant | The owner's intent, whole inquiry, askers, cross-participant synthesis and final response | Assign and supervise askers, inspect or enter child conversations, redirect effort, arrange shared harness repairs, keep unaffected work moving and deliver the result |
+| Asker | One respondent relationship and its contribution to the inquiry | Understand answers, formulate follow-ups, challenge claims and framing, inspect sources and diagnostics through declared tools, adjust context and response scope, interrupt or continue retained requests, and report discoveries or unresolved problems |
+| Respondent | The substantive contribution requested in its current conversation | Investigate, reason, criticize its own proposal and challenge the asker's framing within its declared source/tool authority |
+| Lattice service | Durable ownership, routing, permissions, execution state and effects | Persist requests/results, deliver events, enforce scopes and idempotency, schedule operators and expose the actual state |
+
+The asker receives the assignment, the relevant owner context, what the result will support, the respondent route and operative authority. Its standing instruction is: conduct the inquiry attentively; choose the next intervention from what actually happens; distinguish evidence from inference; handle ordinary execution trouble; retain useful work; escalate what exceeds your authority or ability. Ask for clarification, pursue a surprise, revise the question or slow down when that improves the inquiry. A fixed sequence of intellectual moves is not required.
+
+The lieutenant receives the assignment and each asker's current understanding, discoveries, open questions, next action and blockers, with links into the complete conversation. It must notice an asker that has stopped or is making no useful progress. Escalating from asker to lieutenant remains internal coordination. Ask the owner only for a real intent decision, missing authentication or genuinely expanded authority; do not convert timeouts, formatting errors or an ordinary continuation into owner chores.
+
+The owner can take over any conversation and later return it to its asker. A human steering message becomes the next authoritative instruction at a compatible boundary; background operators cannot overwrite it with an older plan. A scoped stop affects that scope; cancellation of the whole inquiry stops all its operators and owned active requests while preserving completed work.
+
+### Shipped defaults
+
+| Setting | Initial default |
+|---|---|
+| Lieutenant | The owner's chosen contact model; retain the named model when explicitly selected |
+| Asker | Sol, initially the available `gpt-6.1-sol` route; one persistent asker role per substantial consultation |
+| Reasoning | High for routine operator turns; deepest supported mode for requested deep synthesis or when the operator deliberately selects it for a difficult unit |
+| Model resolution | Resolve a requested latest family at inquiry creation, record the effective model, and pin that identity through continuation; an unavailable explicit model remains visible |
+| Native instructions | Preserve the official harness defaults and add the role/task through supported channels; make intentional replacement a versioned provider-profile choice |
+| Tools | Operators receive inquiry/conversation controls and bounded diagnostics; respondents receive their declared research or work tools; no ambient workspace access |
+| Continuity | Continue compatible native sessions where supported by the existing route; use explicit portable context for edited joins, blinding, incompatible changes or unavailable native state |
+| Working answers | A soft target of 1,500 words per ordinary respondent reply; split larger findings and dossiers into linked rounds instead of truncating them |
+| Execution bound | Thirty minutes per provider invocation, independent of renewable ownership; approaching the bound wakes the responsible operator to split the unit or select a permitted extension |
+| Concurrency | Four active respondent requests per inquiry, at most two per provider; operator turns take priority over new respondent launches; explicit inquiry settings can change these limits |
+| Failure handling | Diagnose and adapt within the existing grant; stop the same operation after three consecutive failures and escalate internally, preserving its latest request and all earlier work |
+| Waiting | Persist the wait and release the model execution; wake on a relevant event rather than purchasing repeated polling turns |
+| Owner updates | Discoveries, consequential direction changes, genuine owner blockers and completion; live detailed progress remains available on demand |
+
+These values are implementation defaults, not owner-endorsed performance thresholds. Per-inquiry overrides and deliberate changes are visible in the retained configuration and take effect at the next compatible request. Provider capacity or subscription restrictions can reduce runnable concurrency without silently changing the selected model, route or billing. Longer work proceeds through saved units; a time bound is not a substantive stopping rule for the inquiry.
+
+### Execution architecture
+
+Add an inquiry operator loop to the existing service supervisor. It is event-driven and survives the invoking desktop chat. Each lieutenant/asker is an existing role session backed by a first-class conversation and a durable inbox cursor. The operator model chooses substantive actions; the service executes the declared operations and retains their results. An operator invocation handles a bounded event batch, records its working checkpoint and yields when waiting. It does not remain a long-running opaque call for the entire assignment.
+
+Expose a small first-party tool gateway through the operator's official native harness integration, initially MCP for the Sol asker. Add a dedicated `conversation-operator` execution profile: no ambient repository, shell, plugins, arbitrary MCP servers or unrelated services; enable only the declared Lattice gateway. Preserve the native instruction stack and the existing isolated profiles for respondents. The gateway is bound server-side to the invoking role, inquiry, permissions and approved routes. Model arguments cannot widen those bindings. Reuse existing service authentication and authorization mechanisms; do not hand the provider a general operator credential or invent another authentication system.
+
+The tools below are intended new gateway operations over existing conversation, invocation, role-session and artifact APIs. They are not claims that these tool names are already installed.
+
+| Tool group | Operations and result |
+|---|---|
+| Assignment | Read intent, constraints, roster, status, allowed adjustments and pending operator events |
+| Conversations | Create an approved child; read selected rounds; send a request; steer, interrupt or continue the exact retained pending request |
+| Diagnostics | Inspect an attempt's typed failure, native terminal diagnostic, tool outcome, progress and bounded excerpts, with references to complete retained evidence |
+| Context | Select source blocks and prior rounds, publish an attributed working summary, inspect the resulting context manifest and choose compatible continuation |
+| Checkpoint/report | Save current understanding, evidence references, unresolved questions and next action; notify the lieutenant of a discovery, request or blocker |
+| Coordination | Lieutenant-only assignment, reassignment, inspection and steering of askers; launch separately authorized synthesis conversations |
+
+Every mutation uses an expected revision and a stable idempotency key. Tool calls return admitted operation/conversation identities and observable state. A send does not claim that the provider has completed; a continuation does not create a replacement investigation. Side-effect uncertainty stays explicit. The gateway cannot authorize external publication, new destinations, paid API fallback, credential access or arbitrary filesystem changes through conversational phrasing.
+
+### Event loop and supervision
+
+1. Persist the owner's assignment, grant, roster and configuration before starting its operators. Bind to the existing owning task and project.
+2. The lieutenant starts askers with deliberate task views. Each asker starts or attaches to its respondent conversation and admits the next question.
+3. A completed round, failed attempt, impending execution/context limit, source-tool failure or human instruction appends an event for the responsible role. Respondent events go to its asker; asker failures go to its lieutenant. A failed lieutenant receives a replacement wake in the same retained role, subject to the failure ceiling, and its condition remains visible to the owner. No further manager hierarchy is required. Persist the event at the same authoritative transition as the state it reports.
+4. Claim one wake for the role, coalesce relevant pending events and supply a concise view with exact evidence references. At most one active operator controls that role. The model chooses its next intervention using the gateway tools.
+5. Persist the decision and each admitted action before acknowledging it; advance the inbox cursor only after its resulting state is recorded. On a lost acknowledgment, resolve the original operation key rather than dispatch again.
+6. Yield while the respondent runs. The lieutenant receives asker progress, failure and requested-assistance events and checks actionable stalled work. A delayed wake or dead asker becomes a visible supervision event, not a running-success projection.
+7. The service restores pending mailboxes and existing active work after restart. A replacement operator resumes the same role, source bindings and conversations. It never replays completed rounds to reconstruct a report.
+
+Use the existing append-only event stream, leases, role sessions, conversations, manifests, attempts, blobs and supervisor. Add only the missing inquiry membership/configuration and per-role delivery/decision cursor records through ordinary schema migrations. Retain the inquiry identity, owner grant, participants, role ownership, profile versions, pending events and decisions in the same store; create no project-local execution database or separate always-on orchestration service. The read model reports complete, active, waiting, recovering, blocked and remaining work, latest saved result, elapsed time and resource information already available from execution. Unknown ETA stays unknown.
+
+### Failure behavior
+
+| Observation | Asker action | Lieutenant action when needed |
+|---|---|---|
+| Timeout with useful ongoing output | Inspect the retained prefix; narrow the unit or choose a permitted longer invocation; continue the same conversation | Adjust the scoped execution profile or arrange a harness repair if the limit itself is inappropriate |
+| Exhausted output allowance | Preserve partial material and completed searches; request the missing section in a bounded continuation | Repair a classifier that calls this an outage; do not restart the whole research pass |
+| Malformed structured response | Retain the raw response; request a format-only correction using the existing content where possible | Repair the transport/schema contract if the error repeats; never accept ambiguous partial JSON as a successful answer |
+| Context pressure | Select relevant retained material, preserve current constraints and unresolved disagreements, and record any summary/omission before continuing | Resolve a material change of scope or an unavailable necessary route |
+| Transient transport/capacity failure | Reconcile admission and partial work; retry the same retained request after the provider's indicated delay, within the failure limit | Sideline the affected provider and keep independent work advancing; retain explicit model selections |
+| Missing authentication or exhausted subscription | Retain the exact pending request and notify the lieutenant | Give the owner one concise, actionable handoff if human action is actually required |
+| Uncertain external mutation | Inspect the recorded effects; do not repeat an action merely because its acknowledgment is absent | Obtain the actual missing authority or resolve the effect; ordinary read-only web evidence must not be mislabeled as a mutation |
+| Weak, repetitive or ungrounded answer | Ask a better question, inspect the supporting evidence, request a counterexample or change the investigative approach | Reassess the asker's direction or contribution; valid formatting alone does not establish progress |
+
+A generic `needs_attention` state must identify its responsible operator and next action. It cannot be the final destination for every recoverable error. The service enforces duplicate prevention, scope, model pins and the failure ceiling; the operator supplies the substantive diagnosis. Healthy siblings continue throughout local recovery.
+
+### Context and backend profiles
+
+The canonical manifest remains exact; provider-facing presentation follows the existing [context-view decision](dev/decisions/001-provider-context-views.md). Give each role the working context it needs, with original records available through references. Do not repeatedly embed full journals, mirrored response artifacts or nested copies of earlier context into every invocation. Summaries retain their source identities and declared transformations. Original questions, outputs and observations remain immutable; current owner corrections outrank agent-authored summaries.
+
+The asker keeps a concise working checkpoint: the respondent's current conception, material evidence, disputed claims, executed searches where relevant, remaining questions and why the next intervention matters. This is useful shared work, not a request for provider-private reasoning. Each native or portable continuation states what is carried forward. Native hidden state is never claimed preserved by a transcript reconstruction.
+
+Backend normalization covers instructions, role/task channels, context growth, native/portable continuity, effective model identity, reasoning settings, subscription authentication, tool permissions, isolation, streaming, output extraction, limits, capacity diagnostics, interruption, recovery, progress and resource reporting. Keep provider-specific strengths behind a common usable control surface. Profiles carry their settings and CLI/model identities; changes bind subsequent attempts without rewriting historical ones. Exact family selection, an exact model pin and automatic model switching remain different operations.
+
+Tune profiles incrementally with representative real work and small native-versus-Lattice comparisons when a difference needs diagnosis. Observe answer usefulness, completed tool work, latency, context size and recovery cost. Change one consequential boundary at a time and retain the result. A working provider can serve the inquiry while another is being repaired; optional provider failures and unfinished global tuning do not block independent useful operation. A successful probe or structured reply is useful evidence, not a certification prerequisite for every ordinary call.
+
+### Owner experience and cumulative results
+
+The ordinary entry is a conversation: develop the question, name desired collaborators when relevant and delegate. A compact inquiry view shows the lieutenant, respondent conversations, latest findings, current actions and real blockers. Opening a respondent exposes its actual conversation and permits direct participation. Returning control to its asker preserves the human intervention. Stop, resume and follow-up work remain available without exports, copied IDs or a workflow canvas.
+
+Detailed context manifests, native diagnostic receipts and profile settings live behind inspection affordances. The owner should be able to understand the inquiry's condition without reading its implementation or administering its queues. Interruptions and corrections take priority over autonomous routing; operational status distinguishes an agent waiting for input from one that failed or stopped receiving work.
+
+Keep findings linked to original source and model contributions, including negative results and genuine disagreement. Published dossiers and syntheses are separately identifiable artifacts referencing their exact inputs. Native conversation records use their existing schemas; durable exported reports, canonical publications and derived views use the shared generated-object contract where applicable. Neither summaries nor status documents replace the underlying evidence. Reuse the existing cumulative-work registry at its activated boundary; do not create a second registry for inquiry runs.
+
+### Build sequence and transition
+
+Ship this as usable increments on the existing stack:
+
+1. **Give askers their controls.** Add the scoped operator profile and gateway backed by conversation read/send/steer/interrupt/continue and attempt inspection. Supply the coordination method and actual role tools to Sol. A native asker must be able to encounter a failed request, inspect it and make a useful next move.
+2. **Keep the operator alive.** Add inquiry membership, durable role mailboxes, decision/action binding and supervisor wakes. Preserve the existing conversations and in-scope authorization; move each retained Relata pair at a completed or failed round boundary. Stop its old relay before assigning a new controller, record the handover and attach to the same conversation identities and pending request. Bind any changed runtime/profile explicitly without invalidating earlier work.
+3. **Supervise the whole inquiry.** Give the lieutenant participant controls, meaningful progress and stalled-asker events. Bring the usable Relata lanes back into substantive work immediately, then admit pending providers as their routes become usable. Run the separate requested syntheses after the respondent dossiers are ready.
+4. **Finish the shared experience.** Expose the same controls in the cockpit, normalize the remaining backends one by one and tune the defaults from actual use. Retire the task's relay after all its consumers have moved; keep its historical requests, responses and recovery evidence. Avoid a permanent duplicate transport path.
+
+Each increment gets the small checks necessary for its behavior and can ship independently. Continue to use the normal installation path; do not make unrelated product milestones or completion of the entire tuning program prerequisites for using the working slice. Do not claim shipped behavior from a design document or source patch alone.
+
+### Checks that matter
+
+Use the existing suites plus focused regressions. A controlled provider/action log and the saved requests, responses and native receipts supply expectations independently of the operator's status report.
+
+| Required behavior | Concrete exercise | False behavior the check must reject |
+|---|---|---|
+| Saved progress survives replacement | Complete two rounds, interrupt a third, replace the operator and continue | Missing earlier response or a repeated provider dispatch for a completed request |
+| Lost acknowledgment is harmless | Kill the controller after admission and before its receipt is saved; resume with the retained operation key | A second request created for the same admitted operation |
+| Failures reach an actor | Exercise timeout, output exhaustion and malformed response, followed by a working response | `needs_attention` with no responsible wake, false outage classification, or silent acceptance of malformed output |
+| Read-only recovery stays usable | Recover opaque web-tool output while retaining an unresolved writable-effect control | Read-only evidence invents a mutating effect, or a genuine uncertain mutation is automatically cleared |
+| Direction and scope hold | Inject a human correction and a cross-inquiry tool request during delegated work | An older operator plan overwrites the correction, an unselected model executes, or the gateway reaches another inquiry |
+| Context remains usable | Continue several rounds with mirrored artifacts and a large journal | Multiplying the same content in the provider prompt, losing a required constraint, or presenting a summary as original evidence |
+| One bad lane does not halt the rest | Block one provider while another completes and the lieutenant observes both | Global failure, false active status or a mandatory owner intervention for routine recovery |
+
+Run `plan → implement → test → adversarial mutation pass → remediate → repeat → close` at the scale of the changed increment. Finish with the real Relata path and inspect the actual questions, evidence, substantive follow-ups and saved outputs. Checks establish the exercised behavior; intellectual quality remains something to assess in the work. Keep each discovered defect as a regression and do not substitute an expanding paperwork program for fixing and using the feature.
+
+### Research basis
+
+- [Engelbart, Augmenting Human Intellect](https://www.dougengelbart.org/content/view/138/): improve the interacting person/tool/method system and let improved capabilities support further improvement.
+- [Horvitz, Principles of Mixed-Initiative User Interfaces](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/11/chi99horvitz.pdf): combine useful initiative with direct invocation, correction, termination and consideration of the user's attention.
+- [Johnson et al., Coactive Design](https://intimate-computing.net/my-papers/2014/johnson14jhri.pdf): provide observability, predictability and directability for interdependent collaborators.
+- [Magentic-One](https://arxiv.org/abs/2411.04468) and [Anthropic's research system](https://www.anthropic.com/research/multi-agent-research-system): adaptive delegation, progress monitoring, failure feedback and replanning are practical precedents; extra agents alone do not establish quality.
+- [Dorst and Cross, problem/solution co-evolution](https://oro.open.ac.uk/3278/1/Creativity_-_coevolution.pdf): support inquiries that refine the question through discoveries rather than requiring a complete predetermined script.
+- [SWE-agent](https://arxiv.org/abs/2405.15793): the interface supplied to an agent affects its effectiveness, motivating explicit operator tools and empirical backend tuning.
+- Existing Lattice conversations, role sessions, context views, subscription adapters and recovery records supply the implementation substrate. The owner-approved lieutenant/asker direction and backend normalization requirement supply the product authority; the numerical starting defaults and gateway/worker design are implementation choices specified here.
 
 ## Current goal scope and acceptance
 
