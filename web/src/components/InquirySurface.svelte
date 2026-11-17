@@ -133,7 +133,9 @@
 <style>
   .inquiry-surface { border-bottom:1px solid var(--border,#30353e); padding:1rem 0; }
   header,nav,.actions { display:flex; align-items:baseline; flex-wrap:wrap; gap:.75rem; }
+  header { height:auto; min-height:0; padding:0; border:0; background:transparent; }
   header h2 { margin:0; font-size:1rem; } header small { opacity:.7; }
+  a { color:var(--blue,#a8bddb); }
   article { border-top:1px solid var(--border,#30353e); padding:.8rem 0; }
   .assignment { white-space:pre-wrap; max-height:8rem; overflow:auto; }
   nav,.actions,details { margin:.6rem 0; } label { display:block; }
