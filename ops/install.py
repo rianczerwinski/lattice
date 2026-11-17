@@ -433,8 +433,17 @@ def verify_source() -> str:
 
 
 def import_source_modules() -> None:
-    if str(SOURCE_ROOT) not in sys.path:
-        sys.path.insert(0, str(SOURCE_ROOT))
+    source = str(SOURCE_ROOT)
+    sys.path[:] = [source, *(entry for entry in sys.path if entry != source)]
+
+
+def bootstrap_source_imports() -> None:
+    """Select release bytes before main imports any editable Lattice package."""
+    import_source_modules()
+    import lattice
+    expected = (SOURCE_ROOT / 'lattice' / '__init__.py').resolve()
+    if lattice.__file__ is None or Path(lattice.__file__).resolve() != expected:
+        raise RuntimeError('installer imported Lattice outside its selected source checkout')
 
 
 def migrate_legacy_data(legacy_root: Path) -> None:
@@ -3498,4 +3507,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     reexec_in_source_environment()
+    bootstrap_source_imports()
     main()
