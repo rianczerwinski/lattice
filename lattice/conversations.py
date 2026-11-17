@@ -150,11 +150,19 @@ class ConversationStore:
             raise LatticeConflict('invalid observation pagination')
         with self.store._connect() as conn:
             current(self.store,conn,conversation_id)
-            events = [dict(row) for row in conn.execute("""SELECT e.seq,e.event_type,e.subject_id,e.payload_json FROM events e
-                WHERE e.seq>? AND (e.subject_id=? OR e.subject_id IN (
-                    SELECT a.attempt_id FROM attempts a JOIN conversation_executions x USING(invocation_id)
-                    JOIN conversation_rounds r USING(round_id) WHERE r.conversation_id=?))
-                ORDER BY e.seq LIMIT ?""", (after,conversation_id,conversation_id,limit+1))]
+            # Drive indexed lookups from this conversation's subjects. A global
+            # sequence scan makes an old cursor pay for every unrelated event.
+            # CROSS JOIN fixes the loop order; this existing index binds both
+            # subject columns even though event_type precedes seq in its key.
+            events = [dict(row) for row in conn.execute("""WITH subjects(subject_type,subject_id) AS (
+                    SELECT 'conversation',? UNION ALL
+                    SELECT 'attempt',a.attempt_id FROM attempts a
+                    JOIN conversation_executions x USING(invocation_id)
+                    JOIN conversation_rounds r USING(round_id) WHERE r.conversation_id=?)
+                SELECT e.seq,e.event_type,e.subject_id,e.payload_json
+                FROM subjects s CROSS JOIN events e INDEXED BY events_subject_seq
+                WHERE e.subject_type=s.subject_type AND e.subject_id=s.subject_id AND e.seq>?
+                ORDER BY e.seq LIMIT ?""", (conversation_id,conversation_id,after,limit+1))]
         for event in events:
             event['payload']=json.loads(event.pop('payload_json'))
         return {'items':events[:limit],'has_more':len(events)>limit,'cursor':events[min(len(events),limit)-1]['seq'] if events else after}
