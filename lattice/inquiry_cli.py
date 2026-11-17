@@ -7,41 +7,47 @@ from .client import LatticeClient
 
 
 def register(subparsers):
-    parser = subparsers.add_parser('inquiry', help='service-owned delegated conversations')
-    parser.set_defaults(handler=command)
-    commands = parser.add_subparsers(dest='inquiry_action', required=True)
-    create = commands.add_parser('create')
-    create.add_argument('--request', required=True)
-    create.add_argument('--json', action='store_true')
-    listing = commands.add_parser('list')
-    listing.add_argument('--project')
-    listing.add_argument('--json', action='store_true')
-    for action in ('show', 'pause', 'resume', 'stop'):
-        item = commands.add_parser(action)
-        item.add_argument('inquiry_id')
-        item.add_argument('--json', action='store_true')
-        if action != 'show':
-            item.add_argument('--idempotency-key')
+    for name, group in (('inquiry', False), ('inquiry-group', True)):
+        parser = subparsers.add_parser(name, help='lieutenant-supervised inquiries' if group else 'service-owned delegated conversations')
+        parser.set_defaults(handler=command, inquiry_group=group)
+        commands = parser.add_subparsers(dest='inquiry_action', required=True)
+        create = commands.add_parser('create')
+        create.add_argument('--request', required=True)
+        create.add_argument('--json', action='store_true')
+        listing = commands.add_parser('list')
+        listing.add_argument('--project')
+        listing.add_argument('--json', action='store_true')
+        for action in ('show', 'pause', 'resume', 'stop'):
+            item = commands.add_parser(action)
+            item.add_argument('inquiry_id', metavar='GROUP_ID' if group else 'INQUIRY_ID')
+            item.add_argument('--json', action='store_true')
+            if action != 'show':
+                item.add_argument('--idempotency-key')
 
 
 def command(args):
     client = LatticeClient.from_environment()
     action = args.inquiry_action
+    group = getattr(args, 'inquiry_group', False)
+    prefix = 'inquiry_group' if group else 'inquiry'
     if action == 'create':
-        result = client.inquiry_create(json.loads(Path(args.request).read_text()))
+        result = getattr(client, prefix + '_create')(json.loads(Path(args.request).read_text()))
     elif action == 'list':
-        result = client.inquiry_list(args.project)
+        result = getattr(client, prefix + '_list')(args.project)
     elif action == 'show':
-        result = client.inquiry(args.inquiry_id)
+        result = getattr(client, prefix)(args.inquiry_id)
     else:
-        result = client.inquiry_control(args.inquiry_id, {'action': action,
+        result = getattr(client, prefix + '_control')(args.inquiry_id, {'action': action,
             'idempotency_key': args.idempotency_key or str(uuid.uuid4())})
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         items = result['items'] if action == 'list' else [result]
         for item in items:
-            print(f"{item['inquiry_id']}  {item['phase']}  respondent={item['respondent_conversation_id']}")
+            if group:
+                print(f"{item['group_id']}  {item['state']}  lieutenant={item['operator_conversation_id']}  participants={len(item['members'])}")
+            else:
+                print(f"{item['inquiry_id']}  {item['phase']}  respondent={item['respondent_conversation_id']}")
             if item.get('report'):
                 print(item['report'])
     return 0

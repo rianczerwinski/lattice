@@ -125,11 +125,11 @@ class InquiryStore:
                 subject_type='inquiry', subject_id=inquiry_id, payload=payload)
         return self.get(inquiry_id)
 
-    def _operator_role(self, inquiry_id, value):
+    def _operator_role(self, inquiry_id, value, *, instructions=None, title='Inquiry asker'):
         """Provision the existing role/session substrate once, before conversation creation."""
         native = value.operator_route.execution_profile == 'conversation-operator'
-        role = RoleCreate(name='Inquiry asker / ' + inquiry_id,
-            instructions=NATIVE_OPERATOR_METHOD if native else OPERATOR_METHOD,
+        role = RoleCreate(name=title + ' / ' + inquiry_id,
+            instructions=instructions if instructions is not None else (NATIVE_OPERATOR_METHOD if native else OPERATOR_METHOD),
             authority_limits=[value.authorization])
         request = {'inquiry_id': inquiry_id, 'project_id': value.project_id, 'role': role.model_dump(mode='json')}
         with self.store.transaction() as conn:
@@ -139,7 +139,7 @@ class InquiryStore:
             now = stamp()
             role_id, _ = self.store._insert_operator_role(conn, project_id=value.project_id, value=role, now=now)
             session_id = opaque_id('session')
-            label = 'Asker / ' + inquiry_id
+            label = ('Asker / ' if title == 'Inquiry asker' else 'Lieutenant / ') + inquiry_id
             conn.execute('INSERT INTO role_sessions(role_session_id,project_id,role_id,label,created_at) VALUES(?,?,?,?,?)',
                 (session_id, value.project_id, role_id, label, now))
             self.store._event(conn, project_id=value.project_id, event_type='role-session.created',
@@ -191,17 +191,38 @@ class InquiryStore:
     def control(self, inquiry_id, value: InquiryControl):
         payload = {'action': value.action}
         request = {'kind': 'control', 'payload': payload}
+        if value.expected_event_cursor is not None:
+            request['expected_event_cursor'] = value.expected_event_cursor
         scope = 'inquiry:' + inquiry_id
         with self.store.transaction() as conn:
             old = replay(conn, scope, value.idempotency_key, request)
             if old is None:
                 current = self.get(inquiry_id)
+                if value.expected_event_cursor is not None and current['event_cursor'] != value.expected_event_cursor:
+                    raise LatticeConflict('participant changed before control admission')
                 if current['state'] in ('completed', 'stopped'):
                     raise LatticeConflict('completed or stopped inquiries require a new explicit assignment')
                 event = self.store._event(conn, project_id=current['request']['project_id'],
                     event_type='inquiry.control', subject_type='inquiry', subject_id=inquiry_id, payload=payload)
                 receipt(conn, scope, value.idempotency_key, request, {'event_id': event})
         return self.get(inquiry_id)
+
+    def direct(self, inquiry_id, *, content, expected_event_cursor, key):
+        """Persist supervision at a compatible asker boundary, never over its head."""
+        request = {'content': content, 'expected_event_cursor': expected_event_cursor}
+        with self.store.transaction() as conn:
+            old = replay(conn, 'inquiry-direction:' + inquiry_id, key, request)
+            if old is not None:
+                return old
+            current = self.get(inquiry_id)
+            if current['event_cursor'] != expected_event_cursor:
+                raise LatticeConflict('participant changed before direction admission')
+            if current['state'] in ('completed', 'stopped'):
+                raise LatticeConflict('terminal participant needs a new explicit assignment')
+            event = self.store._event(conn, project_id=current['request']['project_id'],
+                event_type='inquiry.direction', subject_type='inquiry', subject_id=inquiry_id,
+                payload={'content': content})
+            return receipt(conn, 'inquiry-direction:' + inquiry_id, key, request, {'event_id': event})
 
     def view(self, inquiry_id, *, after=0, limit=3, offset=0, characters=12000):
         inquiry = self.get(inquiry_id)
@@ -318,6 +339,10 @@ class InquiryOperator:
         inquiry = self.inquiries.get(inquiry_id)
         if inquiry['state'] != 'active':
             return False
+        from .inquiry_groups import group_for_inquiry
+        parent = group_for_inquiry(self.store, inquiry_id)
+        if parent and parent['state'] != 'active':
+            return False
         if inquiry['request']['operator_route'].get('execution_profile') == 'conversation-operator':
             return await self._native_step(inquiry)
         events = self.inquiries.events(inquiry_id)
@@ -355,11 +380,14 @@ class InquiryOperator:
             return True
         respondent = self.conversations.get(inquiry['respondent_conversation_id'], limit=1)
         previous = results.get(latest['key']) if latest else None
+        directions = [e for e in events if e['event_type'] == 'inquiry.direction'
+            and (latest is None or e['seq'] > next(x['seq'] for x in events
+                if x['event_type'] == 'inquiry.operator-request' and x['payload']['key'] == latest['key']))]
         action = decisions[latest['key']]['action']['operation'] if latest else None
         if previous and action in ('send', 'continue', 'interrupt', 'wait') and previous['result'].get('ok', True):
-            if respondent['pending'] and respondent['pending']['state'] in ('queued', 'active'):
+            if not directions and respondent['pending'] and respondent['pending']['state'] in ('queued', 'active'):
                 return False
-            if action == 'wait' and previous['result'].get('revision') == respondent['revision']:
+            if not directions and action == 'wait' and previous['result'].get('revision') == respondent['revision']:
                 return False
         operator = self.conversations.get(inquiry['operator_conversation_id'], limit=1)
         if operator['pending']:
@@ -374,6 +402,9 @@ class InquiryOperator:
             last_ordinal = conn.execute('SELECT COALESCE(MAX(ordinal),0) FROM conversation_rounds WHERE conversation_id=?', (inquiry['respondent_conversation_id'],)).fetchone()[0]
         view = self.inquiries.view(inquiry_id, after=max(0, last_ordinal - 2), limit=3)
         prompt += '\n\nCurrent respondent state:\n' + canonical_bytes(view).decode() + '\n\nChoose the next scoped operation.'
+        if directions:
+            prompt += '\n\nNew supervising direction at this boundary:\n' + canonical_bytes(
+                [{'seq': e['seq'], **e['payload']} for e in directions]).decode()
         request = ConversationSend(expected_revision=operator['revision'], idempotency_key=key, prompt=prompt,
             output_contract=OutputContractV2(mode='json', json_schema=InquiryAction.response_schema())).model_dump(mode='json')
         self.inquiries.append(inquiry_id, 'operator-request', {'key': key, 'request': request,
@@ -386,6 +417,8 @@ class InquiryOperator:
         events = self.inquiries.events(iid)
         requests = [e['payload'] for e in events if e['event_type'] == 'inquiry.operator-request']
         latest = requests[-1] if requests else None
+        request_seq = max((e['seq'] for e in events if e['event_type'] == 'inquiry.operator-request'), default=0)
+        directions = [e for e in events if e['event_type'] == 'inquiry.direction' and e['seq'] > request_seq]
         previous = None
         respondent = self.conversations.get(inquiry['respondent_conversation_id'], limit=1)
         if latest:
@@ -408,6 +441,12 @@ class InquiryOperator:
                             'operator_round_id': row['round_id'],
                             'respondent_revision': request['expected_respondent_revision'] or respondent['revision']})
                         return True
+            if row['state'] == 'completed' and not any(e['event_type'] == 'inquiry.delivery-ack'
+                    and e['payload']['key'] == latest['key'] for e in events):
+                self.inquiries.append(iid, 'delivery-ack', {'key': latest['key'],
+                    'cursor': latest.get('source_cursor', request_seq),
+                    'respondent_revision': latest['respondent_revision'], 'operator_round_id': row['round_id']},
+                    latest['key'] + ':delivery-ack')
             controls = [p for p in intents if p['request']['action'] is not None
                 and p['request']['action']['operation'] not in {'read', 'observations', 'diagnostics', 'checkpoint'}]
             if controls:
@@ -415,9 +454,9 @@ class InquiryOperator:
                 previous = results.get(control['key'])
                 operation = control['request']['action']['operation']
                 if previous is not None and previous.get('ok', True):
-                    if respondent['pending'] and respondent['pending']['state'] in {'queued', 'active'}:
+                    if not directions and respondent['pending'] and respondent['pending']['state'] in {'queued', 'active'}:
                         return False
-                    if operation == 'wait' and previous.get('revision') == respondent['revision']:
+                    if not directions and operation == 'wait' and previous.get('revision') == respondent['revision']:
                         return False
             if state['pending']:
                 if not failed:
@@ -434,6 +473,8 @@ class InquiryOperator:
                 return True
             if row['state'] != 'completed':
                 return False
+            if previous is None and directions:
+                previous = {'supervising_direction_arrived': True}
             if previous is None:
                 request_seq = next(e['seq'] for e in reversed(events) if e['event_type']=='inquiry.operator-request')
                 resumed = any(e['event_type']=='inquiry.control' and e['payload']['action']=='resume'
@@ -455,11 +496,15 @@ class InquiryOperator:
         if previous is not None:
             prompt += '\n\nLast native control result:\n' + canonical_bytes(previous).decode()
         prompt += '\n\nCurrent respondent:\n' + canonical_bytes(self.inquiries.view(iid, limit=1)).decode()
+        if directions:
+            prompt += '\n\nNew supervising direction at this boundary:\n' + canonical_bytes(
+                [{'seq': e['seq'], **e['payload']} for e in directions]).decode()
         key = f'{iid}:operator:{len(requests)}'
         request = ConversationSend(expected_revision=operator['revision'], idempotency_key=key, prompt=prompt,
             output_contract=OutputContractV2(mode='markdown')).model_dump(mode='json')
         self.inquiries.append(iid, 'operator-request', {'key': key, 'request': request,
-            'transport': 'native-tools', 'respondent_revision': respondent['revision']}, key + ':request')
+            'transport': 'native-tools', 'respondent_revision': respondent['revision'],
+            'source_cursor': events[-1]['seq']}, key + ':request')
         return True
 
     async def _continue(self, iid, cid, key, *, action=None):
@@ -495,6 +540,20 @@ class InquiryOperator:
         key = decision['key'] + ':action'
         cid = inquiry['respondent_conversation_id']
         try:
+            if action.operation not in ('read', 'observations', 'diagnostics', 'wait'):
+                events = self.inquiries.events(iid)
+                direction = max((e['seq'] for e in events if e['event_type'] == 'inquiry.direction'), default=0)
+                if direction:
+                    with self.store._connect() as conn:
+                        row = conn.execute('SELECT request_json FROM conversation_rounds WHERE round_id=? AND conversation_id=?',
+                            (decision['operator_round_id'], inquiry['operator_conversation_id'])).fetchone()
+                    actor_key = json.loads(row[0])['idempotency_key'] if row else None
+                    delivered = max((e['seq'] for e in events if e['event_type'] == 'inquiry.operator-request'
+                        and e['payload']['request']['idempotency_key'] == actor_key), default=0)
+                    admitted = next((e['seq'] for e in events if e['event_type'] in
+                        ('inquiry.gateway-intent', 'inquiry.decision') and e['payload']['key'] == decision['key']), None)
+                    if direction > delivered and (admitted is None or admitted > direction):
+                        raise LatticeConflict('supervising direction arrived after this decision; yield for the next role turn')
             if action.operation == 'read':
                 result = await asyncio.to_thread(self.inquiries.view, iid, after=action.after,
                     limit=action.limit, offset=action.offset, characters=action.characters)

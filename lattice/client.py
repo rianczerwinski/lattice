@@ -97,6 +97,21 @@ class LatticeClient:
         payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
         return self._request('POST', '/api/v1/inquiries/' + urllib.parse.quote(inquiry_id, safe='') + '/control', payload)
 
+    def inquiry_group_create(self, request):
+        payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
+        return self._request('POST', '/api/v1/inquiry-groups', payload)
+
+    def inquiry_group(self, group_id: str):
+        return self._request('GET', '/api/v1/inquiry-groups/' + urllib.parse.quote(group_id, safe=''))
+
+    def inquiry_group_list(self, project_id: str | None = None):
+        query = '?' + urllib.parse.urlencode({'project_id': project_id}) if project_id else ''
+        return self._request('GET', '/api/v1/inquiry-groups' + query)
+
+    def inquiry_group_control(self, group_id: str, request):
+        payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
+        return self._request('POST', '/api/v1/inquiry-groups/' + urllib.parse.quote(group_id, safe='') + '/control', payload)
+
     def work_propose(self, request: Any) -> dict[str, Any]:
         from .cumulative_work_contracts import WorkProposalV1, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, cumulative_work_id
 

@@ -1,14 +1,43 @@
 """Inquiry controls share the existing authenticated Lattice API."""
+import asyncio
 from fastapi import APIRouter
 
 from .inquiries import InquiryStore
 from .inquiry_contracts import InquiryCreate, InquiryControl
 from .conversation_contracts import ConversationMutation
+from .inquiry_group_contracts import InquiryGroupCreate
+from .inquiry_groups import InquiryGroupStore, InquiryGroupOperator
 
 
 def inquiry_router(store, supervisor):
     router = APIRouter(prefix='/api/v1')
     inquiries = InquiryStore(store)
+    groups = InquiryGroupStore(store)
+
+    @router.post('/inquiry-groups')
+    async def create_group(value: InquiryGroupCreate):
+        result = await asyncio.to_thread(groups.create, value)
+        supervisor.inquiries.start()
+        return result
+
+    @router.get('/inquiry-groups')
+    def list_groups(project_id: str | None = None):
+        return {'items': groups.list(project_id)}
+
+    @router.get('/inquiry-groups/{group_id}')
+    def show_group(group_id: str):
+        return groups.get(group_id)
+
+    @router.post('/inquiry-groups/{group_id}/control')
+    async def control_group(group_id: str, value: InquiryControl):
+        result = groups.control(group_id, value)
+        try:
+            if value.action == 'stop':
+                await InquiryGroupOperator(store, supervisor).step(group_id)
+                result = groups.get(group_id)
+        finally:
+            supervisor.inquiries.start()
+        return result
 
     @router.post('/inquiries')
     async def create(value: InquiryCreate):

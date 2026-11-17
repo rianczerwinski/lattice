@@ -12,13 +12,15 @@ from pydantic import Field
 from .contracts import StrictModel
 from .inquiries import InquiryOperator, InquiryStore
 from .inquiry_contracts import InquiryAction
+from .inquiry_group_contracts import InquiryGroupAction
+from .inquiry_groups import InquiryGroupStore, InquiryGroupOperator, group_for_inquiry
 from .store import LatticeConflict
 
 
 class InquiryGatewayRequest(StrictModel):
     request_id: str = Field(min_length=1, max_length=120)
     # No action asks for the assignment and current scoped situation.
-    action: InquiryAction | None = None
+    action: InquiryAction | InquiryGroupAction | None = None
     expected_respondent_revision: int | None = Field(default=None, ge=1)
 
 
@@ -27,12 +29,19 @@ class InquiryGateway:
         self.store = store
         self.inquiries = InquiryStore(store)
         self.operator = InquiryOperator(store, supervisor)
+        self.groups = InquiryGroupStore(store)
+        self.group_operator = InquiryGroupOperator(store, supervisor)
 
     def validate_actor(self, scope):
         iid, round_id, attempt_id = scope
-        inquiry = self.inquiries.get(iid)
+        is_group = iid.startswith('inquiry_group_')
+        inquiry = self.groups.get(iid) if is_group else self.inquiries.get(iid)
         if inquiry['state'] != 'active':
             raise LatticeConflict('inquiry is not active')
+        if not is_group:
+            parent = group_for_inquiry(self.store, iid)
+            if parent and parent['state'] != 'active':
+                raise LatticeConflict('supervising inquiry group is not active')
         with self.store._connect() as conn:
             actor = conn.execute("""SELECT 1 FROM attempts a
                 JOIN conversation_executions x USING(invocation_id)
@@ -53,7 +62,7 @@ class InquiryGateway:
             rows = conn.execute("""SELECT e.subject_id,r.round_id FROM attempts a
                 JOIN conversation_executions x USING(invocation_id)
                 JOIN conversation_rounds r USING(round_id)
-                JOIN events e ON e.event_type='inquiry.created'
+                JOIN events e ON e.event_type IN ('inquiry.created','inquiry-group.operator-bound')
                   AND json_extract(e.payload_json,'$.operator_conversation_id')=r.conversation_id
                 WHERE a.attempt_id=?""", (attempt_id,)).fetchall()
         if len(rows) != 1:
@@ -64,6 +73,10 @@ class InquiryGateway:
 
     async def invoke(self, scope, value: InquiryGatewayRequest):
         iid, round_id, attempt_id = scope
+        if iid.startswith('inquiry_group_'):
+            return await self._invoke_group(scope, value)
+        if isinstance(value.action, InquiryGroupAction):
+            raise LatticeConflict('coordination actions require lieutenant authority')
         key = f'{iid}:gateway:{attempt_id}:{value.request_id}'
         request = value.model_dump(mode='json')
         events = self.inquiries.events(iid)
@@ -98,6 +111,38 @@ class InquiryGateway:
             if event['event_type'] == 'inquiry.action-result' and event['payload']['key'] == key:
                 return event['payload']['result']
         raise LatticeConflict('inquiry control changed before gateway action; inspect retained state')
+
+    async def _invoke_group(self, scope, value):
+        gid, round_id, attempt_id = scope
+        key = f'{gid}:gateway:{attempt_id}:{value.request_id}'
+        request = value.model_dump(mode='json')
+        events = self.groups.events(gid)
+        intent = next((e['payload'] for e in events if e['event_type'] == 'inquiry-group.gateway-intent'
+            and e['payload']['key'] == key), None)
+        if intent is not None:
+            if intent['request'] != request:
+                raise LatticeConflict('gateway request identity was reused with different bytes')
+            previous = next((e['payload']['result'] for e in events if e['event_type'] == 'inquiry-group.action-result'
+                and e['payload']['key'] == key), None)
+            if previous is not None:
+                return previous
+        group = self.validate_actor(scope)
+        if value.action is not None and not isinstance(value.action, InquiryGroupAction):
+            raise LatticeConflict('lieutenants coordinate approved askers; use a participant action')
+        mutation = value.action is not None and value.action.operation not in ('member_read', 'group_wait')
+        if mutation and value.expected_respondent_revision is None:
+            raise LatticeConflict('coordination requires the observed group revision')
+        if intent is None:
+            if mutation and value.expected_respondent_revision != group['revision']:
+                raise LatticeConflict('inquiry group revision changed before gateway admission')
+            intent = {'key': key, 'request': request, 'actor': {'round_id': round_id, 'attempt_id': attempt_id}}
+            self.groups.append(gid, 'gateway-intent', intent, key + ':intent',
+                expected_revision=value.expected_respondent_revision if mutation else None)
+        if value.action is None:
+            result = {'operator_kind': 'lieutenant', **self.groups.view(gid), 'inbox': self.groups.mailbox(gid)}
+            self.groups.append(gid, 'action-result', {'key': key, 'result': result}, key + ':result')
+            return result
+        return await self.group_operator.apply_intent(gid, intent)
 
 
 def inquiry_gateway_router(gateway):

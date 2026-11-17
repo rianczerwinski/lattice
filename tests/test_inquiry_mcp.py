@@ -44,6 +44,14 @@ async def test_sdk_tools_hide_authority_and_forward_exact_operation_receipts():
         assert seen[-1]['expected_respondent_revision'] == 4
         assert seen[-1]['action']['content'] == 'Challenge the amber assumption.'
         assert seen[0]['request_id'] != seen[1]['request_id']
+        coordinated = await client.call_tool('act', {'expected_revision': 19,
+            'action': {'operation': 'member_direct', 'member': 'approved-key',
+                'expected_member_cursor': 42, 'content': 'Challenge its timing assumption.',
+                'rationale': 'Direction through the assigned asker.'}})
+        assert not coordinated.is_error
+        assert seen[-1]['expected_respondent_revision'] == 19
+        assert seen[-1]['action']['member'] == 'approved-key'
+        assert seen[-1]['action']['expected_member_cursor'] == 42
 
 
 @pytest.mark.contract

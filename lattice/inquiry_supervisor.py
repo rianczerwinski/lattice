@@ -5,6 +5,7 @@ import asyncio
 import logging
 
 from .inquiries import InquiryOperator, InquiryStore
+from .inquiry_groups import InquiryGroupStore, InquiryGroupOperator, group_for_inquiry
 from .maintenance import Maintenance
 
 
@@ -26,7 +27,9 @@ class InquirySupervisor:
         self._wake.set()
 
     def has_work(self):
-        return any(item['state'] == 'active' for item in InquiryStore(self.store).list())
+        return (any(item['state'] == 'active' for item in InquiryStore(self.store).list()) or
+            any(item['state'] in ('active', 'provisioning') or (item['state'] == 'stopped' and not item['stop_acknowledged'])
+                for item in InquiryGroupStore(self.store).list()))
 
     async def stop(self):
         self._stopping = True
@@ -37,11 +40,15 @@ class InquirySupervisor:
     async def _run(self):
         operator = InquiryOperator(self.store, self.execution)
         inquiries = InquiryStore(self.store)
+        groups = InquiryGroupStore(self.store)
+        lieutenant = InquiryGroupOperator(self.store, self.execution)
         while not self._stopping:
             self._wake.clear()
             if not await asyncio.to_thread(Maintenance(self.store).held):
                 active = [item for item in await asyncio.to_thread(inquiries.list) if item['state'] == 'active']
-                if not active:
+                coordinated = [item for item in await asyncio.to_thread(groups.list) if item['state'] in ('active', 'provisioning')
+                    or (item['state'] == 'stopped' and not item['stop_acknowledged'])]
+                if not active and not coordinated:
                     if self._wake.is_set():
                         continue
                     return
@@ -49,6 +56,9 @@ class InquirySupervisor:
                     if self._stopping:
                         return
                     if inquiry['state'] != 'active':
+                        continue
+                    parent = await asyncio.to_thread(group_for_inquiry, self.store, inquiry['inquiry_id'])
+                    if parent and parent['state'] != 'active':
                         continue
                     try:
                         unit = self.store.publication_owners.start('inquiry.operator:' + inquiry['inquiry_id'],
@@ -61,6 +71,19 @@ class InquirySupervisor:
                         await asyncio.to_thread(inquiries.append, inquiry['inquiry_id'], 'settled',
                             {'state': 'needs_attention', 'content': type(error).__name__ + ': ' + str(error)},
                             'controller-error:' + str(inquiry['event_cursor']))
+                for group in coordinated:
+                    if self._stopping:
+                        return
+                    try:
+                        unit = self.store.publication_owners.start('inquiry.lieutenant:' + group['group_id'],
+                            lambda: asyncio.create_task(lieutenant.step(group['group_id'])))
+                        if await unit:
+                            self.kick()
+                    except Exception as error:
+                        logging.getLogger(__name__).exception('Inquiry lieutenant failed: %s', group['group_id'])
+                        await asyncio.to_thread(groups.append, group['group_id'], 'settled',
+                            {'state': 'needs_attention', 'content': type(error).__name__ + ': ' + str(error)},
+                            'controller-error:' + str(group['event_cursor']))
             if self._wake.is_set():
                 await asyncio.sleep(0)
                 continue

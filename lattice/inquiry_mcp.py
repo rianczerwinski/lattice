@@ -16,6 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from .http_boundary import canonical_origin
 from .inquiry_contracts import InquiryAction
+from .inquiry_group_contracts import InquiryGroupAction
 from .execution.providers.codex import INQUIRY_CAPABILITY_ENV
 
 
@@ -29,7 +30,7 @@ def build_server(endpoint: str, capability: str, *, transport=None):
         raise ValueError('the inquiry gateway must be a loopback HTTP service')
     if not capability:
         raise ValueError('missing attempt-bound inquiry capability')
-    server = MCPServer('Lattice inquiry', instructions='Conduct the assigned consultation. Read assignment first. Tools operate only your assigned respondent. Wait yields execution; finish reports substantive completion.')
+    server = MCPServer('Lattice inquiry', instructions='Read assignment first. Its bound role determines whether you conduct one respondent or coordinate the approved askers. Tools cannot widen that scope. Wait yields execution; finish reports substantive completion.')
 
     async def request(ctx, action=None, revision=None):
         body = {'request_id': str(ctx.request_id), 'action': action.model_dump(mode='json') if action else None,
@@ -76,8 +77,8 @@ def build_server(endpoint: str, capability: str, *, transport=None):
         return await request(ctx, InquiryAction(operation='diagnostics', rationale='Diagnose the observed execution boundary.'))
 
     @server.tool()
-    async def act(action: InquiryAction, expected_revision: int, ctx: Context) -> dict:
-        """Ask, steer, interrupt, continue, checkpoint, wait, finish or escalate. Use the observed respondent revision; preserve original model/source authority."""
+    async def act(action: InquiryAction | InquiryGroupAction, expected_revision: int, ctx: Context) -> dict:
+        """Use your role's actions only. Askers use respondent revision; lieutenants use group revision and approved member keys. Preserve original source/model authority."""
         return await request(ctx, action, expected_revision)
 
     return server

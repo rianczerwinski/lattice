@@ -74,3 +74,4 @@ class InquiryAction(StrictModel):
 class InquiryControl(StrictModel):
     action: Literal['pause', 'resume', 'stop']
     idempotency_key: str = Field(min_length=8, max_length=250)
+    expected_event_cursor: int | None = Field(default=None, ge=1)
