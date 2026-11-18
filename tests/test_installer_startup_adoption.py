@@ -178,7 +178,7 @@ def test_launching_recovery_releases_before_readiness(native,monkeypatch):
 
 def test_publication_orders_endpoint_release_full_readiness(monkeypatch):
     calls=[]; record={'phase':'launching','admission':{'fixture':'owner'}}
-    prior=SimpleNamespace(publication_mode='service-only-preserve-backup')
+    prior=SimpleNamespace(publication_mode='service-only-preserve-backup', service_plist=None)
     for name,value in dict(verify_preserved_backup=lambda _:None,installed_runtime_version=lambda _:'x',
             read_maintenance_record=lambda:record,write_maintenance_record=lambda **kw:None,
             install_links=lambda _:calls.append('links'),install_launchd=lambda *a,**kw:calls.append('launch'),
