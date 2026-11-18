@@ -2773,6 +2773,7 @@ class QualifiedInputs:
         self.closed = False
         self.home = Path(home) if home else DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_atomic(self.home/'preparation.json', json.dumps(limits.identity(),sort_keys=True).encode(),mode=0o600)
         self.path = self.home/'inputs.sqlite3'
         self.budget = PreparationBudget(limits)
         self.budget.add(self.path)
@@ -3254,7 +3255,6 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
     duration = selected_provider_execution_seconds(prior.service_plist, provider_execution_seconds)
     input_home = DEFAULT_DATA_ROOT/'acceptance'/'qualified-inputs'/uuid.uuid4().hex
     inputs = QualifiedInputs(limits=limits,home=input_home)
-    write_atomic(input_home/'preparation.json', json.dumps(limits.identity(),sort_keys=True).encode(),mode=0o600)
     inputs.file(input_home/'preparation.json')
     identity = None
     try:

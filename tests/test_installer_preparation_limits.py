@@ -29,9 +29,13 @@ def test_unknown_fields_and_scope():
     assert current_preparation_limits() is before
 
 
-def test_actual_installer_limits_fail_before_admission(setup,monkeypatch):
+@pytest.mark.parametrize('route', ['general', 'restricted'])
+def test_actual_installer_limits_fail_before_admission(setup,monkeypatch,route):
     env,target=setup
     _prior,actions=publication_seams(monkeypatch,target)
+    if route == 'general':
+        from ops import installer_local_rollback
+        monkeypatch.setattr(installer_local_rollback, 'selected', lambda _installer: False)
     admission=[]
     def forbidden_admission(*args):
         admission.append(args)
@@ -41,7 +45,11 @@ def test_actual_installer_limits_fail_before_admission(setup,monkeypatch):
         install.perform_upgrade(target,rollback_snapshot=None,verify_candidate=install.default_candidate_verification,
             before_cutover=lambda:None,preparation_limits=PreparationLimits(qualified_entries=1))
     assert not admission and not actions
-    retained=list((env['config'].data_root/'acceptance/qualified-inputs').glob('*/preparation.json'))
+    if route == 'general':
+        retained=list((env['config'].data_root/'acceptance/qualified-inputs').glob('*/preparation.json'))
+    else:
+        retained=list((env['config'].data_root/'backups/local-upgrades').glob('*/inputs-*/preparation.json'))
+    assert len(retained) == 1
     assert json.loads(retained[0].read_bytes())==PreparationLimits(qualified_entries=1).identity()
 
 
