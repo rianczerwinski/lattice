@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from ops.source_verification import CHECKPOINT_ENV, _completed, _terminal, run_pytest, verification_binding, status
+from ops.source_verification import ACTIVE_ROOTS_ENV, CHECKPOINT_ENV, _completed, _terminal, run_pytest, verification_binding, status
 
 
 def fixture(tmp_path: Path, code: str):
@@ -25,6 +25,46 @@ def environment(monkeypatch):
     # Child tests run ordinary pytest, with this source plugin on its import path.
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[1]))
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+
+@pytest.mark.parametrize('alias', [False, True])
+def test_same_checkout_reentry_is_rejected_before_any_process_or_cache(tmp_path, monkeypatch, alias):
+    root = fixture(tmp_path, 'def test_unused(): pass\n')
+    ancestor = root
+    if alias:
+        ancestor = tmp_path / 'source-alias'
+        ancestor.symlink_to(root, target_is_directory=True)
+    monkeypatch.setenv(ACTIVE_ROOTS_ENV, json.dumps([str(ancestor)]))
+    monkeypatch.setattr(subprocess, 'run', lambda *args, **kw: pytest.fail('recursive child launched'))
+    with pytest.raises(RuntimeError, match='recursive source verification'):
+        run_pytest(root, Path(sys.executable), {'different_binding': True})
+    assert not (root / '.pytest_cache').exists()
+
+
+@pytest.mark.parametrize('ancestry', ['not JSON', '{}', '[1]', '["relative"]'])
+def test_invalid_ancestry_refuses_before_process_admission(tmp_path, monkeypatch, ancestry):
+    monkeypatch.setenv(ACTIVE_ROOTS_ENV, ancestry)
+    monkeypatch.setattr(subprocess, 'run', lambda *args, **kw: pytest.fail('invalid ancestry launched a child'))
+    with pytest.raises(RuntimeError, match='invalid source verification ancestry'):
+        run_pytest(tmp_path, Path(sys.executable), {})
+
+
+def test_native_child_cannot_reenter_its_checkout_with_a_new_binding(tmp_path, monkeypatch):
+    environment(monkeypatch)
+    root = fixture(tmp_path, '''from pathlib import Path
+import sys,pytest
+from ops.source_verification import run_pytest
+def test_nested():
+    marker = Path("dispatches")
+    with marker.open("a") as stream: stream.write("once\\n")
+    assert marker.read_text().splitlines() == ["once"], "recursive child reached a second test dispatch"
+    with pytest.raises(RuntimeError, match="recursive source verification"):
+        run_pytest(Path.cwd(), Path(sys.executable), {"fixture":"nested-with-another-binding"})
+''')
+    # Different fixture roots remain valid children of the outer source suite.
+    home = run_pytest(root, Path(sys.executable), {'fixture': 'native-recursion-boundary'})
+    assert (root / 'dispatches').read_text() == 'once\n'
+    assert json.loads((home / 'summary.json').read_bytes())['completed'] == 1
 
 
 def test_completed_tests_are_reused_but_failed_tests_are_retried(tmp_path, monkeypatch):

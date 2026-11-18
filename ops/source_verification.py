@@ -30,6 +30,7 @@ else:
     SUBTEST_REPORT_TYPES = (SubtestReport,)
 
 CHECKPOINT_ENV = "LATTICE_SOURCE_CHECKPOINT"
+ACTIVE_ROOTS_ENV = "LATTICE_SOURCE_CHECK_ROOTS"
 
 
 def _json(value: object) -> bytes:
@@ -66,6 +67,16 @@ def verification_binding(root: Path, release_inputs: tuple[str, ...]) -> dict:
 
 
 def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str, ...] = ()) -> Path:
+    try:
+        ancestors = json.loads(os.environ.get(ACTIVE_ROOTS_ENV, '[]'))
+    except (ValueError, RecursionError) as error:
+        raise RuntimeError('invalid source verification ancestry') from error
+    if not isinstance(ancestors, list) or any(not isinstance(path, str) or not Path(path).is_absolute() for path in ancestors):
+        raise RuntimeError('invalid source verification ancestry')
+    ancestors = [str(Path(path).resolve()) for path in ancestors]
+    checkout = str(root.resolve())
+    if checkout in ancestors:
+        raise RuntimeError('recursive source verification of the same checkout refused; stub the source-check helper in orchestration tests')
     binding = dict(binding, pytest_arguments=list(arguments))
     identity = hashlib.sha256(_json(binding)).hexdigest()
     home = root / ".pytest_cache" / "lattice-source" / identity
@@ -78,6 +89,7 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
         _atomic(binding_path, binding)
     environment = dict(os.environ, **{
         CHECKPOINT_ENV: str(home),
+        ACTIVE_ROOTS_ENV: json.dumps([*ancestors, checkout]),
         "PYTHONPYCACHEPREFIX": str(home / "bytecode"),
     })
     # Pytest rotates its shared default temporary root. Give every attempt a

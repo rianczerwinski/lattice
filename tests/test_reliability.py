@@ -1023,17 +1023,22 @@ def test_installer_reexecs_before_application_imports(monkeypatch, tmp_path) -> 
 
 @pytest.mark.regression
 def test_installer_verification_includes_static_cockpit_diagnostics(monkeypatch) -> None:
+    from ops import source_verification
     monkeypatch.setattr(deployment, "source_python", lambda: Path(__import__("sys").executable))
     monkeypatch.setattr(deployment, "git_revision", lambda _root: "fixture-revision")
     calls = []
+    source_checks = []
+    monkeypatch.setattr(source_verification, 'run_pytest', lambda *args: source_checks.append(args))
 
     def fake_run(arguments, *, cwd=deployment.SOURCE_ROOT, env=None, capture=False):
         calls.append((arguments, cwd, env, capture))
         return argparse.Namespace(stdout=b"", stderr=b"", returncode=0)
 
     monkeypatch.setattr(deployment, "run", fake_run)
-    deployment.verify_source()
+    assert deployment.verify_source() == 'fixture-revision'
 
+    assert len(source_checks) == 1
+    assert source_checks[0][:2] == (deployment.SOURCE_ROOT, Path(__import__('sys').executable))
     assert (["npm", "run", "check"], deployment.SOURCE_ROOT / "web", None, False) in calls
 
 
