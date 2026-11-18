@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..process import run_bounded, terminate_process_group
 
@@ -33,11 +33,30 @@ SYSTEM_PROMPT = (
     "Use only the supplied task and declared web tools. Local files, commands, MCP, subagents, memory, "
     "plans, and ambient workspace context are unavailable. Return only the native structured output requested."
 )
-_ATTESTED: dict[tuple[str, str, str, bool], tuple[str, str]] = {}
+NATIVE_RULES = (
+    "Use only the supplied task and declared web tools. Local files, commands, MCP, subagents, memory, "
+    "plans, and ambient workspace context are unavailable. Answer in ordinary text or Markdown."
+)
+_ATTESTED: dict[tuple[str | bool, ...], tuple[str, str]] = {}
 
 
 class GrokBoundaryError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, kind: str = 'malformed_output'):
+        super().__init__(message)
+        self.kind = kind
+
+
+def _attestation_key(binary, model, effort, allow_web, native_text):
+    key = (binary, model, effort, allow_web)
+    return (*key, 'native-text') if native_text else key
+
+
+def _tool_controls(allow_web):
+    allowed = [value for tool in (("WebSearch", "WebFetch") if allow_web else ()) for value in ("--allow", tool)]
+    denied_permissions = PERMISSION_DENIES if allow_web else (*PERMISSION_DENIES, "WebSearch", "WebFetch")
+    denied = [value for tool in denied_permissions for value in ("--deny", tool)]
+    return [*allowed, *denied, "--tools", ",".join(_tools(allow_web)),
+        "--disallowed-tools", ",".join(_disallowed(allow_web))]
 
 
 def _version_tuple(text: str) -> tuple[int, int, int]:
@@ -139,18 +158,21 @@ def _disallowed(allow_web: bool) -> tuple[str, ...]:
     return DISALLOWED_TOOLS if allow_web else tuple(dict.fromkeys((*DISALLOWED_TOOLS, *WEB_TOOLS)))
 
 
-def _agent_profile(allow_web: bool) -> str:
+def _agent_profile(allow_web: bool, *, native_text: bool = False) -> str:
     tools = "".join(f"  - {tool}\n" for tool in _tools(allow_web))
     denied = "".join(f"  - {tool}\n" for tool in _disallowed(allow_web))
+    tool_field = 'tools: []\n' if native_text and not tools else 'tools:\n' + tools
+    mode = 'extend' if native_text else 'full'
+    rules = NATIVE_RULES if native_text else SYSTEM_PROMPT
     return (
-        "---\nname: lattice-execution\ndescription: Isolated subscription execution.\npromptMode: full\ntools:\n"
-        f"{tools}disallowedTools:\n{denied}permissionMode: dontAsk\nagentsMd: false\ndiscoverSkills: false\n"
+        f"---\nname: lattice-execution\ndescription: Isolated subscription execution.\npromptMode: {mode}\n{tool_field}"
+        f"disallowedTools:\n{denied}permissionMode: dontAsk\nagentsMd: false\ndiscoverSkills: false\n"
         "inheritSkills: false\ninjectDefaultTools: true\nmcpInheritance: none\n---\n"
-        f"{SYSTEM_PROMPT}\n"
+        f"{rules}\n"
     )
 
 
-def _isolated_state(root: Path, *, allow_web: bool) -> tuple[Path, Path, dict[str, str]]:
+def _isolated_state(root: Path, *, allow_web: bool, native_text: bool = False) -> tuple[Path, Path, dict[str, str]]:
     auth_source = _validated_auth_source()
     home = root / "home"
     grok_home = root / "grok-home"
@@ -163,8 +185,8 @@ def _isolated_state(root: Path, *, allow_web: bool) -> tuple[Path, Path, dict[st
         # requires write access to its parent. The durable credential remains the
         # sole admitted path outside the disposable execution root.
         grok_home / "sandbox.toml": f'[profiles.{SANDBOX_PROFILE}]\nextends = "strict"\nread_write = [{json.dumps(str(auth_source.parent))}]\n'.encode("utf-8"),
-        grok_home / "lattice-agent.md": _agent_profile(allow_web).encode("utf-8"),
     }
+    files[grok_home / 'lattice-agent.md'] = _agent_profile(allow_web, native_text=native_text).encode('utf-8')
     for path, content in files.items():
         descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
@@ -237,8 +259,15 @@ def _receive(proc: subprocess.Popen[str], deadline: float) -> dict[str, Any]:
     return value
 
 
-def _runtime_probe(binary: str, *, model: str, effort: str, grok_home: Path, workspace: Path, environment: dict[str, str], allow_web: bool, timeout: float) -> None:
-    command = [binary, "--no-auto-update", "--cwd", str(workspace), "--sandbox", SANDBOX_PROFILE, "--permission-mode", "dontAsk", "--no-subagents", "--no-plan", "agent", "--model", model, "--reasoning-effort", effort, "--agent-profile", str(grok_home / "lattice-agent.md"), "stdio"]
+def _runtime_probe(binary: str, *, model: str, effort: str, grok_home: Path, workspace: Path, environment: dict[str, str], allow_web: bool, timeout: float, native_text: bool = False, observe: Callable[[dict], None] | None = None) -> None:
+    command = [binary, "--no-auto-update", "--cwd", str(workspace), "--sandbox", SANDBOX_PROFILE,
+        "--permission-mode", "dontAsk", "--no-subagents", "--no-plan"]
+    command += ['agent', '--model', model, '--reasoning-effort', effort]
+    command += ['--agent-profile', str(grok_home / 'lattice-agent.md')]
+    command.append('stdio')
+    if observe:
+        observe({'stage': 'runtime-command', 'command': command,
+            'agent_profile': (grok_home / 'lattice-agent.md').read_text(encoding='utf-8')})
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=workspace, env=environment, start_new_session=True, bufsize=1)
     deadline = time.monotonic() + timeout
     tools_seen = False
@@ -250,6 +279,9 @@ def _runtime_probe(binary: str, *, model: str, effort: str, grok_home: Path, wor
             if message.get("id") != 1:
                 continue
             metadata = message.get("result", {}).get("_meta") if isinstance(message.get("result"), dict) else None
+            if observe and isinstance(metadata, dict):
+                observe({'stage': 'initialized', 'authentication_method': metadata.get('defaultAuthMethodId'),
+                    'mcp_servers': metadata.get('mcpServers'), 'models': metadata.get('modelState')})
             if not isinstance(metadata, dict) or metadata.get("defaultAuthMethodId") != "cached_token" or metadata.get("mcpServers") != []:
                 raise GrokBoundaryError("Grok runtime did not select isolated subscription authentication")
             if effort not in _model_efforts(metadata.get("modelState"), model):
@@ -262,11 +294,15 @@ def _runtime_probe(binary: str, *, model: str, effort: str, grok_home: Path, wor
                 update = message["params"].get("update")
                 if isinstance(update, dict) and update.get("sessionUpdate") == "available_commands_update":
                     names = update.get("_meta", {}).get("tools") if isinstance(update.get("_meta"), dict) else None
+                    if observe:
+                        observe({'stage': 'effective-tools', 'tools': names})
                     if not isinstance(names, list) or set(names) != set(_tools(allow_web)):
                         raise GrokBoundaryError("Grok effective tools differ from the declared route")
                     tools_seen = True
             if message.get("id") == 2:
                 result = message.get("result")
+                if observe and isinstance(result, dict):
+                    observe({'stage': 'session-created', 'models': result.get('models')})
                 if not isinstance(result, dict) or effort not in _model_efforts(result.get("models"), model):
                     raise GrokBoundaryError("Grok session did not apply the requested model and effort")
                 session_seen = True
@@ -277,46 +313,63 @@ def _runtime_probe(binary: str, *, model: str, effort: str, grok_home: Path, wor
                 stream.close()
 
 
-def capability_probe(binary: str, *, model: str, effort: str, allow_web: bool, timeout: float = 30) -> tuple[bool, str]:
-    key = (binary, model, effort, allow_web)
+def capability_probe(binary: str, *, model: str, effort: str, allow_web: bool, timeout: float = 30, native_text: bool = False, observe: Callable[[dict], None] | None = None) -> tuple[bool, str]:
+    key = _attestation_key(binary, model, effort, allow_web, native_text)
     try:
         identity_before = _binary_identity(binary)
+        if observe:
+            observe({'stage': 'binary-bound', 'identity': identity_before,
+                'native_text': native_text, 'allow_web': allow_web})
         if _ATTESTED.get(key) == identity_before:
             return True, "qualified Grok subscription boundary is attested for this executable"
         version = run_bounded([binary, "--no-auto-update", "--version"], timeout=10)
         if version.returncode != 0 or _version_tuple(version.stdout + "\n" + version.stderr) < MINIMUM_VERSION:
             raise GrokBoundaryError("Grok CLI is too old for the qualified isolation contract")
-        help_result = run_bounded([binary, "--help"], timeout=10)
+        help_result = run_bounded([binary, "--no-auto-update", "--help"], timeout=10)
         required = {"--allow", "--deny", "--disallowed-tools", "--json-schema", "--max-turns", "--model", "--no-plan", "--no-subagents", "--output-format", "--permission-mode", "--reasoning-effort", "--sandbox", "--system-prompt-override", "--tools", "--verbatim"}
+        if native_text:
+            required = (required - {'--json-schema', '--system-prompt-override'}) | {'--agent', '--prompt-file'}
         if help_result.returncode != 0 or not required.issubset(set(re.findall(r"--[a-z-]+", help_result.stdout + help_result.stderr))):
             raise GrokBoundaryError("Grok CLI lacks required isolation controls")
         with tempfile.TemporaryDirectory(prefix="lattice-grok-preflight-") as temp:
             root = Path(temp)
-            grok_home, workspace, environment = _isolated_state(root, allow_web=allow_web)
+            grok_home, workspace, environment = _isolated_state(root, allow_web=allow_web, native_text=native_text)
             inspect = run_bounded([binary, "--no-auto-update", "inspect", "--json"], timeout=10, cwd=workspace, env=environment)
             if inspect.returncode != 0:
                 raise GrokBoundaryError("Grok isolated-environment inspection failed")
             _validated_inspect(json.loads(inspect.stdout), grok_home)
-            _runtime_probe(binary, model=model, effort=effort, grok_home=grok_home, workspace=workspace, environment=environment, allow_web=allow_web, timeout=timeout)
+            _runtime_probe(binary, model=model, effort=effort, grok_home=grok_home, workspace=workspace, environment=environment, allow_web=allow_web, timeout=timeout, native_text=native_text, observe=observe)
         identity_after = _binary_identity(binary)
         if identity_after != identity_before:
             raise GrokBoundaryError("Grok CLI changed during qualification")
         _ATTESTED[key] = identity_after
+        if observe:
+            observe({'stage': 'qualified', 'identity': identity_after, 'native_text': native_text})
         return True, "qualified Grok subscription and isolation controls are present"
     except (GrokBoundaryError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
         return False, str(error)
 
 
-def prepare(*, binary: str, root: Path, model: str, effort: str, prompt: str, schema: dict[str, Any], allow_web: bool) -> tuple[list[str], str | None, Path, dict[str, str], dict[str, Path]]:
+def prepare(*, binary: str, root: Path, model: str, effort: str, prompt: str, schema: dict[str, Any], allow_web: bool, native_text: bool = False) -> tuple[list[str], str | None, Path, dict[str, str], dict[str, Path]]:
     identity = _binary_identity(binary)
-    if _ATTESTED.get((binary, model, effort, allow_web)) != identity:
+    if _ATTESTED.get(_attestation_key(binary, model, effort, allow_web, native_text)) != identity:
         raise GrokBoundaryError("Grok executable has not passed the matching qualification probe")
-    grok_home, workspace, environment = _isolated_state(root, allow_web=allow_web)
+    grok_home, workspace, environment = _isolated_state(root, allow_web=allow_web, native_text=native_text)
     profile = grok_home / "lattice-agent.md"
-    allowed = [value for tool in (("WebSearch", "WebFetch") if allow_web else ()) for value in ("--allow", tool)]
-    denied_permissions = PERMISSION_DENIES if allow_web else (*PERMISSION_DENIES, "WebSearch", "WebFetch")
-    denied = [value for tool in denied_permissions for value in ("--deny", tool)]
-    command = [binary, "--no-auto-update", "--cwd", str(workspace), "--model", model, "--agent", str(profile), "--reasoning-effort", effort, "--sandbox", SANDBOX_PROFILE, "--permission-mode", "dontAsk", *allowed, *denied, "--tools", ",".join(_tools(allow_web)), "--disallowed-tools", ",".join(_disallowed(allow_web)), "--no-subagents", "--no-plan", "--max-turns", "80", "--json-schema", json.dumps(schema, ensure_ascii=False, sort_keys=True), "--output-format", "json", "--system-prompt-override", SYSTEM_PROMPT, "--verbatim", "--session-id", str(uuid.uuid4()), "-p", prompt]
+    command = [binary, "--no-auto-update", "--cwd", str(workspace), "--model", model]
+    command += ['--agent', str(profile)]
+    command += ["--reasoning-effort", effort, "--sandbox", SANDBOX_PROFILE, "--permission-mode", "dontAsk",
+        *_tool_controls(allow_web), "--no-subagents", "--no-plan", "--max-turns", "80"]
+    if not native_text:
+        command += ['--json-schema', json.dumps(schema, ensure_ascii=False, sort_keys=True),
+            '--system-prompt-override', SYSTEM_PROMPT]
+    command += ['--output-format', 'json', '--verbatim', '--session-id', str(uuid.uuid4())]
+    if native_text:
+        prompt_path = root / 'native-prompt.txt'
+        prompt_path.write_text(prompt, encoding='utf-8')
+        command += ['--prompt-file', str(prompt_path)]
+    else:
+        command += ['-p', prompt]
     return command, None, workspace, environment, {}
 
 
@@ -332,3 +385,34 @@ def parse_output(text: str) -> Any:
     if "structuredOutput" not in envelope:
         raise GrokBoundaryError("Grok JSON envelope has no native structured output")
     return envelope["structuredOutput"]
+
+
+def parse_native_text(text: str, *, expected_session_id: str) -> str:
+    """Read completed native prose, without interpreting JSON-looking content."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate native JSON key: ' + key)
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise ValueError('nonfinite native JSON constant: ' + value)
+
+    try:
+        envelope = json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (ValueError, RecursionError) as error:
+        raise GrokBoundaryError('Grok returned no complete native JSON envelope') from error
+    if not isinstance(envelope, dict) or envelope.get('sessionId') != expected_session_id:
+        raise GrokBoundaryError('Grok native answer does not match its admitted session')
+    if envelope.get('stopReason') in ('max_tokens', 'max_output_tokens'):
+        raise GrokBoundaryError('Grok native generation exhausted its output allowance', kind='output_limit')
+    if envelope.get('stopReason') != 'end_turn':
+        raise GrokBoundaryError('Grok native answer has no completed end_turn')
+    if envelope.get('structuredOutputError') or envelope.get('error') or envelope.get('is_error'):
+        raise GrokBoundaryError('Grok native terminal reports an execution error')
+    answer = envelope.get('text')
+    if not isinstance(answer, str) or not answer.strip():
+        raise GrokBoundaryError('Grok native terminal has no answer text')
+    return answer

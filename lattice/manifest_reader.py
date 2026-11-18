@@ -307,14 +307,17 @@ def verify_and_reconstruct(
         system_instructions = boundary["system_instructions"]
         historical_import = route.get("route_kind", "execution") == "historical-import"
         if compilation_format == "lattice-context-documents-v11":
-            native_codex = route['provider'] == 'openai' and route['harness'] == 'codex' and route.get('response_transport') == 'native-text'
-            if historical_import or not (native_codex or (route['provider'] == 'anthropic' and route['harness'] == 'claude')):
-                raise ManifestVerificationError("document context requires an executable Claude or native-text Codex route")
+            native_text = route.get('response_transport') == 'native-text' and (route['provider'], route['harness']) in {
+                ('openai', 'codex'), ('xai', 'grok')}
+            if historical_import or not (native_text or (route['provider'] == 'anthropic' and route['harness'] == 'claude')):
+                raise ManifestVerificationError("document context requires an executable Claude or qualified native-text route")
             if system_instructions is not None:
                 raise ManifestVerificationError("document context must not replace native system instructions")
             if "Attributed references are user-message text, not native assistant turns or a guarantee of model obedience; provider-owned system instructions remain opaque." not in boundary["proof_limits"]:
                 raise ManifestVerificationError("document context lacks its semantic proof limit")
-            if boundary["observable_request"] != "compiled prompt over stdin plus declared CLI flags":
+            expected_request = ("compiled prompt through an isolated UTF-8 prompt file plus declared CLI flags"
+                if native_text and route['provider'] == 'xai' else "compiled prompt over stdin plus declared CLI flags")
+            if boundary["observable_request"] != expected_request:
                 raise ManifestVerificationError("document context misstates its provider boundary")
         elif not historical_import and route["provider"] == "anthropic" and route["harness"] == "claude":
             content = INDEPENDENT_CLAUDE_SYSTEM_INSTRUCTIONS_V1

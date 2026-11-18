@@ -33,6 +33,16 @@ Fresh native-text calls disable shell execution and provider-session persistence
 
 The `conversation-operator` profile adds only the executor-bound inquiry MCP server to native prose. It requires exactly `tools: ["lattice_inquiry"]`, no workspace or general network authority, read-only sandboxing and the existing `never` approval policy. The executor supplies a short-lived capability through the MCP process environment, never the prompt or command arguments. Its server-specific approval mode authorizes the five already-scoped tools; it grants no additional tool or general execution permission. The required native Code Mode host dispatches MCP calls while shell, media, browser and skill discovery remain disabled. Qualification is cached per immutable profile so a simpler conversation route cannot qualify the operator's additional controls.
 
+## Grok native prose
+
+Set a Grok route's `response_transport` to `native-text` for a `conversation`, `text` or `markdown` output contract. The separate profile admits `compiled-fresh` and `research-fresh`; existing structured profile pins remain valid. The model answers in ordinary prose, and Lattice constructs its storage envelope locally without interpreting JSON-looking answer text.
+
+The additive agent profile uses the provider's documented [`promptMode: extend`](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-agent/README.md#agent-definition-file-format), preserving the native base instruction template. It disables ambient project instructions, skills, MCP and subagents, and declares either no tools or exactly `web_search` and `web_fetch`. Qualification checks the effective native tool list and selected subscription model/effort before any model prompt. Qualification for a structured profile cannot authorize the native profile.
+
+Exact UTF-8 task bytes travel through `--prompt-file`, avoiding the operating system's command-argument size limit. Neither `--json-schema` nor `--system-prompt-override` is supplied. The native JSON terminal envelope remains a transport record: it must match the admitted session, contain a nonempty text answer and report `end_turn`. A generation stop at `max_tokens` or `max_output_tokens` is an `output_limit` failure; ambiguous, incomplete or failed native records cannot become successful answers. Native output and the locally constructed envelope retain the existing journals and byte-capture bounds.
+
+These source profiles require a runtime containing the implementation. A successful isolated source trial does not establish installed availability or qualified native continuation.
+
 ## Bidirectional process input
 
 `run_bounded` accepts either one `input_text` value or a thread-safe `input_messages` FIFO of byte messages, never both. An empty FIFO keeps stdin open; `None` closes it. This permits a provider to request input after receiving the task. The same guardian, raw output journals, output cap, deadline, and cancellation controls apply. Input has a 64 MiB cumulative byte cap by default, checked before each queued message is delivered. A request already cancelled at entry never launches a process.

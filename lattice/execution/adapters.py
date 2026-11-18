@@ -313,8 +313,13 @@ EXECUTION_PROFILES = {"compiled-fresh", "research-fresh", "workspace-agent", "na
 
 def native_text_profile(base: ProviderProfile) -> ProviderProfile:
     """An explicit transport variant; existing structured profile pins stay valid."""
+    if base.provider_code == 'xai':
+        return replace(base, response_mode='native_json_text',
+            qualified_profiles=('compiled-fresh', 'research-fresh'),
+            isolation=(*base.isolation, 'native-base-template-with-extended-profile'),
+            capability_compiler='grok-native-text/1', parser_revision='grok-native-terminal/1')
     if base.provider_code != 'openai':
-        raise SubscriptionRouteUnavailable('native-text currently requires the official Codex route')
+        raise SubscriptionRouteUnavailable('native-text requires a qualified Codex or Grok route')
     return replace(base, response_mode='native_output_file',
         qualified_profiles=('compiled-fresh', 'research-fresh'),
         capability_compiler='codex-native-text/1',
@@ -322,6 +327,8 @@ def native_text_profile(base: ProviderProfile) -> ProviderProfile:
 
 
 def conversation_operator_profile(base: ProviderProfile) -> ProviderProfile:
+    if base.provider_code != 'openai':
+        raise SubscriptionRouteUnavailable('conversation-operator requires the official Codex route')
     native = native_text_profile(base)
     return replace(native, qualified_profiles=('conversation-operator',),
         isolation=tuple(x for x in native.isolation if x != 'mcp-disabled') + (
@@ -331,7 +338,7 @@ def conversation_operator_profile(base: ProviderProfile) -> ProviderProfile:
 
 def admitted_provider_profiles(bases=None) -> tuple[ProviderProfile, ...]:
     bases = DEFAULT_ADAPTERS if bases is None else bases
-    return (*bases, *(native_text_profile(p) for p in bases if p.provider_code == 'openai'),
+    return (*bases, *(native_text_profile(p) for p in bases if p.provider_code in ('openai', 'xai')),
         *(conversation_operator_profile(p) for p in bases if p.provider_code == 'openai'))
 
 
@@ -483,7 +490,8 @@ def installed_adapter_status(
             elif adapter.provider_code == "google":
                 compatibility, compatibility_detail = antigravity.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False)
             elif adapter.provider_code == "xai":
-                compatibility, compatibility_detail = grok.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False)
+                compatibility, compatibility_detail = grok.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False,
+                    native_text=adapter.response_mode == 'native_json_text')
             elif adapter.provider_code == "meta":
                 compatibility, compatibility_detail = muse.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False)
             if compatibility is not None:
@@ -503,7 +511,8 @@ def installed_adapter_status(
                 elif adapter.provider_code == "google":
                     compatibility, compatibility_detail = antigravity.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False)
                 elif adapter.provider_code == "xai":
-                    compatibility, compatibility_detail = grok.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False)
+                    compatibility, compatibility_detail = grok.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False,
+                        native_text=adapter.response_mode == 'native_json_text')
                 elif adapter.provider_code == "meta":
                     compatibility, compatibility_detail = muse.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False)
                 if compatibility is not None:
@@ -1259,7 +1268,7 @@ def invoke_subscription(
     if system_prompt is not None and adapter.provider_code != "anthropic":
         raise SubscriptionRouteUnavailable(f"{adapter.provider_code} official CLI has no qualified separate system-instruction channel")
     _schema_validator(schema)
-    native_text = adapter.response_mode == 'native_output_file'
+    native_text = adapter.response_mode in ('native_output_file', 'native_json_text')
     if native_text and output_mode not in {'conversation', 'text', 'markdown'}:
         raise SubscriptionRouteUnavailable('native-text requires a conversation, text or Markdown output contract')
     effective_policy = validate_execution_policy(
@@ -1332,7 +1341,7 @@ def invoke_subscription(
             observed_files.update(transcript_capture.sidecars())
         elif adapter.provider_code == "xai":
             allow_web = effective_policy["execution_profile"] == "research-fresh"
-            qualified, detail = grok.capability_probe(binary, model=adapter.model_code, effort=effort, allow_web=allow_web)
+            qualified, detail = grok.capability_probe(binary, model=adapter.model_code, effort=effort, allow_web=allow_web, native_text=native_text)
             if not qualified:
                 raise SubscriptionRouteUnavailable(detail)
             command, input_text, execution_cwd, execution_environment, observed_files = grok.prepare(
@@ -1343,6 +1352,7 @@ def invoke_subscription(
                 prompt=prompt,
                 schema=schema,
                 allow_web=allow_web,
+                native_text=native_text,
             )
         elif adapter.provider_code == "meta":
             allow_web = effective_policy["execution_profile"] == "research-fresh"
@@ -1498,7 +1508,12 @@ def invoke_subscription(
                 if validation_error is not None:
                     raise SubscriptionInvocationFailed("malformed_output", f"structured response failed its Draft 2020-12 contract: {validation_error.message[:500]}")
             elif adapter.provider_code == "xai":
-                payload = grok.parse_output(result.stdout)
+                if native_text:
+                    text = grok.parse_native_text(result.stdout,
+                        expected_session_id=command[command.index('--session-id') + 1])
+                    payload = {'response': text, 'artifacts': []} if output_mode == 'conversation' else {'content': text}
+                else:
+                    payload = grok.parse_output(result.stdout)
                 validation_error = next(_schema_validator(schema).iter_errors(payload), None)
                 if validation_error is not None:
                     raise SubscriptionInvocationFailed("malformed_output", f"structured response failed its Draft 2020-12 contract: {validation_error.message[:500]}")
@@ -1525,7 +1540,7 @@ def invoke_subscription(
                     payload = parse_structured_response(adapter, result.stdout, output_path, schema, required_tools=required_tools)
         except (SubscriptionInvocationFailed, antigravity.AntigravityBoundaryError, grok.GrokBoundaryError, muse.MuseBoundaryError) as error:
             if not isinstance(error, SubscriptionInvocationFailed):
-                error = SubscriptionInvocationFailed("malformed_output", str(error))
+                error = SubscriptionInvocationFailed(getattr(error, 'kind', 'malformed_output'), str(error))
             finish_run_journal(journal, "failed", failure_kind=error.kind)
             error.journal = journal.root
             raise error

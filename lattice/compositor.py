@@ -328,7 +328,9 @@ class ContextCompositor:
                 "compaction": None,
             },
             "provider_boundary": {
-                "observable_request": "compiled prompt over stdin plus declared CLI flags" + (" plus exact system instructions through the official file surface" if system_instructions else ""),
+                "observable_request": ("compiled prompt through an isolated UTF-8 prompt file plus declared CLI flags"
+                    if native_text and route['provider'] == 'xai' else "compiled prompt over stdin plus declared CLI flags")
+                    + (" plus exact system instructions through the official file surface" if system_instructions else ""),
                 "system_instructions": system_instructions,
                 "opaque_contexts": opaque_contexts,
                 "proof_limits": proof_limits,
