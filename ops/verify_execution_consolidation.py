@@ -256,6 +256,9 @@ def _verify_route(route: Any, profiles: dict[str, dict[str, Any]], *, label: str
             if item.get("provider_code") == provider
             and item.get("harness") == harness
             and item.get("default_model") == route.get("model")
+            and (item.get("response_mode") in {"native_output_file", "native_json_text"})
+                == (route.get("response_transport", "structured") == "native-text")
+            and route.get("execution_profile", "compiled-fresh") in item.get("qualified_profiles", [])
         ]
         if len(matching) == 1:
             return "legacy-profileless-matched"

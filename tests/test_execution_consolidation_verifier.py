@@ -155,6 +155,37 @@ def test_pre_profile_manifest_is_reported_without_rewriting_history(lattice_env)
     assert result == "legacy-profileless-matched"
 
 
+@pytest.mark.contract
+@pytest.mark.parametrize('transport,execution_profile', [
+    (None, None), ('structured', 'compiled-fresh'), ('native-text', 'compiled-fresh'),
+    ('native-text', 'research-fresh'), ('native-text', 'conversation-operator')])
+def test_profileless_resolution_respects_transport_and_execution_scope(transport, execution_profile):
+    route = dict(provider='openai', harness='codex', model='fixture-model')
+    if transport is not None:
+        route['response_transport'] = transport
+    if execution_profile is not None:
+        route['execution_profile'] = execution_profile
+    common = dict(provider_code='openai', harness='codex', default_model='fixture-model')
+    profiles = {
+        'structured': dict(common, response_mode='output_file', qualified_profiles=['compiled-fresh', 'research-fresh']),
+        'prose': dict(common, response_mode='native_output_file', qualified_profiles=['compiled-fresh', 'research-fresh']),
+        'operator': dict(common, response_mode='native_output_file', qualified_profiles=['conversation-operator'])}
+    assert verifier._verify_route(route, profiles, label='legacy fixture',
+        allow_legacy_profileless=True) == 'legacy-profileless-matched'
+
+
+@pytest.mark.regression
+def test_profileless_resolution_preserves_real_ambiguity_and_unmatched_routes():
+    route = dict(provider='xai', harness='grok', model='fixture-model')
+    common = dict(provider_code='xai', harness='grok', default_model='fixture-model',
+        response_mode='json_envelope', qualified_profiles=['compiled-fresh'])
+    profiles = {'old': dict(common, parser_revision='old'), 'new': dict(common, parser_revision='new')}
+    with pytest.raises(verifier.ConsolidationVerificationError, match='ambiguously matches'):
+        verifier._verify_route(route, profiles, label='legacy fixture', allow_legacy_profileless=True)
+    assert verifier._verify_route(dict(route, response_transport='native-text'), profiles,
+        label='legacy fixture', allow_legacy_profileless=True) == 'legacy-profileless-unmatched'
+
+
 @pytest.mark.regression
 def test_negative_control_current_manifest_cannot_drop_its_provider_profile(lattice_env) -> None:
     invocation_id = _completed_external(lattice_env)
