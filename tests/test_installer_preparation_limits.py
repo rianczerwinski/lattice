@@ -208,8 +208,8 @@ def test_actual_independent_legacy_verifier_spool_budget(setup):
     saved=snapshot(env['config'].data_root)
     with preparation_scope(PreparationLimits(spool_bytes=64*1024*1024,seconds=30)):
         install.verify_candidate_backup(target,saved)
-    with preparation_scope(PreparationLimits(spool_bytes=1,seconds=30)):
-        with pytest.raises(RuntimeError,match='budget|spool|disk'):
+    with pytest.raises(RuntimeError,match='budget|spool|disk'):
+        with preparation_scope(PreparationLimits(spool_bytes=1,seconds=30)):
             install.verify_candidate_backup(target,saved)
 
 

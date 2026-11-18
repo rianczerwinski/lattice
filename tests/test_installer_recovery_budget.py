@@ -190,6 +190,10 @@ def test_exhausted_recovery_can_resume_through_ordinary_entry_with_retained_copy
 def test_recovery_scope_is_fresh_bounded_and_restores_parent_resources(monkeypatch):
     limits = PreparationLimits(seconds=3, spool_bytes=4096)
     from contextlib import contextmanager
+    from lattice.snapshot_index import JobResources
+    # Scope ownership is the subject here. Native descriptor accounting has
+    # separate tests; pytest's anonymous capture files are not this workload.
+    monkeypatch.setattr(JobResources, 'sample', lambda job: job.retained_work_bytes)
     observed = []
     @contextmanager
     def parent():
