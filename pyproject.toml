@@ -58,3 +58,4 @@ packages = ["lattice"]
 [tool.hatch.build.targets.wheel.force-include]
 "web/dist" = "lattice/web_dist"
 "workflow_packs" = "lattice/workflow_packs"
+

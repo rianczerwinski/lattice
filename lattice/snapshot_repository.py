@@ -413,7 +413,10 @@ class Repository:
         from .allocation_retirement import _ACTIVE
         from .protected_recovery import RecoveryCoverage
         recovery = _ACTIVE.get()
-        if isinstance(recovery, RecoveryCoverage):
+        from .protected_integrity import IntegrityCoverage
+        if isinstance(recovery, IntegrityCoverage):
+            recovery.native_command(self, arguments, cwd=cwd)
+        elif isinstance(recovery, RecoveryCoverage):
             recovery.native_command(self, arguments)
         self.commands += 1
         token = uuid.uuid4().hex
@@ -451,7 +454,8 @@ class Repository:
             with stdout.open('xb') as out, stderr.open('xb') as err:
                 if payload is not None:
                     payload.created(stdout)
-                process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                launch = native.launch if native is not None and hasattr(native, 'launch') else subprocess.Popen
+                process = launch(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                            start_new_session=native is None and not getattr(self, "restore_foreground", False), pass_fds=descriptors)
                 command_error = settlement_error = None
                 try:
@@ -642,6 +646,13 @@ class Repository:
             expected[name] = {'sha256': exact_id(digest), 'byte_count': size}
         intent = {'contract_version': 'LatticeRepositoryBatch/1.0', 'repository_id': self.repository_id, 'unit': unit, 'purpose':purpose, 'files': expected}
         work = self.control / ('batch-' + unit)
+        from .allocation_retirement import _ACTIVE
+        from .protected_integrity import IntegrityCoverage
+        coverage = _ACTIVE.get()
+        if isinstance(coverage, IntegrityCoverage):
+            if purpose not in ('scrub-intent', 'scrub', 'health'):
+                raise OSError('integrity admission purpose differs')
+            before_effect((work,), 'integrity.batch')
         if node_sources is not None:
             # Catalog bytes are already bounded by this group's count/byte cap.
             # They regenerate only this exact source directory, never old files.

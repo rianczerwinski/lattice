@@ -225,8 +225,17 @@ def _adopt_execution(home, request, binding, state, repo, *, expected_digest=Non
 
 def run(config, *, lease_fds=(), adopt_invocation=None, expected_request_sha256=None):
     if config.get('writer_boundary') is not None:
-        from .backup_operator import ManagedRouteUnavailable
-        raise ManagedRouteUnavailable('protected integrity writer requires separately mediated admission before preparation')
+        from .protected_integrity import active
+        from .allocation_retirement import route_coverage
+        coverage=active(config,lease_fds)
+        with route_coverage(coverage):
+            return _run(config,lease_fds=lease_fds,adopt_invocation=adopt_invocation,
+                expected_request_sha256=expected_request_sha256,coverage=coverage)
+    return _run(config,lease_fds=lease_fds,adopt_invocation=adopt_invocation,
+        expected_request_sha256=expected_request_sha256)
+
+
+def _run(config, *, lease_fds=(), adopt_invocation=None, expected_request_sha256=None, coverage=None):
     if (adopt_invocation is None) != (expected_request_sha256 is None):
         raise ValueError('integrity adoption requires invocation and expected original request digest')
     if expected_request_sha256 is not None:
@@ -399,11 +408,15 @@ def run(config, *, lease_fds=(), adopt_invocation=None, expected_request_sha256=
             # Exact preflight retries retain the observer's inventory/cursor.
             # Corrected inputs get a fresh observation without discarding old work.
             observe(binding_sha256=binding_digest)
-            with observed_operation(config['backend']['repository'], control, lease,
-                    execution=invocation, resources=resources, min_free_bytes=limits.min_free_bytes):
-                pressure = PhasePressure(control, growth_bytes=budget['reservation_bytes'],
+            from contextlib import nullcontext
+            observation_context = nullcontext(coverage.monitor) if coverage is not None else observed_operation(config['backend']['repository'], control, lease,
+                    execution=invocation, resources=resources, min_free_bytes=limits.min_free_bytes)
+            with observation_context:
+                pressure = coverage if coverage is not None else PhasePressure(control, growth_bytes=budget['reservation_bytes'],
                     min_free_bytes=limits.min_free_bytes)
                 if not resume:
+                    if coverage is not None:
+                        coverage.begin('integrity','home',(home,),route='integrity.home')
                     home.mkdir(mode=0o700, exist_ok=True)
                     home_ready = True
                     atomic(home / 'binding.json', binding)

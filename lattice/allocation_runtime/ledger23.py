@@ -1,0 +1,734 @@
+"""Ownership-bound allocation ledger; metadata only, never payload contents.
+
+Inventory runs before writers under repository exclusion. Directory cursors
+checkpoint each bounded page. Sampling visits directory signatures, changed
+membership and explicit mutable writers; unchanged retained files are not walked.
+The native backend is append-only Restic (no prune/unlock/repair). Existing
+native objects are immutable; in-place application writers must register.
+"""
+from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import time
+import subprocess
+import uuid
+import shutil
+import fcntl
+import threading
+from functools import wraps
+
+from lattice.backup_attribution import CONTRACT, DOMAINS
+from lattice.snapshot_index import SnapshotResourceRefusal
+
+_ACTIVE = ContextVar('backup_allocation', default=None)
+
+# The sampler's descriptor probe joins this worker's group. Serialize its entire
+# lifetime with membership acceptance; this gate grants no allocation credit.
+_NATIVE_OBSERVATION_GATE = threading.RLock()
+_NATIVE_OBSERVATION_DEADLINE = ContextVar('native_observation_deadline', default=None)
+
+
+@contextmanager
+def native_observation_window(seconds):
+    deadline = time.monotonic() + seconds
+    enclosing = _NATIVE_OBSERVATION_DEADLINE.get()
+    if enclosing is not None:
+        deadline = min(deadline, enclosing)
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('native observation window expired')
+        return left
+    if not _NATIVE_OBSERVATION_GATE.acquire(timeout=remaining()):
+        raise TimeoutError('native observation serialization unavailable')
+    token = _NATIVE_OBSERVATION_DEADLINE.set(deadline)
+    try:
+        remaining()
+        yield remaining
+        remaining()
+    finally:
+        _NATIVE_OBSERVATION_DEADLINE.reset(token)
+        _NATIVE_OBSERVATION_GATE.release()
+
+
+
+def current():
+    return _ACTIVE.get()
+
+
+def allocation(info):
+    return max(info.st_size, info.st_blocks * 512)
+
+
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def birth(info):
+    return str(getattr(info, 'st_birthtime_ns', getattr(info, 'st_birthtime', 'unknown')))
+
+
+def ledger_serialized(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self.serialized():
+            return method(self, *args, **kwargs)
+    return call
+
+
+class AllocationLedger:
+    """A persistent pre-write baseline and conservative positive inode ledger.
+
+    Retired increments stay charged until this execution lineage ends. This
+    deliberately grants no deletion credits, including between retries. The
+    ledger is SQLite application state, not a payload disposal authority.
+    """
+    def __init__(self, home, *, roots, execution, lease, repository,
+                 excluded=(), freshness=6.0, max_entries=8192, check=lambda: None, volatile_roots=()):
+        self.home, self.repository = Path(home), Path(repository)
+        self.lease, self.execution, self.check = lease, execution, check
+        self.roots = {str(Path(p)): d for p, d in roots.items()}
+        if not self.roots or any(d not in DOMAINS for d in self.roots.values()):
+            raise ValueError('explicit owned roots/domains required')
+        self.volatile_roots = tuple(map(Path, volatile_roots))
+        self.excluded = tuple(str(Path(p)) for p in excluded)
+        self.freshness, self.max_entries = freshness, max_entries
+        self.native = {}
+        self.native_observer = None
+        self.resources = None
+        self.observation_path = self.home / "observation.json"
+        self.last_tick = 0.0
+        self.busy = False
+        self.last = None
+        self.pending = []
+        self.pending_anonymous = {}
+        self.lease.validate(self.repository)
+        for root in (*self.roots, *self.excluded, str(self.home)):
+            self.safe(root)
+        if any(Path(a).is_relative_to(b) or Path(b).is_relative_to(a)
+               for a in self.roots for b in self.roots if a != b):
+            raise ValueError('overlapping accounting roots')
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Each process opens its own lock description. Repository EX is shared
+        # across the supervisor/child; this gate serializes their ledger SQL.
+        self._serial = threading.RLock()
+        self._depth = 0
+        self.waiting = False
+        self.required_peer = None
+        self._gate = os.open(self.home/'ledger.lock', os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW, 0o600)
+        with self.serialized():
+            self._initialize(execution, excluded)
+
+    def _initialize(self, execution, excluded):
+        self.db = sqlite3.connect(self.home/'ledger.sqlite3')
+        self._registered = None
+        self._primary_resources = None
+        self.db.executescript('''PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+            PRAGMA fullfsync=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY;
+            CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v TEXT);
+            CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,domain TEXT,dev INTEGER,ino INTEGER,birth TEXT,base INTEGER,amount INTEGER,mutable INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY,domain TEXT,dev INTEGER,ino INTEGER,mtime INTEGER,ctime INTEGER,offset INTEGER DEFAULT 0,skipped INTEGER DEFAULT 0,scanned INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS totals(domain TEXT PRIMARY KEY,base INTEGER DEFAULT 0,growth INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS inode_bases(dev INTEGER,ino INTEGER,birth TEXT,amount INTEGER,PRIMARY KEY(dev,ino,birth));
+            CREATE TABLE IF NOT EXISTS growth(domain TEXT,dev INTEGER,ino INTEGER,birth TEXT,amount INTEGER,PRIMARY KEY(dev,ino,birth));
+            CREATE INDEX IF NOT EXISTS file_identity ON files(dev,ino,birth);
+            CREATE INDEX IF NOT EXISTS mutable_files ON files(mutable) WHERE mutable=1;
+            CREATE INDEX IF NOT EXISTS pending_dirs ON dirs(scanned,path);
+        ''')
+        config = json.dumps({'execution': execution, 'roots': self.roots,
+            'anchors': {p: list(signature(Path(p).stat())[:2]) for p in self.roots},
+            'excluded': self.excluded, 'volatile_roots': list(map(str,self.volatile_roots))}, sort_keys=True)
+        found = self.get('config')
+        if found is not None and found != config:
+            raise OSError('allocation baseline execution/root identity drift')
+        if found is None:
+            self.put('config', config)
+            self.put('phase', 'inventory')
+            for domain in DOMAINS:
+                self.db.execute('INSERT OR IGNORE INTO totals(domain) VALUES(?)',(domain,))
+            for path, domain in self.roots.items():
+                self._record(Path(path), domain, baseline=True)
+            self.db.commit()
+        for domain in DOMAINS:
+            self.db.execute('INSERT OR IGNORE INTO totals(domain) VALUES(?)',(domain,))
+        self.db.commit()
+        self.baseline = self.get('baseline')
+
+    @contextmanager
+    def serialized(self):
+        with self._serial:
+            if self._depth:
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                return
+            began = time.monotonic()
+            self.waiting = True
+            try:
+                while True:
+                    try:
+                        fcntl.flock(self._gate, fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        self.check()
+                        if time.monotonic()-began >= self.freshness:
+                            raise SnapshotResourceRefusal('allocation ledger serialization unavailable/stale')
+                        time.sleep(0.01)
+                self.waiting = False
+                self._depth = 1
+                try:
+                    yield
+                finally:
+                    self._depth = 0
+                    fcntl.flock(self._gate, fcntl.LOCK_UN)
+            finally:
+                self.waiting = False
+
+    def close(self):
+        try:
+            # Persist the already observed finite batch even after a deadline.
+            # This does not admit work or turn failed observation into success.
+            self.db.set_progress_handler(None, 0)
+            with self.serialized():
+                self._flush()
+                self.db.commit()
+        finally:
+            self.db.close()
+            os.close(self._gate)
+            if self._registered is not None:
+                self._primary_resources.unregister(self._registered)
+                self._registered = None
+
+    def bind_resources(self, resources):
+        self._primary_resources = resources
+        self.resources = resources
+        self._registered = resources.register(self.home/'ledger.sqlite3', sqlite=True)
+        self.db.execute('PRAGMA max_page_count='+str(max(1, resources.max_spool_bytes//4096)))
+        # The ledger is not a job_connect connection: poll resource constraints
+        # during its SQL without recursively entering this same connection.
+        def progress():
+            # Never reenter ledger SQL from a SQLite progress callback.
+            previous = self.busy
+            self.busy = True
+            try:
+                return resources.progress()
+            finally:
+                self.busy = previous
+        self.db.set_progress_handler(progress, 1000)
+
+    @staticmethod
+    def safe(path):
+        path = Path(path)
+        if not path.is_absolute() or path.resolve() != path:
+            raise OSError('redirected/nonabsolute allocation path: '+str(path))
+        return path
+
+    @ledger_serialized
+    def get(self, key):
+        row = self.db.execute('SELECT v FROM state WHERE k=?', (key,)).fetchone()
+        return row[0] if row else None
+
+    @ledger_serialized
+    def put(self, key, value):
+        self.db.execute('INSERT OR REPLACE INTO state VALUES(?,?)', (key, value))
+        if self._depth == 1:
+            self.db.commit()
+
+    def domain(self, path):
+        path = self.safe(path)
+        if any(path.is_relative_to(p) for p in self.excluded):
+            raise OSError('write attempted in bound read-only allocation exclusion')
+        for root, domain in self.roots.items():
+            if path.is_relative_to(root):
+                return domain
+        raise OSError('writer outside allocation ownership: '+str(path))
+
+    def _record(self, path, domain, *, baseline=False, mutable=False, info=None):
+        if info is None:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise OSError('special/redirected allocation member: '+str(path))
+        if info.st_dev != Path(next(p for p in self.roots if path.is_relative_to(p))).stat().st_dev:
+            raise OSError('allocation crossed volume')
+        amount = allocation(info)
+        if baseline and any(path.is_relative_to(p) for p in self.volatile_roots):
+            baseline = False  # Live operator logs never become retained credit.
+        row = self.db.execute('SELECT dev,ino,birth,base,mutable FROM files WHERE path=?', (str(path),)).fetchone()
+        same = row is not None and tuple(row[:3]) == (info.st_dev, info.st_ino, birth(info))
+        key = (info.st_dev, info.st_ino, birth(info))
+        if baseline:
+            self.db.execute('INSERT OR IGNORE INTO inode_bases VALUES(?,?,?,?)', (*key, amount))
+        retained = self.db.execute('SELECT amount FROM inode_bases WHERE dev=? AND ino=? AND birth=?', key).fetchone()
+        # The inode base outlives every path alias, replacement and retirement.
+        base = retained[0] if retained else row[3] if same else 0
+        self.db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?)',
+            (str(path),domain,info.st_dev,info.st_ino,birth(info),base,amount,int(mutable or (same and row[4]))))
+        if baseline and row is None:
+            self.db.execute('UPDATE totals SET base=base+? WHERE domain=?',(base,domain))
+        if not baseline:
+            previous=self.db.execute('SELECT amount FROM growth WHERE dev=? AND ino=? AND birth=?',
+                (info.st_dev,info.st_ino,birth(info))).fetchone()
+            delta=max(0,amount-base)-(previous[0] if previous else 0)
+            if delta>0:
+                self.db.execute('UPDATE totals SET growth=growth+? WHERE domain=?',(delta,domain))
+            self.db.execute('''INSERT INTO growth VALUES(?,?,?,?,?) ON CONFLICT(dev,ino,birth)
+                DO UPDATE SET amount=max(amount,excluded.amount)''',
+                (domain,info.st_dev,info.st_ino,birth(info),max(0,amount-base)))
+        if stat.S_ISDIR(info.st_mode):
+            self.db.execute('INSERT OR IGNORE INTO dirs(path,domain,dev,ino,mtime,ctime) VALUES(?,?,?,?,?,?)',
+                (str(path),domain,*signature(info)))
+
+    def _page(self, row, *, baseline, deadline):
+        """Use PayloadScratch's kernel-block/in-block directory cursor rule."""
+        name, domain, dev, ino, mtime, ctime, offset, skipped = row
+        path = self.safe(name)
+        if baseline and any(path.is_relative_to(p) for p in self.volatile_roots):
+            self.db.execute('UPDATE dirs SET scanned=1 WHERE path=?',(name,))
+            return True
+        if not baseline:
+            self._record(path,domain)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            sig = signature(os.fstat(fd))
+            if sig != (dev,ino,mtime,ctime):
+                if baseline:
+                    raise OSError('pre-write baseline directory changed')
+                offset = skipped = 0
+            os.lseek(fd, offset, os.SEEK_SET)
+            block = end = offset
+            used = count = 0
+            replay = skipped
+            complete = True
+            with os.scandir(fd) as entries:
+                for child in entries:
+                    observed = os.lseek(fd, 0, os.SEEK_CUR)
+                    if observed != end:
+                        block,end,used = end,observed,0
+                    used += 1
+                    if replay:
+                        replay -= 1
+                        continue
+                    self.check()
+                    target = path/child.name
+                    if not any(target.is_relative_to(p) for p in self.excluded):
+                        self._record(target,domain,baseline=baseline)
+                    count += 1
+                    if count >= self.max_entries or time.monotonic() >= deadline:
+                        complete = False
+                        break
+            if signature(os.fstat(fd)) != sig:
+                # No partial membership can authorize a complete observation.
+                if baseline:
+                    raise OSError('pre-write baseline changed during inventory')
+                self.db.execute('UPDATE dirs SET offset=0,skipped=0,scanned=0 WHERE path=?',(name,))
+                return False
+            self.db.execute('UPDATE dirs SET dev=?,ino=?,mtime=?,ctime=?,offset=?,skipped=?,scanned=? WHERE path=?',
+                (*sig,0 if complete else block,0 if complete else used,int(complete),name))
+            return complete
+        finally:
+            os.close(fd)
+
+    @ledger_serialized
+    def startup_check(self, growth_bytes=None):
+        # No application writer is enabled yet. Charge new inventory/control
+        # allocations while the retained repository baseline is still paging.
+        began = time.monotonic()
+        def bounded():
+            self.check()
+            if time.monotonic()-began >= self.freshness:
+                raise SnapshotResourceRefusal('startup allocation accounting stale')
+        for path in self.volatile_roots:
+            self._tree_writers(path,bounded)
+        own = max(int(self.get('control_highwater') or 0),
+            sum(allocation(p.stat()) for p in self.home.iterdir() if p.is_file()))
+        self.put('control_highwater',str(own))
+        growth = own + sum(n for (n,) in self.db.execute('SELECT growth FROM totals'))
+        self.db.commit()
+        if growth_bytes is not None and growth > growth_bytes:
+            raise SnapshotResourceRefusal('startup owned allocation growth budget exceeded')
+        return growth
+
+    @ledger_serialized
+    def inventory_step(self, seconds=0.25):
+        self.lease.validate(self.repository)
+        if self.get('phase') == 'sealed':
+            return True
+        deadline = time.monotonic()+seconds
+        while time.monotonic() < deadline:
+            row = self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE scanned=0 LIMIT 1').fetchone()
+            if row is None:
+                # Hash in independently checkpointed bounded pages. A parent
+                # loss cannot force a complete million-row digest replay.
+                cursor=self.get('hash_cursor') or ''
+                chain=self.get('hash_chain') or hashlib.sha256(self.get('config').encode()).hexdigest()
+                rows=self.db.execute('SELECT path,domain,dev,ino,birth,base FROM files WHERE path>? ORDER BY path LIMIT 256',(cursor,)).fetchall()
+                for item in rows:
+                    self.check()
+                    chain=hashlib.sha256(bytes.fromhex(chain)+json.dumps(item,separators=(',',':')).encode()+b'\n').hexdigest()
+                    cursor=item[0]
+                self.put('hash_cursor',cursor);self.put('hash_chain',chain)
+                self.db.commit()
+                if rows:
+                    continue
+                # Recheck all enumerated directory fences before enabling any
+                # writer. The operation lease is held across every page.
+                for name,dev,ino,mtime,ctime in self.db.execute('SELECT path,dev,ino,mtime,ctime FROM dirs'):
+                    self.check()
+                    if any(Path(name).is_relative_to(p) for p in self.volatile_roots):
+                        continue
+                    if signature(self.safe(name).stat()) != (dev,ino,mtime,ctime):
+                        raise OSError('pre-write baseline fence changed; preserve incomplete inventory')
+                self.baseline=chain
+                self.put('baseline',self.baseline);self.put('phase','sealed')
+                self.db.commit()
+                return True
+            self._page(row,baseline=True,deadline=deadline)
+            self.db.commit()
+        return False
+
+    def _queue(self, event):
+        # At most one finite writer batch is uncheckpointed. Time-based ticks
+        # and final samples persist it; a killed process can lose this batch.
+        self.pending.append(event)
+        self.tick(force=len(self.pending)+len(self.pending_anonymous) >= 256)
+
+    @ledger_serialized
+    def watch(self, path, *, tree=False):
+        if self.get('phase') != 'sealed':
+            raise OSError('writes forbidden before synchronized allocation baseline')
+        path = Path(path)
+        domain = self.domain(path)
+        info = path.lstat() if path.exists() else None
+        self._queue(('watch', path, domain, info, tree))
+
+    @ledger_serialized
+    def settle(self, path):
+        path = Path(path)
+        domain = self.domain(path)
+        began = time.monotonic()
+        stack = [path]
+        while stack:
+            self.check()
+            if time.monotonic()-began >= self.freshness:
+                raise SnapshotResourceRefusal('local allocation settlement stale')
+            member = stack.pop()
+            try:
+                info = member.lstat()
+            except FileNotFoundError:
+                continue
+            self._queue(('record', member, domain, info, False))
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(member) as entries:
+                    stack.extend(Path(entry.path) for entry in entries)
+        self._queue(('settle', path, domain, None, False))
+
+    @ledger_serialized
+    def replace(self, path):
+        path = Path(path)
+        self._queue(('replace', path, self.domain(path), None, False))
+
+    def record_anonymous(self, allocations):
+        # Resource polling also runs while waiting for another process's ledger
+        # lock. Buffer identities without SQL or reacquiring that file lock;
+        # the next acquired sample/close persists their positive high waters.
+        with self._serial:
+            for identity, amount in allocations.items():
+                self.pending_anonymous[identity] = max(amount,self.pending_anonymous.get(identity,0))
+            if not self.busy and not self.waiting:
+                self.tick(force=len(self.pending)+len(self.pending_anonymous) >= 256)
+
+    def _flush(self):
+        events, self.pending = self.pending, []
+        anonymous, self.pending_anonymous = self.pending_anonymous, {}
+        try:
+            for event in [*events, *(('anonymous', key, amount) for key,amount in anonymous.items())]:
+                action = event[0]
+                if action == 'anonymous':
+                    _, identity, amount = event
+                    dev, ino, born = identity
+                    old = self.db.execute('SELECT domain,amount FROM growth WHERE dev=? AND ino=? AND birth=?', identity).fetchone()
+                    named = self.db.execute('SELECT domain,base FROM files WHERE dev=? AND ino=? AND birth=? LIMIT 1', identity).fetchone()
+                    domain = old[0] if old else named[0] if named else 'metadata'
+                    increment = max(0, amount-(named[1] if named else 0))
+                    delta = max(0, increment-(old[1] if old else 0))
+                    self.db.execute('UPDATE totals SET growth=growth+? WHERE domain=?', (delta,domain))
+                    self.db.execute("""INSERT INTO growth VALUES(?,?,?,?,?) ON CONFLICT(dev,ino,birth)
+                        DO UPDATE SET amount=max(amount,excluded.amount)""", (domain,dev,ino,born,increment))
+                    continue
+                action, path, domain, info, tree = event
+                prefix = str(path)
+                if action == 'replace':
+                    self.db.execute('DELETE FROM files WHERE path=?',(prefix,))
+                elif action == 'settle':
+                    self.db.execute('UPDATE files SET mutable=0 WHERE path=? OR (path>=? AND path<?)', (prefix,prefix+'/',prefix+'0'))
+                    self.db.execute('DELETE FROM state WHERE k=?',('watch:'+prefix,))
+                else:
+                    if info is not None:
+                        self._record(path,domain,mutable=action == 'watch' and not tree,info=info)
+                    if action == 'watch':
+                        self.db.execute('INSERT OR IGNORE INTO state VALUES(?,?)', ('watch:'+prefix,json.dumps({'domain':domain,'tree':tree})))
+        except BaseException:
+            self.pending = events + self.pending
+            for identity,amount in anonymous.items():
+                self.pending_anonymous[identity] = max(amount,self.pending_anonymous.get(identity,0))
+            raise
+
+    @contextmanager
+    def activate(self):
+        token = _ACTIVE.set(self)
+        try:
+            yield self
+        finally:
+            _ACTIVE.reset(token)
+
+    @ledger_serialized
+    def sample(self, native_observer=None, resources=None):
+        if self.busy:
+            raise OSError('recursive allocation observation')
+        self.busy = True
+        began = time.monotonic()
+        try:
+            self.lease.validate(self.repository)
+            if self.get('phase') != 'sealed':
+                raise OSError('allocation baseline incomplete')
+            self._flush()
+            def budget():
+                self.check()
+                if time.monotonic()-began >= self.freshness:
+                    raise SnapshotResourceRefusal('allocation inventory stale/incomplete')
+            config=json.loads(self.get('config'))
+            for root,anchor in config['anchors'].items():
+                info=self.safe(root).stat()
+                if [info.st_dev,info.st_ino] != anchor:
+                    raise OSError('allocation ownership root replaced')
+            for key, raw in self.db.execute("SELECT k,v FROM state WHERE k LIKE 'watch:%'").fetchall():
+                path=Path(key[6:]); item=json.loads(raw)
+                self._record(path,item['domain'],mutable=not item['tree'])
+                if item['tree'] and path.exists() and (path in getattr(self, "control_trees", ()) or any(path == Path(json.loads(raw)['home']) for (raw,) in self.db.execute("SELECT v FROM state WHERE k LIKE 'native:%'"))):
+                    self._tree_writers(path,budget)
+            # Stat directory signatures, never all retained file members.
+            for name,dev,ino,mtime,ctime in self.db.execute('SELECT path,dev,ino,mtime,ctime FROM dirs'):
+                budget()
+                try:
+                    info=Path(name).lstat()
+                except FileNotFoundError:
+                    continue  # Qualified disposal grants no credit.
+                if not stat.S_ISDIR(info.st_mode) or (info.st_dev,info.st_ino)!=(dev,ino):
+                    raise OSError('allocation directory replaced')
+                if signature(info)!=(dev,ino,mtime,ctime):
+                    self.db.execute('UPDATE dirs SET scanned=0,offset=0,skipped=0 WHERE path=?',(name,))
+            while row := self.db.execute('SELECT path,domain,dev,ino,mtime,ctime,offset,skipped FROM dirs WHERE scanned=0 LIMIT 1').fetchone():
+                budget()
+                self._page(row,baseline=False,deadline=began+self.freshness)
+            for name,domain in self.db.execute('SELECT path,domain FROM files WHERE mutable=1').fetchall():
+                budget(); self._record(Path(name),domain,mutable=True)
+            domains={d:{'coverage':'complete','retained_baseline_bytes':0,'positive_growth_bytes':0} for d in DOMAINS}
+            for domain,base,growth in self.db.execute('SELECT domain,base,growth FROM totals'):
+                domains[domain]['retained_baseline_bytes']=base
+                domains[domain]['positive_growth_bytes']=growth
+            # The ledger and its journal are newly owned control allocations.
+            own=max(int(self.get('control_highwater') or 0), sum(allocation(p.stat()) for p in self.home.iterdir() if p.is_file()))
+            self.put('control_highwater', str(own))
+            domains['control']['positive_growth_bytes']+=own
+            from lattice.snapshot_index import current_resources
+            jobs = {job for job in (resources, self._primary_resources, current_resources()) if job is not None}
+            for job in jobs:
+                # sample() does not invoke cancellation; caller already polls.
+                job.sample()
+                for path in tuple(job.paths):
+                    if not Path(path).is_relative_to(self.home):
+                        self._record(Path(path), self.domain(path), mutable=True)
+                if time.monotonic()-job.last_sample >= self.freshness:
+                    raise OSError('registered resource observation stale')
+                if job.anonymous_error is not None or job.anonymous_bytes is None or job.anonymous_allocated_bytes is None:
+                    raise OSError('registered anonymous allocation unavailable')
+                self.record_anonymous(job.anonymous_allocations)
+            if not jobs and self.get('writers_active') == 'yes':
+                raise OSError('active allocation observer requires JobResources')
+            key = 'resources:'+str(os.getpid())
+            self._flush()
+            self.put(key, json.dumps({'sampled_monotonic':time.monotonic()}))
+            peer_state = 'not-required'
+            if self.required_peer is not None:
+                pid, launched = self.required_peer
+                raw = self.get('resources:'+str(pid))
+                peer_state = 'initializing' if raw is None else 'observed'
+                since = launched if raw is None else json.loads(raw)['sampled_monotonic']
+                if not 0 <= time.monotonic()-since < self.freshness:
+                    raise OSError('capture child resource accounting stale/unavailable')
+            # Registered writers may have updated the persisted high-water rows.
+            for domain,base,growth in self.db.execute('SELECT domain,base,growth FROM totals'):
+                domains[domain]['positive_growth_bytes'] = growth + (own if domain == 'control' else 0)
+            native=[]
+            # State is shared under ledger.lock. Parent queries actual native
+            # groups independently, including while the child waits in Restic.
+            registrations = [(key, json.loads(raw)) for key,raw in self.db.execute(
+                "SELECT k,v FROM state WHERE k LIKE 'native:%'")]
+            for key,item in registrations:
+                pid,home,pgid = int(key[7:]),Path(item['home']),item['pgid']
+                if native_observer is None:
+                    raise OSError('native open-unlinked observer unavailable')
+                evidence=native_observer(pgid,home)
+                if evidence.get('state') != 'observed-no-open-unlinked' or evidence.get('pgid') != pgid:
+                    raise OSError('native descriptor observation incomplete')
+                native.append(evidence)
+            budget()
+            self.db.commit()
+            self.last={'contract_version':CONTRACT,'execution':self.execution,'baseline':self.baseline,
+                'state':'complete','started_monotonic':began,'finished_monotonic':time.monotonic(),
+                'native_open_unlinked':'observed-none','domains':domains,
+                'native_descriptors':native,'child_resource_observation':peer_state,'basis':'positive per-inode high water; directory membership and explicit writer boundaries; max(logical,reported blocks), not APFS exclusive'}
+            return self.last
+        except BaseException:
+            self.last=None
+            self.db.commit()  # Preserve observed increments, including interrupted samples.
+            raise
+        finally:
+            self.busy=False
+
+    def _tree_writers(self, path, budget):
+        stack=[path]
+        while stack:
+            budget(); path=stack.pop()
+            self._record(path,self.domain(path),mutable=False)
+            if path.is_dir():
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        budget(); child=Path(entry.path)
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(child)
+                        else:
+                            self._record(child,self.domain(child))
+
+    def tick(self, *, force=False):
+        # Check before serialized(): wait-time resource callbacks must not
+        # recursively acquire the process lock and restart its freshness timer.
+        with self._serial:
+            if self.busy or self.waiting or getattr(self, "publishing", False) or not self.baseline or (not force and time.monotonic()-self.last_tick < 0.5):
+                return
+            with self.serialized():
+                try:
+                    value=self.sample(native_observer=self.native_observer, resources=self.resources)
+                except BaseException as error:
+                    self.publish({'contract_version':CONTRACT,'execution':self.execution,
+                        'baseline':self.baseline,'state':'unavailable',
+                        'error':{'type':type(error).__name__,'message':str(error)}})
+                    raise
+                self.publish(value)
+                self.last_tick=time.monotonic()
+
+    def publish(self, value):
+        # Do not invoke the instrumented application atomic() recursively.
+        self.publishing = True
+        path=self.observation_path
+        temporary=path.with_suffix('.next')
+        with temporary.open('w') as stream:
+            json.dump(value,stream,sort_keys=True);stream.flush();os.fsync(stream.fileno())
+        os.replace(temporary,path)
+        fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally:
+            os.close(fd)
+            self.publishing = False
+
+    @ledger_serialized
+    def native_started(self, pid, home, *, pgid):
+        self.watch(home,tree=True)
+        self.native[pid]=(Path(home),pgid)
+        self.put('native:'+str(pid),json.dumps({'home':str(home),'pgid':pgid}))
+        self.tick(force=True)
+
+    @ledger_serialized
+    def native_finished(self, pid, home):
+        # Caller has reaped the exact owned process (including on refusal).
+        self.tick(force=True)  # Observe descendants after direct-child reap.
+        self.native.pop(pid,None)
+        self.db.execute('DELETE FROM state WHERE k=?',('native:'+str(pid),))
+        self.db.commit()
+        self.settle(home)
+        self.tick(force=True)
+
+
+def native_unlinked(pgid, home):
+    """Observe the actual native process group, including owned descendants.
+
+    Repository.run creates a session in the ordinary route. A guardian adapter
+    may instead join an existing owned group; os.getpgid records that group.
+    Unknown/unlinked descriptors refuse rather than pretending zero allocation.
+    """
+    # subprocess.run kills and reaps its exact Popen child before propagating
+    # timeout/command errors; exclusion stays held through that cleanup.
+    with native_observation_window(2.0) as remaining:
+        out, err = Path(home)/'allocation-lsof.out', Path(home)/'allocation-lsof.err'
+        with out.open('wb') as output, err.open('wb') as errors:
+            result = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-g', str(pgid),
+                '+L1', '-F', 'pftsk'], stdout=output, stderr=errors, timeout=remaining(), check=False)
+        with out.open('rb') as stream:
+            raw = stream.read(1024**2+1)
+        if len(raw) > 1024**2 or err.stat().st_size or result.returncode not in (0,1) or (result.returncode == 1 and raw):
+            raise OSError('native descriptor observation unavailable; evidence retained at '+str(home))
+        if raw:
+            raise OSError('native open-unlinked allocation unavailable; evidence retained at '+str(home))
+        return {'state':'observed-no-open-unlinked', 'pgid':pgid, 'output':str(out)}
+
+
+@contextmanager
+def observed_operation(repository, control, lease, *, execution, resources,
+                       outputs=(), min_free_bytes=0, growth_bytes=None, check=lambda: None):
+    """Fence the pre-write baseline and observe the entire ordinary operation.
+
+    Only repository/control and declared operator outputs are owned. The source
+    and recovery kit are read-only. No inventory page releases repository EX.
+    Retries reuse a sealed baseline and its positive high-water increments.
+    """
+    repository, control = Path(repository), Path(control)
+    lease.validate(repository)
+    roots = {repository:'native-repository', control:'control'}
+    for path in map(Path, outputs):
+        if not any(path.is_relative_to(root) for root in roots):
+            if any(root.is_relative_to(path) for root in roots):
+                raise OSError('operator output overlaps repository/control')
+            roots[path] = 'control'
+    home = control/('allocation-'+execution)
+    last_floor = [0.0]
+    def bounded_check():
+        check()
+        resources.poll()
+        now = time.monotonic()
+        if now-last_floor[0] >= 0.5:
+            last_floor[0] = now
+            if shutil.disk_usage(control).free < min_free_bytes:
+                raise SnapshotResourceRefusal('allocation baseline operating reserve breached')
+    ledger = AllocationLedger(home, roots=roots, excluded=(home,), execution=execution,
+        lease=lease, repository=repository, check=bounded_check, volatile_roots=outputs)
+    try:
+        ledger.bind_resources(resources)
+        with resources.activate():
+            ledger.startup_check(growth_bytes)
+            while not ledger.inventory_step():
+                ledger.startup_check(growth_bytes)
+                resources.poll(force=True)
+            ledger.startup_check(growth_bytes)
+            ledger.native_observer = native_unlinked
+            ledger.control_trees = tuple(map(Path, outputs))
+            ledger.put('writers_active','yes');ledger.db.commit()
+            with ledger.activate():
+                # Operator logs/status may grow in place, without directory
+                # membership changing. Explicit output roots are small controls.
+                for path in map(Path, outputs):
+                    ledger.watch(path, tree=True)
+                ledger.tick(force=True)
+                yield ledger
+                ledger.tick(force=True)
+    finally:
+        ledger.close()

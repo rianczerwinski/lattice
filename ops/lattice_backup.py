@@ -244,7 +244,11 @@ def main(*, result_out=None):
             from lattice.backup_integrity import run as integrity_run
             from lattice.snapshot_index import SnapshotResourceRefusal
             try:
-                result = integrity_run(config, lease_fds=(fd,))
+                if config.get('writer_boundary') is not None:
+                    from lattice.protected_integrity import scheduled
+                    result = scheduled(config_path, fd, storage)
+                else:
+                    result = integrity_run(config, lease_fds=(fd,))
             except (BlockingIOError, SnapshotResourceRefusal) as error:
                 # A bounded maintenance opportunity is not a prerequisite for
                 # capture. The worker's owner health gate still refuses known
