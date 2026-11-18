@@ -191,6 +191,7 @@ def test_incremental_failure_never_uses_legacy_full_capture(tmp_path, monkeypatc
     root = tmp_path/'data'
     root.mkdir()
     target, home = installed(tmp_path, root, monkeypatch)
+    monkeypatch.setattr(sys, 'prefix', str(target / '.venv'))
     (target/'.venv/bin/lattice').touch()
     config = json.loads((home/'operator.json').read_bytes())
     config['backend'] = {'kind':'restic-online-v1',
