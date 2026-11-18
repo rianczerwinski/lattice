@@ -83,13 +83,18 @@ def test_retry(tmp_path):
         run_pytest(root, Path(sys.executable), binding)
     prior_fixture = Path((root / "fixture-location").read_text())
     bank = next((root / ".pytest_cache/lattice-source").iterdir())
-    assert prior_fixture.is_relative_to(bank / "temporary")
+    launches = [json.loads(path.read_bytes()) for path in bank.glob('launch-*.json')]
+    assert len(launches) == 1
+    assert prior_fixture.is_relative_to(Path(launches[0]['temporary']))
+    assert Path(launches[0]['temporary']).parent == root / '.pytest_cache'
     (root / "allow").touch()
     home = run_pytest(root, Path(sys.executable), binding)
     assert (prior_fixture / "retained.txt").read_text() == "native failure evidence"
     assert (root / "dispatches").read_text().splitlines() == ["pass", "retry", "retry"]
     summary = json.loads((home / "summary.json").read_bytes())
     assert (summary["collected"], summary["reused"], summary["remaining"]) == (2, 1, 0)
+    launches = [json.loads(path.read_bytes()) for path in bank.glob('launch-*.json')]
+    assert len({path['temporary'] for path in launches}) == len(launches) == 2
     run_pytest(root, Path(sys.executable), binding)
     assert (root / "dispatches").read_text().splitlines() == ["pass", "retry", "retry"]
     # A changed verification context cannot borrow old passed outcomes.

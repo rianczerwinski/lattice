@@ -15,6 +15,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -92,11 +93,10 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
         ACTIVE_ROOTS_ENV: json.dumps([*ancestors, checkout]),
         "PYTHONPYCACHEPREFIX": str(home / "bytecode"),
     })
-    # Pytest rotates its shared default temporary root. Give every attempt a
-    # fresh native basetemp so unrelated runs cannot retire failed diagnostics.
+    # Retain source-local fixtures outside pytest's shared rotation. Avoid
+    # nesting them under the long hash bank: native SQLite VFS paths are bounded.
     attempt = uuid.uuid4().hex
-    temporary = home / "temporary" / attempt
-    temporary.parent.mkdir(exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix='t-', dir=root / '.pytest_cache'))
     command = [str(python), "-m", "pytest", "-q", "-p", "ops.source_verification",
                "--basetemp", str(temporary), *arguments]
     _atomic(home / f"launch-{attempt}.json", {
