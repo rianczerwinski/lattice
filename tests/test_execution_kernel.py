@@ -1045,6 +1045,14 @@ def test_incomplete_codex_stream_does_not_promote_assistant_usage_text() -> None
 
 
 @pytest.mark.regression
+@pytest.mark.parametrize('kind', [[], {}, None, 7])
+def test_malformed_native_event_type_cannot_crash_failure_classification(kind) -> None:
+    native = json.dumps({'type': kind})
+    assert classify_provider_failure(1, native, 'connection reset') == 'outage'
+    assert adapters.provider_failure_diagnostic_code(native, 'connection reset') is None
+
+
+@pytest.mark.regression
 def test_codex_subscription_limit_has_bounded_failure_and_retained_native_bytes(tmp_path: Path) -> None:
     adapter = next(item for item in DEFAULT_ADAPTERS if item.provider_code == 'openai')
     native = json.dumps({'type': 'turn.failed', 'error': {'message': 'usage_limit_reached; private account detail'}})

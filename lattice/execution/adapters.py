@@ -957,10 +957,11 @@ def _provider_failure_text(stdout: str, stderr: str) -> str:
                 continue
             if not isinstance(record, dict):
                 continue
-            if record.get('type') in {'thread.started', 'turn.started', 'turn.completed', 'turn.failed', 'item.started', 'item.updated', 'item.completed'}:
+            kind = record.get('type')
+            if isinstance(kind, str) and kind in {'thread.started', 'turn.started', 'turn.completed', 'turn.failed', 'item.started', 'item.updated', 'item.completed'}:
                 codex_stream = True
-            message = record.get('message') if record.get('type') == 'error' else None
-            if record.get('type') == 'turn.failed' and isinstance(record.get('error'), dict):
+            message = record.get('message') if kind == 'error' else None
+            if kind == 'turn.failed' and isinstance(record.get('error'), dict):
                 message = record['error'].get('message')
                 if isinstance(message, str):
                     terminal_diagnostic = message
