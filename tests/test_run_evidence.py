@@ -27,7 +27,7 @@ def _log_endpoint(lattice_env, monkeypatch):
     import lattice.server as server
     store = lattice_env["store"]
     supervisor = DurableRunSupervisor(store, journal_root=store.config.data_root / "log-fixture")
-    monkeypatch.setattr(server, "_initialize_runtime", lambda config: (store, lattice_env["lattice"], None, supervisor, None, "fixture-token", None, None, None, {}, [], None))
+    monkeypatch.setattr(server, "_initialize_runtime", lambda config: (store, lattice_env["lattice"], SimpleNamespace(), supervisor, None, "fixture-token", None, None, None, {}, [], None))
     app = server.create_app(lattice_env["config"])
     log = next(route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/v1/runs/{run_id}/attempts/{attempt_id}/logs/{stream}")
     inspect = next(route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/v1/runs/{run_id}" and "GET" in route.methods)
@@ -71,7 +71,7 @@ async def test_restart_projection_failure_is_public_and_recoverable(lattice_env,
     monkeypatch.setattr(supervisor, "_terminate", no_signal)
     await supervisor.start()
     sessions = server.OperatorSessions()
-    monkeypatch.setattr(server, "_initialize_runtime", lambda config: (fresh, Lattice(fresh), None, supervisor, sessions, "fixture-token", None, None, None, {}, [], None))
+    monkeypatch.setattr(server, "_initialize_runtime", lambda config: (fresh, Lattice(fresh), SimpleNamespace(), supervisor, sessions, "fixture-token", None, None, None, {}, [], None))
     app = server.create_app(lattice_env["config"])
     base = f"/api/v1/runs/{run['run_id']}"
     attempt_url = f"{base}/attempts/{attempt['attempt_id']}"
@@ -719,7 +719,7 @@ async def test_public_lifecycle_failure_is_visible_and_reconcilable(lattice_env,
     # Exercise the actual registered inspection endpoint without starting a
     # service, entering lifespan, binding a socket, or touching provider state.
     import lattice.server as server
-    monkeypatch.setattr(server, "_initialize_runtime", lambda config: (store, lattice_env["lattice"], None, supervisor, None, "fixture-token", None, None, None, {}, [], None))
+    monkeypatch.setattr(server, "_initialize_runtime", lambda config: (store, lattice_env["lattice"], SimpleNamespace(), supervisor, None, "fixture-token", None, None, None, {}, [], None))
     app = server.create_app(lattice_env["config"])
     route = next(route for route in app.routes if getattr(route, "path", None) == "/api/v1/runs/{run_id}" and "GET" in route.methods)
     assert (await route.endpoint(run["run_id"]))["attempts"][-1]["supervision_failure"] == status["supervision_failure"]

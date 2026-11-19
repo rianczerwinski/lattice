@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from lattice.repository_operation import OperationLease, operation
-from lattice.snapshot_repository import Repository
+from lattice.snapshot_repository import Repository, RepositoryLimits
 from lattice.repository_checkpoint import Checkpoints
 from lattice.repository_backup import RepositoryBackups
 from lattice.repository_verification import Scrubber
@@ -15,6 +15,7 @@ from lattice import repository_online as online, repository_verification as veri
 def local_repo(path, control):
     repo = object.__new__(Repository)
     repo.path, repo.control = path, control
+    repo.limits = RepositoryLimits()
     repo._lock = repo._operation = None
     repo.control.mkdir()
     return repo
