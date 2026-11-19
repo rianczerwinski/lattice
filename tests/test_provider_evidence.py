@@ -924,6 +924,31 @@ def test_codex_error_diagnostic_preserves_real_action_uncertainty(lattice_env, t
 
 
 @pytest.mark.regression
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('diagnostics', [1, 2])
+def test_codex_diagnostic_recognition_preserves_existing_effect_ids(lattice_env, tmp_path, legacy, diagnostics):
+    from lattice.canonical import sha256_bytes
+
+    identity, attempt, _, _ = prepared(lattice_env, tmp_path, mutating=True, legacy=legacy)
+    messages = [{'type': 'item.completed', 'item': {'id': f'warning_{n}', 'type': 'error',
+        'message': 'Native transport diagnostic, not an action.'}} for n in range(diagnostics)]
+    messages.append({'type': 'item.started', 'item': {'id': 'pending_work',
+        'type': 'command_execution', 'command': 'write', 'status': 'in_progress'}})
+    unknown = json.dumps({'type': 'unknown-native-effect', 'command': 'another write'}).encode()
+    raw = b''.join(json.dumps(message).encode() + b'\n' for message in messages) + unknown + b'\n'
+    observations = ObservationStore(lattice_env['store'])
+    observations.append(attempt, 'stdout', raw)
+    lattice_env['store'].finish_attempt(attempt, state=AttemptState.interrupted, failure_kind='operator_interruption')
+    preview = ConversationService(lattice_env['store']).preview(identity)
+    effects = preview['history']['uncertain_effects']
+    # Each diagnostic occupied one unknown-record ordinal in earlier runtimes.
+    # Removing its false effect must preserve the identities of real later work.
+    expected_unknown = f'unparsed:{diagnostics + 1}' if legacy else f'unparsed:stdout:{sha256_bytes(unknown)}'
+    assert {effect['tool_id'] for effect in effects} == {f'pending_work:{diagnostics}', expected_unknown}
+    assert observations.bytes(attempt, 'stdout') == raw
+
+
+@pytest.mark.regression
 def test_review_history_queries_run_outside_writer_exclusion(lattice_env, tmp_path, monkeypatch):
     _, attempt, _, _ = prepared(lattice_env, tmp_path, sidecar=True)
     store = lattice_env['store']; observations = ObservationStore(store)

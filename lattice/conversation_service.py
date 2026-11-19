@@ -140,7 +140,14 @@ class ConversationService:
                                 for fact in facts:
                                     if declaration is not None:
                                         fact = {**fact, 'channel':channel, 'stream_id':declaration['stream_id']}
-                                    if fact['kind']=='tool-request':
+                                    if (fact['kind'] == 'failure' and message.get('type') == 'item.completed'
+                                            and message['item'].get('type') == 'error'
+                                            and any(t not in READ_ONLY_TOOLS for t in inv['route']['tools'])):
+                                        # Older parsers counted this diagnostic as an
+                                        # unknown record. Remove its false effect while
+                                        # preserving later action/disposition identities.
+                                        sequence += 1
+                                    elif fact['kind']=='tool-request':
                                         provider_id=fact.get('id')
                                         matched=open_ids.get(provider_id,[]) if provider_id is not None else []
                                         if fact.get('stream_complete') and len(matched)==1 and requests[matched[0]].get('partial'):
