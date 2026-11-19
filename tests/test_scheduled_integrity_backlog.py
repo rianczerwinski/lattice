@@ -19,10 +19,10 @@ def test_native_healthy_backlog_advances_without_replaying_completed_units(tmp_p
     path, config = settings(tmp_path, source, repo, max_bytes=8)
     reads = []
     original = Repository.read_batch
-    def observe(self, snapshot):
+    def observe(self, snapshot, *, manifest=None):
         if snapshot in targets:
             reads.append(snapshot)
-        return original(self, snapshot)
+        return original(self, snapshot, manifest=manifest)
     monkeypatch.setattr(Repository, 'read_batch', observe)
     with reservation(tmp_path) as fd:
         assert operator.main(['integrity', '--config', str(path), '--lease-fd', str(fd)]) == 0
