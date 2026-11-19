@@ -86,9 +86,24 @@ class InquiryStore:
             return receipt(conn, 'inquiry:' + inquiry_id, key, request, {'event_id': event})
 
     def create(self, value: InquiryCreate):
-        request = value.model_dump(mode='json')
         inquiry_id = 'inquiry_' + sha256_bytes(canonical_bytes([value.project_id, value.idempotency_key]))[:32]
         events = self.events(inquiry_id)
+        # Defaults apply to new work. A lost acknowledgment must replay the
+        # original route even after the installed default model changes.
+        if 'operator_route' not in value.model_fields_set:
+            route = events[0]['payload']['request']['operator_route'] if events else None
+            operator_id = value.operator_conversation_id
+            if route is None and operator_id is None:
+                with self.store._connect() as conn:
+                    admitted = conn.execute("SELECT receipt_json FROM conversation_mutations WHERE scope='conversation-create' AND idempotency_key=?",
+                        (inquiry_id + ':operator',)).fetchone()
+                if admitted:
+                    operator_id = json.loads(admitted[0])['conversation_id']
+            if route is None and operator_id:
+                route = self.conversations.get(operator_id, limit=1)['route']
+            if route is not None:
+                value = value.model_copy(update={'operator_route': ProviderRoute.model_validate(route)})
+        request = value.model_dump(mode='json')
         if events:
             if events[0]['payload']['request'] != request:
                 raise LatticeConflict('inquiry idempotency key was reused with different bytes')

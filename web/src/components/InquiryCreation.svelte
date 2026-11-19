@@ -11,7 +11,7 @@
   type Draft = { assignment: string; authorization: string; lieutenant: string; participants: Participant[]; includeSelected: boolean; web: boolean; pending: Record<string, unknown> | null };
   const storageKey = `lattice.inquiry-creation.v1:${projectId}`;
   let draft: Draft = { assignment: '', authorization: 'Consult the selected models about this assignment using supplied material and, when enabled, public web research. Preserve independent opinions and retained evidence. No unrelated private material, new destinations, publication or developer API billing.',
-    lieutenant: 'gpt-6.1-sol', participants: [{ key: 'participant-1', provider: 'anthropic', model: 'opus', effort: 'high', assignment: '' }],
+    lieutenant: 'gpt-6.2-sol', participants: [{ key: 'participant-1', provider: 'anthropic', model: 'opus', effort: 'high', assignment: '' }],
     includeSelected: false, web: true, pending: null };
   let providers: Provider[] = [];
   let routeError = '';
@@ -40,7 +40,7 @@
   }
 
   function add() {
-    draft.participants = [...draft.participants, { key: 'participant-' + crypto.randomUUID(), provider: 'openai', model: 'gpt-6.1-sol', effort: 'high', assignment: '' }];
+    draft.participants = [...draft.participants, { key: 'participant-' + crypto.randomUUID(), provider: 'openai', model: 'gpt-6.2-sol', effort: 'high', assignment: '' }];
     save();
   }
 

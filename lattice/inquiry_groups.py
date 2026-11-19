@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 from .canonical import canonical_bytes, sha256_bytes
-from .contracts import OutputContractV2
+from .contracts import OutputContractV2, ProviderRoute
 from .conversation_contracts import ConversationCreate, ConversationSend, ConversationMutation, ConversationContinue
 from .conversation_service import ConversationService
 from .conversations import ConversationStore, replay, receipt
@@ -73,14 +73,25 @@ class InquiryGroupStore:
             return receipt(conn, 'inquiry-group:' + group_id, key, request, {'event_id': event})
 
     def create(self, value: InquiryGroupCreate):
+        gid = 'inquiry_group_' + sha256_bytes(canonical_bytes([value.project_id, value.idempotency_key]))[:32]
+        existing = self.events(gid)
+        if existing:
+            original = existing[0]['payload']['request']
+            # An omitted nested asker route inherits the original admission,
+            # including a group interrupted before lieutenant provisioning.
+            updates = {}
+            for field in ('members', 'children'):
+                routes = {item['key']: item['operator_route'] for item in original.get(field, [])}
+                updates[field] = [item.model_copy(update={'operator_route': ProviderRoute.model_validate(routes[item.key])})
+                    if item.key in routes and 'operator_route' not in item.model_fields_set else item
+                    for item in getattr(value, field)]
+            value = value.model_copy(update=updates)
         request = value.model_dump(mode='json')
         # Neutral new controls preserve earlier creation-receipt identities.
         if request['scheduling'] is None:
             request.pop('scheduling')
         if not request['children']:
             request.pop('children')
-        gid = 'inquiry_group_' + sha256_bytes(canonical_bytes([value.project_id, value.idempotency_key]))[:32]
-        existing = self.events(gid)
         if existing:
             if existing[0]['payload']['request'] != request:
                 raise LatticeConflict('group idempotency key was reused with different bytes')

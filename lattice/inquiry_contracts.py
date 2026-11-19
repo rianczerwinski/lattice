@@ -15,7 +15,7 @@ class InquiryCreate(StrictModel):
     respondent_conversation_id: str
     operator_conversation_id: str | None = None
     operator_route: ProviderRoute = Field(default_factory=lambda: ProviderRoute(
-        provider='openai', harness='codex', model='gpt-6.1-sol', effort='high',
+        provider='openai', harness='codex', model='gpt-6.2-sol', effort='high',
         response_transport='native-text', execution_profile='conversation-operator', tools=['lattice_inquiry']))
     idempotency_key: str = Field(min_length=8, max_length=250)
 

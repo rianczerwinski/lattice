@@ -864,12 +864,15 @@ test('inquiry creation browser: saved roster, lost acknowledgment and false rece
   const surface = page.getByRole('region', { name: 'Delegated inquiries' });
   await surface.getByText('Start a supervised inquiry', { exact: true }).click();
   const form = page.getByRole('form', { name: 'New supervised inquiry' });
+  await expect(form.getByLabel('Lieutenant model')).toHaveValue('gpt-6.2-sol');
+  await form.getByLabel('Lieutenant model').fill('gpt-6.1-sol');
   await form.getByLabel('Assignment', { exact: true }).fill('Research competing architectures independently, then compare.');
   const first = form.getByRole('group', { name: 'Participant 1', exact: true });
   await first.getByLabel('Model', { exact: true }).fill('claude-fable-5-2');
   await first.getByLabel('Reasoning').selectOption('max');
   await form.getByRole('button', { name: 'Add participant' }).click();
   const second = form.getByRole('group', { name: 'Participant 2', exact: true });
+  await expect(second.getByLabel('Model', { exact: true })).toHaveValue('gpt-6.2-sol');
   await expect(second.locator('datalist option[value="gpt-6.2-astra"]')).toHaveCount(1);
   await second.getByLabel('Model', { exact: true }).fill('gpt-6-astra');
   await second.getByLabel('Reasoning').selectOption('ultra');
@@ -900,6 +903,7 @@ test('inquiry creation browser: saved roster, lost acknowledgment and false rece
   expect(requests).toHaveLength(3);
   expect(requests[1]).toEqual(requests[0]);
   expect(requests[2]).toEqual(requests[0]);
+  expect(requests[0].operator_route).toMatchObject({ model: 'gpt-6.1-sol' });
   expect(admissions.size).toBe(1);
   expect(requests[0].members).toEqual([]);
   expect(requests[0].owning_task_ref).toBe('task:inquiry:' + requests[0].idempotency_key);
