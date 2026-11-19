@@ -309,6 +309,12 @@ DEFAULT_ADAPTERS = (
 )
 
 
+# Catalog additions must not rewrite definitions already pinned by conversations.
+# Each cohort is immutable; a later model line adds another explicit cohort.
+MODEL_ADDITIONS = (replace(next(p for p in DEFAULT_ADAPTERS if p.provider_code == 'openai'),
+    model_code='gpt-6.2-sol', supported_models=('gpt-6.2-sol', 'gpt-6.2-astra')),)
+
+
 EXECUTION_PROFILES = {"compiled-fresh", "research-fresh", "workspace-agent", "workspace-confined", "native-continuation", "conversation-operator"}
 
 
@@ -348,7 +354,7 @@ def conversation_operator_profile(base: ProviderProfile) -> ProviderProfile:
 
 
 def admitted_provider_profiles(bases=None) -> tuple[ProviderProfile, ...]:
-    bases = DEFAULT_ADAPTERS if bases is None else bases
+    bases = (*DEFAULT_ADAPTERS, *MODEL_ADDITIONS) if bases is None or bases is DEFAULT_ADAPTERS else bases
     return (*bases, *(native_text_profile(p) for p in bases if p.provider_code in ('openai', 'xai')),
         *(conversation_operator_profile(p) for p in bases if p.provider_code == 'openai'),
         *(confined_workspace_profile(p) for p in bases if p.provider_code == 'openai'))
@@ -358,6 +364,9 @@ def route_adapter(route: dict[str, Any]) -> ProviderProfile:
     base = next((p for p in DEFAULT_ADAPTERS if p.provider_code == route['provider'] and p.harness == route['harness']), None)
     if base is None:
         raise SubscriptionRouteUnavailable('provider and official CLI route are not qualified together')
+    if route['model'] not in (base.supported_models or (base.model_code,)):
+        base = next((p for p in MODEL_ADDITIONS if p.provider_code == route['provider'] and
+            p.harness == route['harness'] and route['model'] in p.supported_models), base)
     transport = route.get('response_transport', 'structured')
     if route.get('execution_profile') == 'workspace-confined':
         if transport != 'structured':
@@ -554,7 +563,12 @@ def installed_adapter_status(
                 if stable_binary != binary or stable_digest != current_digest:
                     raise OSError(f"{adapter.provider_code} provider executable changed repeatedly during qualification")
                 binary_sha256 = stable_digest
-        result.append({**adapter.definition(), "model_code": adapter.model_code, "binary": binary, "binary_sha256": binary_sha256, "installed": bool(binary), "qualified": bool(binary) and adapter.exact_context_qualified, "operational": operational, "version": version, "control_surface_qualified": compatibility, "control_surface_detail": compatibility_detail})
+        additions = MODEL_ADDITIONS if adapters is DEFAULT_ADAPTERS else ()
+        available_models = list(dict.fromkeys([*(model for p in additions if
+            (p.provider_code, p.harness) == (adapter.provider_code, adapter.harness) for model in p.supported_models),
+            *(adapter.supported_models or (adapter.model_code,))]))
+        result.append({**adapter.definition(), "available_models": available_models,
+            "model_code": adapter.model_code, "binary": binary, "binary_sha256": binary_sha256, "installed": bool(binary), "qualified": bool(binary) and adapter.exact_context_qualified, "operational": operational, "version": version, "control_surface_qualified": compatibility, "control_surface_detail": compatibility_detail})
     return result
 
 

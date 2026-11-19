@@ -6,7 +6,7 @@
   export let selectedConversationId: string | null;
   export let onCreated: () => Promise<void>;
 
-  type Provider = { provider_code: string; harness: string; installed: boolean; supported_models: string[] };
+  type Provider = { provider_code: string; harness: string; installed: boolean; supported_models: string[]; available_models?: string[] };
   type Participant = { key: string; provider: string; model: string; effort: string; assignment: string };
   type Draft = { assignment: string; authorization: string; lieutenant: string; participants: Participant[]; includeSelected: boolean; web: boolean; pending: Record<string, unknown> | null };
   const storageKey = `lattice.inquiry-creation.v1:${projectId}`;
@@ -50,8 +50,10 @@
       const routes = await api<Provider[]>('/api/v1/routes');
       if (!Array.isArray(routes) || !routes.every(route => route && typeof route.provider_code === 'string' &&
           typeof route.harness === 'string' && typeof route.installed === 'boolean' &&
-          Array.isArray(route.supported_models) && route.supported_models.every(model => typeof model === 'string'))) throw new Error('Response has no valid provider list');
-      providers = routes.filter(route => route.installed);
+          Array.isArray(route.supported_models) && route.supported_models.every(model => typeof model === 'string') &&
+          (route.available_models === undefined || (Array.isArray(route.available_models) && route.available_models.every(model => typeof model === 'string'))))) throw new Error('Response has no valid provider list');
+      providers = routes.filter(route => route.installed).map(route => ({ ...route,
+        supported_models: route.available_models ?? route.supported_models }));
     } catch (cause: unknown) { routeError = `Model choices unavailable: ${failure(cause)}`; }
   }
 

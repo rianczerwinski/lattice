@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from lattice.contracts import ProviderRoute
 from lattice.execution import DEFAULT_ADAPTERS, SubscriptionRouteUnavailable, validate_execution_policy
+from lattice.execution import route_adapter, admitted_provider_profiles
 
 
 # Independently transcribed from provider catalogs documented in providers/README.md.
@@ -22,6 +23,42 @@ CURRENT_MODELS = {
     "xai": ("grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"),
     "meta": ("muse-spark-1.3", "muse-spark-1.3-contributor", "muse-spark-1.2", "muse-spark-1.2-contributor"),
 }
+
+
+# Recorded from 0c931c4 before adding the 6.2 cohort; generated from neither
+# the new model catalog nor the profile implementation under test.
+LEGACY_SOL_PINS = {
+    ('compiled-fresh', 'structured'): 'provider-profile:7afde6f87c993ca74bd2cc84b94e9b8656e9e2e874d5e7466a8d1ab8dad1a377',
+    ('compiled-fresh', 'native-text'): 'provider-profile:47a382c0277c681313ea83e5b66a6f4cb9d5cfc6edf54babe4318d14136d655c',
+    ('conversation-operator', 'native-text'): 'provider-profile:a51448b3d9a0e54aaa6ee306eaa4349fcbe964a36428a4a1ba022735a0214aa0',
+    ('workspace-confined', 'structured'): 'provider-profile:dc783abbb935f5f3b1f4cdbc4ef5dcf1d83ef5eb36e77f15ae3df713b6fae819',
+}
+
+
+@pytest.mark.parametrize('model', ['gpt-6.2-sol', 'gpt-6.2-astra'])
+@pytest.mark.parametrize('profile,transport', list(LEGACY_SOL_PINS))
+def test_additive_current_models_preserve_legacy_route_pins(model, profile, transport):
+    old = ProviderRoute(provider='openai', harness='codex', model='gpt-6.1-sol',
+        execution_profile=profile, response_transport=transport)
+    assert old.provider_profile_id == LEGACY_SOL_PINS[profile, transport]
+    assert ProviderRoute.model_validate(old.model_dump()).model_dump() == old.model_dump()
+    selected = ProviderRoute(provider='openai', harness='codex', model=model,
+        execution_profile=profile, response_transport=transport)
+    assert selected.provider_profile_id != old.provider_profile_id
+    admitted = {p.select_model(m).profile_id for p in admitted_provider_profiles(DEFAULT_ADAPTERS)
+        for m in p.supported_models or (p.model_code,)}
+    assert {old.provider_profile_id, selected.provider_profile_id} <= admitted
+
+
+def test_model_discovery_adds_choices_without_duplicate_provider_dispatch(monkeypatch):
+    from lattice.execution import adapters
+    monkeypatch.setattr(adapters.shutil, 'which', lambda _: None)
+    routes = adapters.installed_adapter_status(probe_versions=False)
+    assert len([r for r in routes if r['provider_code'] == 'openai']) == 1
+    codex = next(r for r in routes if r['provider_code'] == 'openai')
+    assert codex['available_models'][:2] == ['gpt-6.2-sol', 'gpt-6.2-astra']
+    assert 'gpt-6.2-sol' not in codex['supported_models']
+    assert codex['profile_id'] == next(p for p in DEFAULT_ADAPTERS if p.provider_code == 'openai').profile_id
 
 
 @pytest.mark.regression

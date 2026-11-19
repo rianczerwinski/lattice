@@ -49,7 +49,7 @@ async function installDeterministicLattice(page: Page, options: { secondaryUnava
 
   const routes = [
     { provider_code: 'anthropic', harness: 'claude', supported_models: ['opus', 'claude-sonnet-4-6'], model_code: 'claude-sonnet-4-6', official_cli: 'claude', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
-    { provider_code: 'openai', harness: 'codex', supported_models: ['gpt-6.1-sol', 'gpt-6-astra'], model_code: 'gpt-5.6-sol', official_cli: 'codex', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
+    { provider_code: 'openai', harness: 'codex', supported_models: ['gpt-6.1-sol', 'gpt-6-astra'], available_models: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra'], model_code: 'gpt-5.6-sol', official_cli: 'codex', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
   ];
 
   const summary = (item: InvocationRecord) => ({ invocation_id: item.invocation_id, project_id: item.project_id, actor_kind: item.actor_kind, role_session_id: item.role_session_id, state: item.state, manifest_sha256: item.manifest_sha256, output_block_id: item.output_block_id, terminal_kind: item.terminal_kind, created_at: item.created_at, completed_at: item.completed_at });
@@ -870,6 +870,7 @@ test('inquiry creation browser: saved roster, lost acknowledgment and false rece
   await first.getByLabel('Reasoning').selectOption('max');
   await form.getByRole('button', { name: 'Add participant' }).click();
   const second = form.getByRole('group', { name: 'Participant 2', exact: true });
+  await expect(second.locator('datalist option[value="gpt-6.2-astra"]')).toHaveCount(1);
   await second.getByLabel('Model', { exact: true }).fill('gpt-6-astra');
   await second.getByLabel('Reasoning').selectOption('ultra');
   await second.getByLabel('Participant assignment').fill('Develop an independent adversarial synthesis.');
