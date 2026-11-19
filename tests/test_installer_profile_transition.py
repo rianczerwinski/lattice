@@ -18,6 +18,7 @@ import pytest
 from lattice import Lattice, LatticeConfig, LatticeStore
 from lattice.canonical import canonical_bytes, sha256_bytes
 from lattice.contracts import ProjectCreate, ProviderRoute
+from lattice.execution.adapters import MODEL_ADDITIONS
 from lattice.migration_permit import MigrationPermit
 import lattice.store as store_module
 import lattice.restricted_upgrade as restricted
@@ -51,8 +52,12 @@ def old_google():
 def legacy(tmp_path, monkeypatch):
     config = LatticeConfig(data_root=tmp_path/'store', axisvi_root=None)
     adapters = (*[a for a in store_module.DEFAULT_ADAPTERS if a.provider_code != 'google'], old_google())
+    admitted = store_module.admitted_provider_profiles
     with monkeypatch.context() as old:
         old.setattr(store_module, 'DEFAULT_ADAPTERS', adapters)
+        # This fixture changes only the historical Google definitions. Current
+        # additive cohorts belong to the unchanged baseline, not its delta.
+        old.setattr(store_module, 'admitted_provider_profiles', lambda bases: admitted((*bases, *MODEL_ADDITIONS)))
         store = LatticeStore(config)
     store.create_project(ProjectCreate(title='accepted original'))
     store.record_provider_qualification(FIXTURE[0]['old_profile_id'], 'a'*64,
