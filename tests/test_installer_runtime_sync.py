@@ -82,7 +82,8 @@ def test_runtime_sync_real_venv_and_owned_tree(tmp_path, monkeypatch):
     assert links == {str(p.relative_to(root)): os.readlink(p) for p in root.rglob('*') if p.is_symlink()}
 
 
-def test_install_runtime_selects_runtime_contract(tmp_path, monkeypatch):
+@pytest.mark.parametrize('explicit_root', [False, True])
+def test_install_runtime_selects_runtime_contract(tmp_path, monkeypatch, explicit_root):
     # Exercise actual caller assembly, replacing package/provider commands only.
     monkeypatch.setattr(install, 'VERSIONS_ROOT', tmp_path / 'versions')
     monkeypatch.setattr(install, 'provider_runtime_attestations', lambda **kw: {})
@@ -108,9 +109,10 @@ def test_install_runtime_selects_runtime_contract(tmp_path, monkeypatch):
         raise AtSync
 
     monkeypatch.setattr(install, 'sync_tree', sync)
+    selected = tmp_path / ('explicit-versions' if explicit_root else 'versions')
     with pytest.raises(AtSync):
-        install.install_runtime('supplied-revision')
-    assert reached == [tmp_path / 'versions/candidate']
+        install.install_runtime('supplied-revision', **({'versions_root': selected} if explicit_root else {}))
+    assert reached == [selected / 'candidate']
 
 
 @pytest.mark.parametrize('link_kind', ['file', 'directory', 'dangling'])

@@ -1691,15 +1691,16 @@ def verify_runtime_target(target: Path, *, runtime_id: str, lattice_revision: st
         raise RuntimeError("installed runtime application bytes disagree with the attested source trees")
 
 
-def install_runtime(lattice_revision: str) -> Path:
+def install_runtime(lattice_revision: str, *, versions_root: Path | None = None) -> Path:
+    versions_root = VERSIONS_ROOT if versions_root is None else versions_root
     attestations = provider_runtime_attestations(probe_versions=True)
     runtime_id = runtime_identity(lattice_revision, attestations)
-    target = VERSIONS_ROOT / runtime_id
+    target = versions_root / runtime_id
     marker = target / ".pending"
     if target.exists():
         verify_runtime_target(target, runtime_id=runtime_id, lattice_revision=lattice_revision)
         return target
-    VERSIONS_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    versions_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     target.mkdir(mode=0o700)
     write_atomic(marker, b"installation is not published\n", mode=0o600)
     try:
@@ -1720,12 +1721,12 @@ def install_runtime(lattice_revision: str) -> Path:
         sync_tree(target, runtime=True)
         marker.unlink()
         sync_directory(target)
-        sync_directory(VERSIONS_ROOT)
+        sync_directory(versions_root)
         verify_runtime_target(target, runtime_id=runtime_id, lattice_revision=lattice_revision)
         return target
     except BaseException:
         shutil.rmtree(target)
-        sync_directory(VERSIONS_ROOT)
+        sync_directory(versions_root)
         raise
 
 
