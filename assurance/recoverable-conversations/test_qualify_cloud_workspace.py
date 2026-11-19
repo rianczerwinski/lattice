@@ -99,6 +99,19 @@ def test_prepare_refuses_wrong_package_before_creating_run_or_fixture(tmp_path, 
     assert not (tmp_path / 'record').exists() and not (tmp_path / 'workspace').exists()
 
 
+def test_plan_envelope_exposes_every_bound_package_controller_and_native_source(tmp_path):
+    bound = {'package': '/source/lattice', 'package_files': [{'path': 'client.py', 'sha256': 'a' * 64}],
+        'controllers': {'qualify_cloud_workspace.py': 'b' * 64},
+        'provider_executable': '/bin/codex.js', 'provider_sha256': 'c' * 64,
+        'provider_native_executable': '/vendor/codex', 'provider_native_sha256': 'd' * 64}
+    sources = cloud.plan_sources(bound, tmp_path, 'e' * 64)
+    by_path = {v['ref']: v['sha256'] for v in sources}
+    assert by_path['/source/lattice/client.py'] == 'a' * 64
+    assert by_path[str(Path(cloud.__file__))] == 'b' * 64
+    assert by_path['/bin/codex.js'] == 'c' * 64 and by_path['/vendor/codex'] == 'd' * 64
+    assert by_path[str(tmp_path / 'probe.py')] == 'e' * 64
+
+
 def test_old_round_activity_cannot_authorize_new_interruption(tmp_path, monkeypatch):
     bound = {'runtime': 'same'}
     cloud.journey.save(tmp_path / 'plan.json', {'binding': bound, 'project_id': 'project', 'owning_task_ref': 'task'})

@@ -81,6 +81,17 @@ def retain_once(path, value):
         journey.save(path, value)
 
 
+def plan_sources(bound, workspace, probe_sha256):
+    sources = [{'ref': str(Path(bound['package']) / item['path']), 'revision': None,
+                'sha256': item['sha256']} for item in bound['package_files']]
+    sources.extend({'ref': str(Path(__file__).with_name(name)), 'revision': None, 'sha256': sha}
+                   for name, sha in bound['controllers'].items())
+    sources.extend([{'ref': bound['provider_executable'], 'revision': None, 'sha256': bound['provider_sha256']},
+                    {'ref': bound['provider_native_executable'], 'revision': None, 'sha256': bound['provider_native_sha256']},
+                    {'ref': str(workspace / 'probe.py'), 'revision': None, 'sha256': probe_sha256}])
+    return list({item['ref']: item for item in sources}.values())
+
+
 def prepare(root, workspace, expected_package_sha256):
     bound = runtime_binding()
     if bound['package_sha256'] != expected_package_sha256:
@@ -116,8 +127,7 @@ def prepare(root, workspace, expected_package_sha256):
              'approval_policy': 'never', 'network_policy': 'disabled'}
     envelope = generated_object(kind='cloud-workspace-journey', schema_name='cloud-workspace-journey',
         subject='lattice:cloud-qualification:' + root.name, producer_name='cloud-workspace-journey',
-        producer_version='1.0.0', sources=[{'ref': str(Path(__file__).resolve()), 'revision': None,
-            'sha256': bound['controllers']['qualify_cloud_workspace.py']}])
+        producer_version='1.0.1', sources=plan_sources(bound, workspace, digest(probe.encode())))
     plan = {'generated_object': envelope, 'binding': bound, 'project_id': project,
             'owning_task_ref': 'codex:01a1f4e8-a19c-7a30-af96-0ad460d622ac:C:' + root.name,
             'token': token, 'route': route, 'workspace': str(workspace), 'outside': str(outside),
