@@ -13,10 +13,12 @@ export type InquiryGroup = {
   stop_error: { error: string } | null;
   report: string | null;
   working_checkpoint: { content: string } | null;
+  available_children?: Array<{ key: string; title: string }>;
   request: {
     assignment: string;
     owning_task_ref: string;
     operator_route: { model: string };
+    children?: Array<{ key: string; title: string }>;
   };
   members: Array<{
     key: string;
@@ -34,6 +36,8 @@ export function parseInquiryGroups(value: unknown): InquiryGroup[] {
   const record = (item: unknown): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item);
   const text = (item: unknown) => item === undefined || item === null || typeof item === 'string';
   const checkpoint = (item: unknown) => item === undefined || item === null || (record(item) && typeof item.content === 'string');
+  const children = (item: unknown) => item === undefined || (Array.isArray(item) && item.every(child =>
+    record(child) && typeof child.key === 'string' && typeof child.title === 'string'));
   if (!record(value) || !Array.isArray(value.items) || !value.items.every(group => record(group) &&
       typeof group.group_id === 'string' && typeof group.state === 'string' &&
       typeof group.stop_acknowledged === 'boolean' &&
@@ -41,6 +45,7 @@ export function parseInquiryGroups(value: unknown): InquiryGroup[] {
       record(group.request) && typeof group.request.assignment === 'string' &&
       typeof group.request.owning_task_ref === 'string' && record(group.request.operator_route) &&
       typeof group.request.operator_route.model === 'string' && text(group.operator_conversation_id) &&
+      children(group.request.children) && children(group.available_children) &&
       text(group.report) && checkpoint(group.working_checkpoint) &&
       (group.stop_error == null || (record(group.stop_error) && typeof group.stop_error.error === 'string')) &&
       Array.isArray(group.members) && group.members.every(member => record(member) &&

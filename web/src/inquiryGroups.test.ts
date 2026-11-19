@@ -42,7 +42,8 @@ describe('inquiry supervision', () => {
     expect(parseInquiryGroups({ items: [group] })).toEqual([group]);
     for (const value of [{}, { items: null }, { items: [{ ...group, revision: null }] },
       { items: [{ ...group, state: 'stopped', stop_acknowledged: 'false' }] },
-      { items: [{ ...group, members: [null] }] }, { items: [{ ...group, members: [{ key: 'missing-conversation' }] }] }]) {
+      { items: [{ ...group, members: [null] }] }, { items: [{ ...group, members: [{ key: 'missing-conversation' }] }] },
+      { items: [{ ...group, available_children: null }] }, { items: [{ ...group, available_children: [{ key: 'missing-title' }] }] }]) {
       expect(() => parseInquiryGroups(value)).toThrow('valid supervision list');
     }
   });

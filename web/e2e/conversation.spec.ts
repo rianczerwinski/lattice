@@ -48,8 +48,8 @@ async function installDeterministicLattice(page: Page, options: { secondaryUnava
   let nativeDecisionUnavailable = false;
 
   const routes = [
-    { provider_code: 'anthropic', model_code: 'claude-sonnet-4-6', official_cli: 'claude', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
-    { provider_code: 'openai', model_code: 'gpt-5.6-sol', official_cli: 'codex', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
+    { provider_code: 'anthropic', harness: 'claude', supported_models: ['opus', 'claude-sonnet-4-6'], model_code: 'claude-sonnet-4-6', official_cli: 'claude', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
+    { provider_code: 'openai', harness: 'codex', supported_models: ['gpt-6.1-sol', 'gpt-6-astra'], model_code: 'gpt-5.6-sol', official_cli: 'codex', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
   ];
 
   const summary = (item: InvocationRecord) => ({ invocation_id: item.invocation_id, project_id: item.project_id, actor_kind: item.actor_kind, role_session_id: item.role_session_id, state: item.state, manifest_sha256: item.manifest_sha256, output_block_id: item.output_block_id, terminal_kind: item.terminal_kind, created_at: item.created_at, completed_at: item.completed_at });
@@ -715,11 +715,11 @@ test('delegated inquiry: drafts and lost creation acknowledgement retain the exa
   const surface = page.getByRole('region', { name: 'Delegated inquiries' });
   await surface.getByText('Delegate the selected conversation to Sol', { exact: true }).click();
   await surface.getByLabel('Inquiry assignment').fill('Find an actual counterexample, then obtain a revision.');
-  await surface.getByLabel('Source and action boundaries').fill('Use only the declared synthetic source.');
+  await surface.getByRole('form', { name: 'Delegate selected conversation' }).getByLabel('Source and action boundaries').fill('Use only the declared synthetic source.');
   await page.reload();
   await surface.getByText('Delegate the selected conversation to Sol', { exact: true }).click();
   await expect(surface.getByLabel('Inquiry assignment')).toHaveValue('Find an actual counterexample, then obtain a revision.');
-  await expect(surface.getByLabel('Source and action boundaries')).toHaveValue('Use only the declared synthetic source.');
+  await expect(surface.getByRole('form', { name: 'Delegate selected conversation' }).getByLabel('Source and action boundaries')).toHaveValue('Use only the declared synthetic source.');
   await surface.getByRole('button', { name: 'Start Sol asker' }).click();
   await expect(surface.getByRole('alert')).toContainText('Could not start the asker');
   await page.reload();
@@ -727,7 +727,7 @@ test('delegated inquiry: drafts and lost creation acknowledgement retain the exa
   await surface.getByRole('button', { name: 'Start Sol asker' }).click();
   await expect(surface.getByRole('alert')).toHaveCount(0);
   await expect(surface).toContainText('Asker working');
-  expect(sent).toHaveLength(2);
+  await expect.poll(() => sent.length).toBe(2);
   expect(sent[1]).toEqual(sent[0]);
   expect(sent[0].owning_task_ref).toBe('task:inquiry-creation');
 });
@@ -841,4 +841,150 @@ test('supervision: a slow control does not disable another inquiry group', async
     await expect(b).toContainText('Supervision paused');
   } finally { release(); }
   await expect(a).toContainText('Supervision paused');
+});
+
+test('inquiry creation browser: saved roster, lost acknowledgment and false receipt reuse one admission', async ({ page }, testInfo) => {
+  await installDeterministicLattice(page);
+  const requests: Record<string, unknown>[] = [];
+  const admissions = new Map<string, Record<string, unknown>>();
+  await page.route('**/api/v1/inquiry-groups**', async route => {
+    if (route.request().method() === 'GET') return json(route, { items: [...admissions.values()] });
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    requests.push(body);
+    const key = String(body.idempotency_key);
+    if (!admissions.has(key)) admissions.set(key, { ...supervisionFixture('inquiry_group_created'),
+      request: body, members: [], available_children: body.children });
+    if (requests.length === 1) return route.abort('connectionreset');
+    if (requests.length === 2) return json(route, {}); // False success cannot erase the pending request.
+    return json(route, admissions.get(key));
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Supervised creation fixture');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  await surface.getByText('Start a supervised inquiry', { exact: true }).click();
+  const form = page.getByRole('form', { name: 'New supervised inquiry' });
+  await form.getByLabel('Assignment', { exact: true }).fill('Research competing architectures independently, then compare.');
+  const first = form.getByRole('group', { name: 'Participant 1', exact: true });
+  await first.getByLabel('Model', { exact: true }).fill('claude-fable-5-2');
+  await first.getByLabel('Reasoning').selectOption('max');
+  await form.getByRole('button', { name: 'Add participant' }).click();
+  const second = form.getByRole('group', { name: 'Participant 2', exact: true });
+  await second.getByLabel('Model', { exact: true }).fill('gpt-6-astra');
+  await second.getByLabel('Reasoning').selectOption('ultra');
+  await second.getByLabel('Participant assignment').fill('Develop an independent adversarial synthesis.');
+  await page.reload();
+  await surface.getByText('Start a supervised inquiry', { exact: true }).click();
+  await expect(first.getByLabel('Model', { exact: true })).toHaveValue('claude-fable-5-2');
+  await expect(second.getByLabel('Participant assignment')).toHaveValue('Develop an independent adversarial synthesis.');
+  const composerOverlapsForm = await form.evaluate(element => {
+    const form = element.getBoundingClientRect();
+    const composer = document.querySelector('.composer')?.getBoundingClientRect();
+    return Boolean(composer && Math.min(form.right, composer.right) > Math.max(form.left, composer.left) &&
+      Math.min(form.bottom, composer.bottom) > Math.max(form.top, composer.top));
+  });
+  expect(composerOverlapsForm, 'The composer must not cover the inquiry form').toBe(false);
+  await form.getByLabel('Assignment', { exact: true }).click();
+  await expect(form.getByLabel('Assignment', { exact: true })).toBeFocused();
+  await page.screenshot({ path: testInfo.outputPath('inquiry-creation.png'), fullPage: true });
+  await form.getByRole('button', { name: 'Start supervised inquiry', exact: true }).click();
+  await expect(surface.getByRole('alert')).toContainText('Could not confirm inquiry creation');
+  await page.reload();
+  await expect(form.getByLabel('Assignment', { exact: true })).toBeDisabled();
+  await form.getByRole('button', { name: 'Retry creation confirmation' }).click();
+  await expect(surface.getByRole('alert')).toContainText('acknowledgment does not identify');
+  await expect(form.getByLabel('Assignment', { exact: true })).toBeDisabled();
+  await form.getByRole('button', { name: 'Retry creation confirmation' }).click();
+  await expect(form).not.toBeVisible();
+  expect(requests).toHaveLength(3);
+  expect(requests[1]).toEqual(requests[0]);
+  expect(requests[2]).toEqual(requests[0]);
+  expect(admissions.size).toBe(1);
+  expect(requests[0].members).toEqual([]);
+  expect(requests[0].owning_task_ref).toBe('task:inquiry:' + requests[0].idempotency_key);
+  const children = requests[0].children as Array<{ assignment: string; route: Record<string, unknown> }>;
+  expect(children[0].route).toMatchObject({ provider: 'anthropic', model: 'claude-fable-5-2', effort: 'max',
+    network_policy: 'provider_managed', tools: ['WebSearch', 'WebFetch'] });
+  expect(children[1].route).toMatchObject({ provider: 'openai', model: 'gpt-6-astra', effort: 'ultra',
+    response_transport: 'native-text', tools: ['web_search'] });
+  expect(children[1].assignment).toBe('Develop an independent adversarial synthesis.');
+  await expect(surface).toContainText('claude-fable-5-2 / inquiry');
+  await expect(surface).toContainText('waiting for the lieutenant to create this conversation');
+});
+
+test('inquiry creation browser: provider failure is recoverable and storage refusal prevents dispatch', async ({ page }) => {
+  await installDeterministicLattice(page);
+  let unavailable = true;
+  let submissions = 0;
+  await page.route('**/api/v1/routes', async route => {
+    if (unavailable) return json(route, { detail: 'planted model catalogue outage' }, 503);
+    return json(route, [{ provider_code: 'anthropic', harness: 'claude', installed: true,
+      supported_models: ['opus'], model_code: 'opus', qualified: true, qualified_profiles: ['compiled-fresh'], proof_limits: [] }]);
+  });
+  await page.route('**/api/v1/inquiry-groups', async route => {
+    if (route.request().method() === 'GET') return json(route, { items: [] });
+    submissions++;
+    return json(route, { detail: 'This request must not reach the backend' }, 500);
+  });
+  await page.addInitScript(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key: string, value: string) {
+      if (key.startsWith('lattice.inquiry-creation.v1:')) throw new Error('planted browser storage refusal');
+      return original.call(this, key, value);
+    };
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Creation refusal fixture');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  await surface.getByText('Start a supervised inquiry', { exact: true }).click();
+  const form = page.getByRole('form', { name: 'New supervised inquiry' });
+  await expect(surface.getByRole('alert')).toContainText('Model choices unavailable');
+  await expect(form.getByRole('button', { name: 'Start supervised inquiry', exact: true })).toBeDisabled();
+  unavailable = false;
+  await surface.getByRole('button', { name: 'Retry model choices' }).click();
+  await form.getByLabel('Assignment', { exact: true }).fill('Do not launch without retaining the request.');
+  await form.getByRole('button', { name: 'Start supervised inquiry', exact: true }).click();
+  await expect(surface.getByRole('alert')).toContainText('draft could not be saved');
+  expect(submissions).toBe(0);
+});
+
+test('inquiry creation browser: provider-specific research routes retain the selected models', async ({ page }, testInfo) => {
+  await installDeterministicLattice(page);
+  const choices = [
+    { provider_code: 'google', harness: 'antigravity', supported_models: ['gemini-4-hydrogen-xhigh'] },
+    { provider_code: 'xai', harness: 'grok', supported_models: ['grok-4.7'] },
+    { provider_code: 'meta', harness: 'muse', supported_models: ['muse-spark-1.3-contributor'] },
+  ];
+  await page.route('**/api/v1/routes', route => json(route, choices.map(choice => ({ ...choice,
+    installed: true, qualified: true, model_code: choice.supported_models[0], official_cli: choice.harness,
+    qualified_profiles: ['compiled-fresh', 'research-fresh'], proof_limits: [] }))));
+  let submitted: Record<string, unknown> | null = null;
+  await page.route('**/api/v1/inquiry-groups', async route => {
+    if (route.request().method() === 'GET') return json(route, { items: [] });
+    submitted = route.request().postDataJSON() as Record<string, unknown>;
+    return json(route, { ...supervisionFixture('inquiry_group_research'), request: submitted, members: [] });
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Research route fixture');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  await page.getByText('Start a supervised inquiry', { exact: true }).click();
+  const form = page.getByRole('form', { name: 'New supervised inquiry' });
+  await form.getByLabel('Assignment', { exact: true }).fill('Investigate public primary sources independently.');
+  await form.getByRole('group', { name: 'Participant 1', exact: true }).getByLabel('Provider').selectOption('google');
+  await expect(form).toContainText('Reasoning: xhigh');
+  await form.getByRole('button', { name: 'Add participant' }).click();
+  await form.getByRole('group', { name: 'Participant 2', exact: true }).getByLabel('Provider').selectOption('xai');
+  await form.getByRole('button', { name: 'Add participant' }).click();
+  const muse = form.getByRole('group', { name: 'Participant 3', exact: true });
+  await muse.getByLabel('Provider').selectOption('meta');
+  await muse.getByLabel('Reasoning').selectOption('xhigh');
+  await form.getByRole('button', { name: 'Start supervised inquiry', exact: true }).click();
+  await expect(form).not.toBeVisible();
+  expect(submitted).not.toBeNull();
+  const routes = (submitted!.children as Array<{ route: Record<string, unknown> }>).map(child => child.route);
+  expect(routes[0]).toMatchObject({ provider: 'google', model: 'gemini-4-hydrogen-xhigh', effort: 'xhigh', tools: ['read_url'], network_policy: 'provider_managed' });
+  expect(routes[1]).toMatchObject({ provider: 'xai', model: 'grok-4.7', tools: ['web_search', 'web_fetch'], response_transport: 'native-text' });
+  expect(routes[2]).toMatchObject({ provider: 'meta', model: 'muse-spark-1.3-contributor', effort: 'xhigh', tools: ['web_search'], response_transport: 'structured' });
+  await testInfo.attach('submitted-inquiry.json', { body: JSON.stringify(submitted, null, 2), contentType: 'application/json' });
 });

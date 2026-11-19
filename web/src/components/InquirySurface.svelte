@@ -3,6 +3,7 @@
   import { api, ApiError, post } from '../api';
   import { controlIntent, controlStateObserved, groupState, parseInquiryGroups, validControl, type GroupControlAction, type GroupControlIntent, type InquiryGroup } from '../inquiryGroups';
   import { renderMarkdown } from '../renderMarkdown';
+  import InquiryCreation from './InquiryCreation.svelte';
 
   export let projectId: string;
   export let selectedConversationId: string | null = null;
@@ -138,7 +139,7 @@
     } catch (cause: unknown) { persistenceError = `Saved inquiry draft unavailable: ${failure(cause)}`; }
     void refresh();
     stream = new EventSource(`/api/v1/projects/${encodeURIComponent(projectId)}/events/stream?after=0`);
-    for (const event of ['inquiry.created', 'inquiry.operator-request', 'inquiry.decision', 'inquiry.action-result', 'inquiry.settled', 'inquiry.control', 'inquiry.checkpoint', 'inquiry.direction', 'inquiry-group.created', 'inquiry-group.operator-bound', 'inquiry-group.member-linked', 'inquiry-group.checkpoint', 'inquiry-group.control', 'inquiry-group.settled', 'inquiry-group.stop-error', 'inquiry-group.stop-ack', 'conversation.request-admitted', 'conversation.execution-bound', 'conversation.round-completed', 'conversation.needs-attention']) stream.addEventListener(event, () => { void refresh(); });
+    for (const event of ['inquiry.created', 'inquiry.operator-request', 'inquiry.decision', 'inquiry.action-result', 'inquiry.settled', 'inquiry.control', 'inquiry.checkpoint', 'inquiry.direction', 'inquiry-group.created', 'inquiry-group.operator-bound', 'inquiry-group.member-linked', 'inquiry-group.member-created', 'inquiry-group.scheduling', 'inquiry-group.checkpoint', 'inquiry-group.control', 'inquiry-group.settled', 'inquiry-group.stop-error', 'inquiry-group.stop-ack', 'conversation.request-admitted', 'conversation.execution-bound', 'conversation.round-completed', 'conversation.needs-attention']) stream.addEventListener(event, () => { void refresh(); });
     stream.onerror = () => { liveError = 'Live inquiry updates interrupted. Showing last retrieved state; reconnecting…'; };
     stream.onopen = () => { liveError = ''; void refresh(); };
   });
@@ -169,9 +170,12 @@
       </div>
       {#if group.working_checkpoint?.content}<details><summary>Lieutenant working checkpoint</summary><div class="markdown">{@html renderMarkdown(group.working_checkpoint.content)}</div></details>{/if}
       {#if group.report}<details open={group.state === 'needs_attention'}><summary>{group.state === 'completed' ? 'Inquiry result' : 'Lieutenant report'}</summary><div class="markdown">{@html renderMarkdown(group.report)}</div></details>{/if}
+      {#each group.available_children ?? [] as child (child.key)}
+        <section class="member"><strong>{child.title}</strong><p>Approved · waiting for the lieutenant to create this conversation.</p></section>
+      {/each}
       {#each group.members as member (member.key)}
         <section class="member" aria-label={`Participant ${member.key}`}>
-          <header><strong>{member.key}</strong><span>{member.phase === 'unassigned' ? 'Not delegated yet' : label(member.phase)}</span></header>
+          <header><strong>{group.request.children?.find(child => child.key === member.key)?.title ?? member.key}</strong><span>{member.phase === 'unassigned' ? 'Not delegated yet' : label(member.phase)}</span></header>
           <nav aria-label={`${member.key} conversations`}><a href={link(member.respondent_conversation_id)}>Respondent conversation</a>{#if member.operator_conversation_id}<a href={link(member.operator_conversation_id)}>Asker conversation</a>{/if}</nav>
           {#if member.working_checkpoint?.content}<details><summary>Asker working checkpoint</summary><div class="markdown">{@html renderMarkdown(member.working_checkpoint.content)}</div></details>{/if}
           {#if member.report}<details><summary>Participant report</summary><div class="markdown">{@html renderMarkdown(member.report)}</div></details>{/if}
@@ -193,10 +197,11 @@
       {#if item.report}<details open={item.state === 'needs_attention'}><summary>{item.state === 'completed' ? 'Result' : 'Latest report'}</summary><div class="markdown">{@html renderMarkdown(item.report)}</div></details>{/if}
     </article>
   {/each}
+  <InquiryCreation {projectId} {selectedConversationId} onCreated={refresh} />
   {#if selectedConversationId}
     <details><summary>Delegate the selected conversation to Sol</summary>
       <p class="muted">Sol will conduct the consultation, ask follow-ups and handle recovery. You can enter either conversation or pause its asker.</p>
-      <form on:submit|preventDefault={create}>
+      <form on:submit|preventDefault={create} aria-label="Delegate selected conversation">
         <label>Inquiry assignment<textarea rows="4" bind:value={assignment} on:input={event => { assignment = event.currentTarget.value; save(); }} required></textarea></label>
         <label>Source and action boundaries<textarea rows="3" bind:value={authorization} on:input={event => { authorization = event.currentTarget.value; save(); }} required></textarea></label>
         <button disabled={Boolean(busy) || !assignment.trim() || !authorization.trim()}>{busy === 'create' ? 'Starting asker…' : 'Start Sol asker'}</button>
@@ -206,6 +211,8 @@
 </section>
 
 <style>
+  /* A second editor must not be covered by the main sticky composer. */
+  :global(.conversation:has(.inquiry-surface details[open] form) .composer) { position:static; }
   .inquiry-surface { border-bottom:1px solid var(--border,#30353e); padding:1rem 0; }
   header,nav,.actions { display:flex; align-items:baseline; flex-wrap:wrap; gap:.75rem; }
   header { height:auto; min-height:0; padding:0; border:0; background:transparent; }
