@@ -5,12 +5,15 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
+import tempfile
 
 import pytest
 
 from lattice import backup_allocation
 from lattice.recovery_references import iter_referenced_blob_digests
-from lattice.snapshot_index import JobResources, SnapshotIndex
+from lattice.snapshot_index import JobResources, SnapshotIndex, SnapshotResourceRefusal
 
 
 pytestmark = pytest.mark.contract
@@ -19,6 +22,22 @@ SUFFIXES = ("", "-journal", "-wal", "-shm")
 
 def family(path):
     return {Path(str(path) + suffix) for suffix in SUFFIXES}
+
+
+def isolated_spool_check(tmp_path, name, *arguments):
+    # The production guard deliberately charges process-wide unlinked files.
+    # Run bounded spool assertions in their own process so unrelated pytest
+    # captures/earlier tests cannot consume this synthetic operation's budget.
+    script = '''import importlib.util,json,sys
+from pathlib import Path
+spec=importlib.util.spec_from_file_location('spool_assertions',sys.argv[1])
+module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+getattr(module,sys.argv[2])(Path(sys.argv[3]),*json.loads(sys.argv[4]))
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', script, str(Path(__file__).resolve()),
+                             name, str(tmp_path), json.dumps(arguments)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout
 
 
 class AdmittedNames:
@@ -144,6 +163,10 @@ def test_explicit_path_requires_absolute_path_and_directory(tmp_path):
 
 
 def test_default_spool_cleanup_and_resource_ownership_are_preserved(tmp_path):
+    isolated_spool_check(tmp_path, '_check_default_spool_cleanup')
+
+
+def _check_default_spool_cleanup(tmp_path):
     retained = tmp_path / "unrelated"
     retained.write_bytes(b"keep")
     resources = JobResources(directory=tmp_path, max_spool_bytes=8 * 1024 * 1024)
@@ -187,6 +210,10 @@ def reference_fixture(tmp_path, fault):
 @pytest.mark.oracle
 @pytest.mark.parametrize("fault", [None, "missing", "hash"])
 def test_real_reference_iterator_uses_explicit_spool_and_keeps_failure_seams(tmp_path, fault):
+    isolated_spool_check(tmp_path, '_check_reference_iterator', fault)
+
+
+def _check_reference_iterator(tmp_path, fault):
     source, blobs, expected = reference_fixture(tmp_path, fault)
     before = source.read_bytes()
     home = tmp_path / "spools"
@@ -209,6 +236,10 @@ def test_real_reference_iterator_uses_explicit_spool_and_keeps_failure_seams(tmp
 
 
 def test_explicit_reference_iterator_close_releases_resources_and_retains_spool(tmp_path):
+    isolated_spool_check(tmp_path, '_check_iterator_close')
+
+
+def _check_iterator_close(tmp_path):
     source, blobs, expected = reference_fixture(tmp_path, None)
     home = tmp_path / "spools"
     home.mkdir()
@@ -224,3 +255,16 @@ def test_explicit_reference_iterator_close_releases_resources_and_retains_spool(
         assert not resources.paths and resources.opened == resources.closed == 1
         assert db.execute("SELECT count(*) FROM workflow_commands").fetchone()[0] == 2
     assert path.is_file() and set(home.iterdir()) == {path}
+
+
+def test_parent_anonymous_files_cannot_mask_isolated_spool_assertions(tmp_path):
+    direct, isolated = tmp_path/'direct', tmp_path/'isolated'
+    direct.mkdir()
+    isolated.mkdir()
+    with tempfile.TemporaryFile() as unrelated:
+        unrelated.truncate(9 * 1024 * 1024)
+        assert os.fstat(unrelated.fileno()).st_nlink == 0
+        # Confirm that the real unchanged guard sees the planted parent input.
+        with pytest.raises(SnapshotResourceRefusal, match='known/anonymous spool'):
+            _check_default_spool_cleanup(direct)
+        isolated_spool_check(isolated, '_check_default_spool_cleanup')
