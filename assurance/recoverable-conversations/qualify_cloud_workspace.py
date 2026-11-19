@@ -47,11 +47,24 @@ def runtime_binding():
     executable = Path(shutil.which('codex') or '').resolve()
     if not executable.is_file():
         raise RuntimeError('The selected official Codex CLI is unavailable.')
+    # Match this Linux launcher's inspected createRequire/vendor resolution;
+    # hashing codex.js alone would not bind the native executable it launches.
+    native = executable
+    if executable.suffix == '.js':
+        query = ('const {createRequire}=require("node:module"), p=require("node:path");'
+                 'const r=createRequire(process.argv[1]);let vendor;'
+                 'try {vendor=p.join(p.dirname(r.resolve("@openai/codex-linux-x64/package.json")),"vendor");}'
+                 'catch(e) {if(e.code!=="MODULE_NOT_FOUND")throw e;vendor=p.join(p.dirname(process.argv[1]),"..","vendor");}'
+                 'console.log(p.join(vendor,"x86_64-unknown-linux-musl","bin","codex"));')
+        native = Path(subprocess.check_output(['node', '-e', query, str(executable)], text=True).strip()).resolve()
+        if not native.is_file():
+            raise RuntimeError('The inspected Linux Codex launcher has no native executable.')
     controllers = {name: digest(Path(__file__).with_name(name).read_bytes()) for name in
                    ('qualify_cloud_workspace.py', 'qualify_live_conversation.py', 'inspect_persistence.py')}
     return {'package': str(package), 'package_files': files,
             'package_sha256': digest(canonical_bytes(files)),
             'provider_executable': str(executable), 'provider_sha256': digest(executable.read_bytes()),
+            'provider_native_executable': str(native), 'provider_native_sha256': digest(native.read_bytes()),
             'provider_version': subprocess.check_output([str(executable), '--version'], text=True).strip(),
             'controllers': controllers, 'data_root': str(LatticeConfig.from_environment().data_root.resolve())}
 
