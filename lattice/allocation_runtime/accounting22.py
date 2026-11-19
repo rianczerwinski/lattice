@@ -352,11 +352,10 @@ class AllocationMonitor(NativeMonitor):
 
 
 def check_trial_pressure(trial, free):
-    # This is shared-volume pressure, never job-exclusive allocation. Other
-    # allocations can stop a trial; concurrent frees can conceal COW growth.
+    # Free-space movement is shared-volume telemetry, not owned allocation.
+    # Enforce the real capacity floor here; the inode ledger independently
+    # enforces positive owned growth and admission retains its atomic lease.
     require(free >= trial['floor_bytes'], 'free_floor')
-    require(trial['admission_free_bytes']-free <= trial['planned_bytes'],
-            'shared_volume_trial_pressure')
     return dict(free_bytes=free, net_pressure_bytes=trial['admission_free_bytes']-free,
                 incremental_physical_bytes=None, basis='shared volume; not exclusive attribution')
 
