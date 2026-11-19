@@ -211,13 +211,19 @@ def test_parent_hash_loops_observe_shared_deadline(tmp_path,monkeypatch):
                 hash_call()
 
 
-def test_actual_independent_legacy_verifier_spool_budget(setup):
+def test_actual_independent_legacy_verifier_spool_budget(setup, monkeypatch):
+    from lattice import migration_permit
+
     env,target=setup
     saved=snapshot(env['config'].data_root)
     with preparation_scope(PreparationLimits(spool_bytes=64*1024*1024,seconds=30)):
         install.verify_candidate_backup(target,saved)
-    with pytest.raises(RuntimeError,match='budget|spool|disk'):
-        with preparation_scope(PreparationLimits(spool_bytes=1,seconds=30)):
+        # Keep the parent able to dispatch: pytest's anonymous capture files
+        # belong to its process. The one-byte limit must reach the actual child
+        # verifier rather than refuse this test before the child is launched.
+        monkeypatch.setattr(migration_permit, 'current_preparation_limits',
+            lambda: PreparationLimits(spool_bytes=1,seconds=30))
+        with pytest.raises(RuntimeError,match='budget|spool|disk'):
             install.verify_candidate_backup(target,saved)
 
 
