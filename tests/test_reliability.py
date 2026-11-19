@@ -1070,6 +1070,8 @@ def test_installer_ignores_unrelated_dirty_files_but_rejects_release_input_drift
 
 @pytest.mark.regression
 def test_installer_rejects_revision_change_during_verification(monkeypatch) -> None:
+    import ops.source_verification as source_checks
+    monkeypatch.setattr(source_checks, 'run_pytest', lambda *args, **kwargs: None)
     monkeypatch.setattr(deployment, "source_python", lambda: Path(__import__("sys").executable))
     revisions = iter(("source-before", "source-after"))
     monkeypatch.setattr(deployment, "git_revision", lambda _root: next(revisions))
