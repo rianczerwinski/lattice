@@ -852,12 +852,12 @@ async def test_restored_terminal_queue_keeps_frontier_and_detached_authority(lat
 
     entered = threading.Event()
     release = threading.Event()
-    reindex = ObservationStore.reindex
+    reindex = ObservationStore.reindex_steps
     def held_index(observations, *args, **kwargs):
         entered.set()
         assert release.wait(10), 'test did not release index worker'
-        return reindex(observations, *args, **kwargs)
-    monkeypatch.setattr(ObservationStore, 'reindex', held_index)
+        return (yield from reindex(observations, *args, **kwargs))
+    monkeypatch.setattr(ObservationStore, 'reindex_steps', held_index)
     def forbidden(*args, **kwargs):
         raise AssertionError('historical startup acquired original execution authority')
     monkeypatch.setattr('lattice.supervisor.invoke_subscription', forbidden)
