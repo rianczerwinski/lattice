@@ -5,9 +5,11 @@ No provider, service or timeout15 process fixture is started by these tests.
 """
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import plistlib
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,7 +34,8 @@ def publication(tmp_path, monkeypatch):
     for key, value in {'LAUNCH_AGENTS': tmp_path/'agents', 'LOG_ROOT': tmp_path/'logs',
                        'DEFAULT_DATA_ROOT': tmp_path/'data', 'CURRENT_LINK': tmp_path/'current'}.items():
         monkeypatch.setattr(i, key, value)
-    monkeypatch.setattr(i.sys, 'platform', 'darwin')
+    monkeypatch.setattr(i, 'sys', SimpleNamespace(**{**vars(sys), 'platform': 'darwin'}))
+    monkeypatch.setattr(i, 'sync_file', os.fsync)
     monkeypatch.setattr(i, 'required_binary', lambda _: Path('/fixture/outport'))
     monkeypatch.setattr(i, 'runtime_path', lambda: '/fixture/bin:/usr/bin')
     monkeypatch.setattr(i, 'scheduled_components', lambda target: {'home': target/'scheduled'})
@@ -49,6 +52,13 @@ def publication(tmp_path, monkeypatch):
 
     monkeypatch.setattr(i, 'reload_job', reload)
     return tmp_path/'new-runtime', events
+
+
+def test_publication_fixture_preserves_the_actual_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    publication.__wrapped__(tmp_path, monkeypatch)
+    assert sys.platform == 'linux'
+    assert i.sys.platform == 'darwin'
 
 
 @pytest.mark.parametrize('mode', ['paired', 'service-only-preserve-backup'])
