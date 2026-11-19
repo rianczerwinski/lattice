@@ -1,5 +1,6 @@
 """Actual default rehearsal and canonical subprocess publication share initialization."""
 from contextlib import closing
+from collections import Counter
 import json
 import shutil
 import sqlite3
@@ -37,6 +38,13 @@ def test_default_frozen17_rehearsal_then_actual_publication(lattice_env, candida
     env, target = lattice_env, candidate
     root = env['config'].data_root
     monkeypatch.setenv('PYTHONPATH', str(install.SOURCE_ROOT))
+    original_profiles = install.candidate_provider_profile_catalog(target)
+    population = lambda values: Counter((p['provider_code'], p['harness'], p['model_code']) for p in values)
+    original_population = population(original_profiles.values())
+    # The planted model joins the same provider definitions as its adjacent
+    # seed model, including any admitted transport/operator variants.
+    variants = original_population[('openai', 'codex', 'gpt-5.5')]
+    assert variants > 0
     add_candidate_profile(target)
     monkeypatch.setattr(install, 'DEFAULT_DATA_ROOT', root)
     monkeypatch.setattr(install, 'AXISVI_ROOT', tmp_path/'axis')
@@ -60,9 +68,9 @@ def test_default_frozen17_rehearsal_then_actual_publication(lattice_env, candida
         immutable = file_hashes(saved)
         status = Maintenance(env['store']).status()
         profiles = install.candidate_provider_profile_catalog(runtime)
-        with closing(sqlite3.connect(root/'lattice.sqlite3')) as db:
-            count = db.execute('SELECT count(*) FROM provider_profiles').fetchone()[0]
-        assert len(profiles) == count+1
+        # Catalog membership participates in profile identity. Adding a model
+        # may change existing IDs; compare the planted model population here.
+        assert population(profiles.values()) == original_population + Counter({('openai', 'codex', 'gpt-5.7-sol'): variants})
         install.default_candidate_verification(runtime, saved)
         baseline.verify(root, catalog={})
         assert file_hashes(saved) == immutable
@@ -77,7 +85,7 @@ def test_default_frozen17_rehearsal_then_actual_publication(lattice_env, candida
     # A release is the installer's explicit lifecycle transition, after outcome verification.
     assert Maintenance(env['store']).status()['phase'] == 'serving'
     with closing(sqlite3.connect(root/'lattice.sqlite3')) as db:
-        assert db.execute("SELECT count(*) FROM provider_profiles WHERE model_code='gpt-5.7-sol'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM provider_profiles WHERE model_code='gpt-5.7-sol'").fetchone()[0] == variants
     outcomes = list((root/'acceptance/canonical-migrations').glob('*/outcome.json'))
     assert len(outcomes) == 1
     assert json.loads(outcomes[0].read_bytes())['proof'] == 'actual-canonical-rows-prefixes-catalog-and-independent-ledger'
@@ -137,7 +145,7 @@ def test_ordinary_foreign_hold_still_refuses_profile_initialization(setup, tmp_p
         # Source code changes force explicit initialization; ordinary open remains inspection only.
         add_candidate_profile(target)
         import subprocess
-        result = subprocess.run([str(target/'.venv/bin/python'), '-c',
+        result = subprocess.run([str(target/'.venv/bin/python'), '-I', '-c',
             'import sys;from pathlib import Path;from lattice import LatticeStore,LatticeConfig;'
             'LatticeStore(LatticeConfig(data_root=Path(sys.argv[1]),axisvi_root=None))', str(root)], cwd=target, capture_output=True)
         assert result.returncode != 0
