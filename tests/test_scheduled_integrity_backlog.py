@@ -1,14 +1,23 @@
 """Native backlog remains healthy across bounded scheduling opportunities."""
 from contextlib import closing
+from types import SimpleNamespace
 
-from lattice import backup_integrity as integrity, backup_operator as operator
+import pytest
+
+from lattice import backup_integrity as integrity, backup_operator as operator, backup_pressure
 from lattice.repository_checkpoint import Checkpoints
 from lattice.repository_verification import health, scrub_state
 from lattice.snapshot_repository import Repository, identity
+from lattice.snapshot_index import SnapshotResourceRefusal
 from test_scheduled_integrity import native, note, reservation, settings
 
 
 def test_native_healthy_backlog_advances_without_replaying_completed_units(tmp_path, monkeypatch):
+    # This exercises continuation under healthy resource inputs. Shared-volume
+    # movement from other jobs must not select a different test scenario.
+    # Native I/O remains real; the pressure refusals are exercised separately.
+    usage = backup_pressure.shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(backup_pressure, 'shutil', SimpleNamespace(disk_usage=lambda _: usage))
     repo = native(tmp_path)
     source = tmp_path/'source'
     source.mkdir()
@@ -54,3 +63,17 @@ def test_native_healthy_backlog_advances_without_replaying_completed_units(tmp_p
             assert health(store)['state'] == 'healthy'
             assert not scrub_state(store)['pending']
         note(tmp_path, 'bounded-cycle-progress-and-zero-work-deferral', reads=reads, coverage=deferred['coverage'])
+
+
+@pytest.mark.parametrize('fault', ['growth', 'floor'])
+def test_native_phase_pressure_still_refuses_declared_limits(tmp_path, monkeypatch, fault):
+    mib = 1024 * 1024
+    free = [512 * mib]
+    monkeypatch.setattr(backup_pressure, 'shutil', SimpleNamespace(
+        disk_usage=lambda _: SimpleNamespace(free=free[0])))
+    growth_limit = (128 if fault == 'growth' else 1024) * mib
+    pressure = backup_pressure.PhasePressure(tmp_path, growth_bytes=growth_limit, min_free_bytes=128 * mib)
+    free[0] = (512 - 129) * mib if fault == 'growth' else 127 * mib
+    cause = r'shared-volume (?:growth|pressure) budget' if fault == 'growth' else 'operating reserve'
+    with pytest.raises(SnapshotResourceRefusal, match=cause):
+        pressure.check(force=True)
