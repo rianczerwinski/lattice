@@ -78,7 +78,14 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
     checkout = str(root.resolve())
     if checkout in ancestors:
         raise RuntimeError('recursive source verification of the same checkout refused; stub the source-check helper in orchestration tests')
-    binding = dict(binding, pytest_arguments=list(arguments))
+    # Direct script children start with their script directory, and an editable
+    # environment may otherwise resolve Lattice from a different checkout.
+    inherited_pythonpath = os.environ.get('PYTHONPATH', '')
+    pythonpath = checkout + (os.pathsep + inherited_pythonpath if inherited_pythonpath else '')
+    binding = dict(binding, pytest_arguments=list(arguments), source_imports={
+        'protocol': 1, 'root': checkout,
+        'pythonpath_sha256': hashlib.sha256(_json(pythonpath)).hexdigest(),
+    })
     identity = hashlib.sha256(_json(binding)).hexdigest()
     home = root / ".pytest_cache" / "lattice-source" / identity
     home.mkdir(parents=True, exist_ok=True)
@@ -92,6 +99,7 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
         CHECKPOINT_ENV: str(home),
         ACTIVE_ROOTS_ENV: json.dumps([*ancestors, checkout]),
         "PYTHONPYCACHEPREFIX": str(home / "bytecode"),
+        "PYTHONPATH": pythonpath,
     })
     # Retain source-local fixtures outside pytest's shared rotation. Avoid
     # nesting them under the long hash bank: native SQLite VFS paths are bounded.

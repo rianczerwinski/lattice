@@ -67,6 +67,41 @@ def test_nested():
     assert json.loads((home / 'summary.json').read_bytes())['completed'] == 1
 
 
+def test_direct_script_child_imports_qualified_checkout_before_ambient_pythonpath(tmp_path, monkeypatch):
+    environment(monkeypatch)
+    root = fixture(tmp_path, '''from pathlib import Path
+import subprocess,sys
+def test_direct_child():
+    result = subprocess.run([sys.executable,"-B",str(Path("scripts/probe.py").resolve())],
+        check=True,capture_output=True,text=True)
+    Path("observed-origin").write_text(result.stdout)
+    assert Path(result.stdout.strip()).resolve() == Path("source_identity.py").resolve()
+''')
+    (root / 'source_identity.py').write_text('MARKER="qualified checkout"\n')
+    scripts = root / 'scripts'
+    scripts.mkdir()
+    (scripts / 'probe.py').write_text('from pathlib import Path\nimport source_identity\nprint(Path(source_identity.__file__).resolve())\n')
+    ambient = tmp_path / 'ambient'
+    ambient.mkdir()
+    (ambient / 'source_identity.py').write_text('MARKER="unrelated editable checkout"\n')
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join([str(ambient), os.environ['PYTHONPATH']]))
+    home = run_pytest(root, Path(sys.executable), {'fixture': 'direct-child-source-binding'})
+    assert Path((root / 'observed-origin').read_text().strip()) == root / 'source_identity.py'
+    assert json.loads((home / 'binding.json').read_bytes())['source_imports']['root'] == str(root.resolve())
+
+
+def test_child_import_environment_change_cannot_reuse_old_outcomes(tmp_path, monkeypatch):
+    environment(monkeypatch)
+    root = fixture(tmp_path, 'def test_count():\n    with open("dispatches","a") as out: out.write("once\\n")\n')
+    first = run_pytest(root, Path(sys.executable), {'fixture': 'child-import-context'})
+    assert run_pytest(root, Path(sys.executable), {'fixture': 'child-import-context'}) == first
+    assert (root / 'dispatches').read_text().splitlines() == ['once']
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join([str(tmp_path / 'another-path'), os.environ['PYTHONPATH']]))
+    second = run_pytest(root, Path(sys.executable), {'fixture': 'child-import-context'})
+    assert second != first
+    assert (root / 'dispatches').read_text().splitlines() == ['once', 'once']
+
+
 def test_completed_tests_are_reused_but_failed_tests_are_retried(tmp_path, monkeypatch):
     environment(monkeypatch)
     root = fixture(tmp_path, '''from pathlib import Path
