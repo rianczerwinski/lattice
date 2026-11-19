@@ -24,8 +24,16 @@ def _groups(conn, project_id):
         yield row['subject_id'], request
 
 
-def _scope(conn, group_id, request):
+def _respondents(conn, group_id, request):
     respondents = [member['respondent_conversation_id'] for member in request['members']]
+    respondents.extend(json.loads(row[0])['respondent_conversation_id'] for row in conn.execute(
+        "SELECT payload_json FROM events WHERE subject_type='inquiry-group' AND subject_id=? "
+        "AND event_type='inquiry-group.member-created' ORDER BY seq", (group_id,)))
+    return respondents
+
+
+def _scope(conn, group_id, request):
+    respondents = _respondents(conn, group_id, request)
     operators = []
     settings = request.get('scheduling')
     for row in conn.execute("SELECT event_type,payload_json FROM events WHERE subject_type='inquiry-group' "
@@ -77,7 +85,7 @@ def admission(conn, invocation_id):
     if row is None:
         return None
     for group_id, request in _groups(conn, row['project_id']):
-        if not any(member['respondent_conversation_id'] == row['conversation_id'] for member in request['members']):
+        if row['conversation_id'] not in _respondents(conn, group_id, request):
             continue
         status = _status(conn, group_id, request)
         provider = json.loads(row['route_json'])['provider']
@@ -94,7 +102,7 @@ def enforce(conn, invocation_id):
 
 def group_status(conn, group_id, request):
     status = _status(conn, group_id, request)
-    respondents = [member['respondent_conversation_id'] for member in request['members']]
+    respondents = _respondents(conn, group_id, request)
     slots = ','.join('?' for _ in respondents)
     waiting = []
     for row in conn.execute("SELECT i.invocation_id,i.route_json,r.conversation_id FROM conversation_rounds r "

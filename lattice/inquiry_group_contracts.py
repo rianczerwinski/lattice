@@ -21,6 +21,15 @@ class InquiryScheduling(StrictModel):
     max_per_provider: int = Field(default=2, ge=1, le=64, strict=True)
 
 
+class InquiryChild(StrictModel):
+    """An owner-declared conversation the lieutenant may materialize later."""
+    key: str = Field(min_length=1, max_length=100, pattern=r'^[a-zA-Z0-9_-]+$')
+    title: str = Field(min_length=1, max_length=300)
+    assignment: str = Field(min_length=1, max_length=200_000)
+    route: ProviderRoute
+    operator_route: ProviderRoute = Field(default_factory=lambda: InquiryCreate.model_fields['operator_route'].default_factory())
+
+
 class InquiryGroupCreate(StrictModel):
     contract_version: Literal['InquiryGroup/1.0'] = 'InquiryGroup/1.0'
     project_id: str
@@ -29,7 +38,8 @@ class InquiryGroupCreate(StrictModel):
     authorization: str = Field(min_length=1, max_length=100_000)
     # The caller supplies the chosen contact model; no silent model substitution.
     operator_route: ProviderRoute
-    members: list[InquiryMember] = Field(min_length=1, max_length=64)
+    members: list[InquiryMember] = Field(default_factory=list, max_length=64)
+    children: list[InquiryChild] = Field(default_factory=list, max_length=64)
     scheduling: InquiryScheduling | None = None
     idempotency_key: str = Field(min_length=8, max_length=250)
 
@@ -37,13 +47,16 @@ class InquiryGroupCreate(StrictModel):
     def scoped_roster(self):
         if self.operator_route.execution_profile != 'conversation-operator':
             raise ValueError('lieutenants require the native scoped-tool operator route')
-        for route in [self.operator_route, *(member.operator_route for member in self.members)]:
+        for route in [self.operator_route, *(member.operator_route for member in [*self.members, *self.children])]:
             # Reuse the existing authority compiler, not a second route policy.
             InquiryCreate(project_id=self.project_id, owning_task_ref=self.owning_task_ref,
                 assignment=self.assignment, authorization=self.authorization,
                 respondent_conversation_id='validated-at-admission', operator_route=route,
                 idempotency_key='validate-group-operator')
-        if len({m.key for m in self.members}) != len(self.members):
+        roster = [*self.members, *self.children]
+        if not 1 <= len(roster) <= 64:
+            raise ValueError('an inquiry requires one to 64 approved participants')
+        if len({m.key for m in roster}) != len(roster):
             raise ValueError('participant keys must be unique')
         if len({m.respondent_conversation_id for m in self.members}) != len(self.members):
             raise ValueError('each respondent belongs to one participant')
@@ -51,7 +64,7 @@ class InquiryGroupCreate(StrictModel):
 
 
 class InquiryGroupAction(StrictModel):
-    operation: Literal['member_read', 'member_delegate', 'member_direct', 'member_pause',
+    operation: Literal['member_create', 'member_read', 'member_delegate', 'member_direct', 'member_pause',
         'member_resume', 'member_stop', 'group_configure', 'group_checkpoint', 'group_wait', 'group_finish', 'group_escalate']
     member: str | None = None
     content: str = Field(default='', max_length=200_000)
@@ -68,4 +81,6 @@ class InquiryGroupAction(StrictModel):
             raise ValueError('a participant operation requires its approved roster key')
         if self.operation == 'member_direct' and not self.content:
             raise ValueError('direction must contain the actual instruction')
+        if self.operation == 'member_create' and self.content:
+            raise ValueError('child creation uses the declared assignment; delegate with direction afterwards')
         return self

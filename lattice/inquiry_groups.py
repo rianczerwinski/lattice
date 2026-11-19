@@ -26,7 +26,11 @@ Delegate source investigation to those relationships; choose what needs clarific
 or synthesis from what actually emerges. You may inspect their actual rounds and saved work, direct askers,
 pause/resume/stop a participant, and retain your working checkpoint. Ordinary recovery stays internal. Bring the
 owner only a real intent decision, missing authentication or authority beyond the retained grant.
-Read assignment first. Only approved roster keys are targets. Use act with member_read, member_delegate,
+Read assignment first. Only approved roster keys are targets. member_create materializes an available child
+with its owner's exact route, title and assignment, without sending a request. It cannot add destinations.
+Use member_delegate afterwards to conduct it through its asker. Create synthesis children when their source
+work is ready; preserve independent synthesis conversations and provide deliberate source references.
+Use act with member_read, member_delegate,
 member_direct, member_pause, member_resume or member_stop. Member controls require the observed member event
 cursor; the act expected_revision is the group revision. After mutations use the returned group_revision.
 group_checkpoint records understanding, evidence, open questions and next action. group_wait yields execution;
@@ -72,6 +76,8 @@ class InquiryGroupStore:
         # Neutral new controls preserve earlier creation-receipt identities.
         if request['scheduling'] is None:
             request.pop('scheduling')
+        if not request['children']:
+            request.pop('children')
         gid = 'inquiry_group_' + sha256_bytes(canonical_bytes([value.project_id, value.idempotency_key]))[:32]
         existing = self.events(gid)
         if existing:
@@ -80,12 +86,14 @@ class InquiryGroupStore:
             if self.get(gid)['operator_conversation_id']:
                 return self.get(gid)
         existing_inquiries = self.inquiries.list(value.project_id)
+        parents = set()
         for member in value.members:
             owner = next((i for i in existing_inquiries if member.respondent_conversation_id in
                 (i['respondent_conversation_id'], i['operator_conversation_id'])), None)
             if owner and member.inquiry_id != owner['inquiry_id']:
                 raise LatticeConflict('participant is already controlled; attach its existing inquiry explicitly')
             target = self.conversations.get(member.respondent_conversation_id, limit=1)
+            parents.add(target['parent_conversation_id'])
             if target['project_id'] != value.project_id or target['owning_task_ref'] != value.owning_task_ref:
                 raise LatticeConflict('participant is outside the declared project/owning task')
             if member.inquiry_id:
@@ -104,9 +112,14 @@ class InquiryGroupStore:
                     other = json.loads(row[0])
                     if respondents & {m['respondent_conversation_id'] for m in other['request']['members']}:
                         raise LatticeConflict('participant is already supervised by another group')
+                for row in conn.execute("SELECT payload_json FROM events WHERE event_type='inquiry-group.member-created'"):
+                    if json.loads(row[0])['respondent_conversation_id'] in respondents:
+                        raise LatticeConflict('participant is already supervised by another group')
                 for row in conn.execute("SELECT payload_json FROM events WHERE event_type='inquiry-group.operator-bound'"):
                     if json.loads(row[0])['operator_conversation_id'] in respondents:
                         raise LatticeConflict('another lieutenant cannot be controlled as a participant')
+                    if json.loads(row[0])['operator_conversation_id'] in parents:
+                        raise LatticeConflict('another inquiry group owns this child conversation')
                 self.store._event(conn, project_id=value.project_id, event_type='inquiry-group.created',
                     subject_type='inquiry-group', subject_id=gid, payload={'request': request})
             elif json.loads(previous[0])['request'] != request:
@@ -133,6 +146,7 @@ class InquiryGroupStore:
         state, report, checkpoint = 'provisioning', None, None
         cursor, revision = events[0]['seq'] - 1, events[0]['seq']
         links = {m['key']: m['inquiry_id'] for m in created['request']['members'] if m['inquiry_id']}
+        specs = list(created['request']['members'])
         for event in events[1:]:
             kind, payload = event['event_type'].removeprefix('inquiry-group.'), event['payload']
             if kind == 'operator-bound':
@@ -145,17 +159,19 @@ class InquiryGroupStore:
                 state, report = payload['state'], payload['content']
             elif kind == 'member-linked':
                 links[payload['member']] = payload['inquiry_id']
+            elif kind == 'member-created':
+                specs.append(payload)
             elif kind == 'checkpoint':
                 checkpoint = {'seq': event['seq'], **payload}
             elif kind == 'delivery-ack':
                 cursor = max(cursor, payload['cursor'])
-            if kind in {'operator-bound', 'control', 'settled', 'member-linked', 'checkpoint', 'scheduling'}:
+            if kind in {'operator-bound', 'control', 'settled', 'member-linked', 'member-created', 'checkpoint', 'scheduling'}:
                 revision = event['seq']
             elif kind == 'gateway-intent' and payload['request']['action'] is not None:
                 if payload['request']['action']['operation'] not in ('member_read', 'group_wait'):
                     revision = event['seq']
         members = []
-        for spec in created['request']['members']:
+        for spec in specs:
             iid = links.get(spec['key'])
             inquiry = self.inquiries.get(iid) if iid else None
             members.append({**spec, 'inquiry_id': iid, 'state': inquiry['state'] if inquiry else 'unassigned',
@@ -175,6 +191,8 @@ class InquiryGroupStore:
             'stop_failures': stop_failures, 'stop_error': stop_failures[-1] if stop_failures else None,
             'revision': revision, 'event_cursor': events[-1]['seq'], 'delivery_cursor': cursor,
             'working_checkpoint': checkpoint, 'members': members,
+            'available_children': [c for c in created['request'].get('children', [])
+                if c['key'] not in {m['key'] for m in members}],
             'stop_acknowledged': any(e['event_type'] == 'inquiry-group.stop-ack' for e in events)}
 
     @staticmethod
@@ -205,6 +223,7 @@ class InquiryGroupStore:
                 'checkpoint_seq': checkpoint['seq']}) if checkpoint else None,
             'delivery_cursor': group['delivery_cursor'],
             'scheduling': group['scheduling'],
+            'available_children': group['available_children'],
             'members': [self.member_view(m) for m in group['members']]}
 
     def mailbox(self, group_id, *, limit=32):
@@ -255,6 +274,23 @@ class InquiryGroupOperator:
         if group['state'] != 'active':
             raise LatticeConflict('inquiry group is not active')
         member = next((m for m in group['members'] if m['key'] == action.member), None)
+        if action.operation == 'member_create':
+            if member is not None:
+                if not any(c['key'] == action.member for c in group['request'].get('children', [])):
+                    raise LatticeConflict('target is not an approved child creation')
+                return {'respondent_conversation_id': member['respondent_conversation_id'], 'already_created': True}
+            child = next((c for c in group['available_children'] if c['key'] == action.member), None)
+            if child is None:
+                raise LatticeConflict('target is not an approved child creation')
+            request = group['request']
+            cid = self.conversations.create(ConversationCreate(project_id=request['project_id'],
+                owning_task_ref=request['owning_task_ref'], title=child['title'], route=child['route'],
+                parent_conversation_id=group['operator_conversation_id'],
+                recovery_policy='portable', idempotency_key=group_id + ':child:' + child['key']))['conversation_id']
+            self.groups.append(group_id, 'member-created', {'key': child['key'],
+                'respondent_conversation_id': cid, 'assignment': child['assignment'],
+                'inquiry_id': None, 'operator_route': child['operator_route']}, group_id + ':created:' + child['key'])
+            return {'respondent_conversation_id': cid}
         if action.operation.startswith('member_') and member is None:
             raise LatticeConflict('target is not in the approved participant roster')
         if action.operation == 'member_delegate':
@@ -301,7 +337,8 @@ class InquiryGroupOperator:
         if action.operation in ('group_finish', 'group_escalate'):
             if not action.content:
                 raise LatticeConflict('a substantive report or precise blocker is required')
-            if action.operation == 'group_finish' and any(m['state'] != 'completed' for m in group['members']):
+            if action.operation == 'group_finish' and (group['available_children'] or
+                    any(m['state'] != 'completed' for m in group['members'])):
                 raise LatticeConflict('approved participant assignments are not all completed')
             return self.groups.append(group_id, 'settled', {'state': 'completed' if action.operation == 'group_finish'
                 else 'needs_attention', 'content': action.content}, key)
