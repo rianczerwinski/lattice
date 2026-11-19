@@ -30,6 +30,7 @@ Read assignment first. Only approved roster keys are targets. member_create mate
 with its owner's exact route, title and assignment, without sending a request. It cannot add destinations.
 Use member_delegate afterwards to conduct it through its asker. Create synthesis children when their source
 work is ready; preserve independent synthesis conversations and provide deliberate source references.
+Available child assignments are excerpts. member_read pages a declared child's full assignment before creation.
 Use act with member_read, member_delegate,
 member_direct, member_pause, member_resume or member_stop. Member controls require the observed member event
 cursor; the act expected_revision is the group revision. After mutations use the returned group_revision.
@@ -214,6 +215,10 @@ class InquiryGroupStore:
             'checkpoint_seq': checkpoint['seq']}, offset=offset, characters=characters) if checkpoint else None)
         return result
 
+    def child_view(self, group_id, child, *, offset=0, characters=1000):
+        return {**child, 'assignment': self.excerpt(child['assignment'], offset=offset,
+            characters=characters, source={'group_id': group_id, 'child': child['key']})}
+
     def view(self, group_id):
         group = self.get(group_id)
         checkpoint = group['working_checkpoint']
@@ -223,7 +228,7 @@ class InquiryGroupStore:
                 'checkpoint_seq': checkpoint['seq']}) if checkpoint else None,
             'delivery_cursor': group['delivery_cursor'],
             'scheduling': group['scheduling'],
-            'available_children': group['available_children'],
+            'available_children': [self.child_view(group_id, child) for child in group['available_children']],
             'members': [self.member_view(m) for m in group['members']]}
 
     def mailbox(self, group_id, *, limit=32):
@@ -274,6 +279,11 @@ class InquiryGroupOperator:
         if group['state'] != 'active':
             raise LatticeConflict('inquiry group is not active')
         member = next((m for m in group['members'] if m['key'] == action.member), None)
+        if action.operation == 'member_read' and member is None:
+            child = next((c for c in group['available_children'] if c['key'] == action.member), None)
+            if child is not None:
+                return {'child': self.groups.child_view(group_id, child,
+                    offset=action.offset, characters=action.characters)}
         if action.operation == 'member_create':
             if member is not None:
                 if not any(c['key'] == action.member for c in group['request'].get('children', [])):

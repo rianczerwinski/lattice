@@ -14,10 +14,10 @@ from test_inquiry_groups import Supervisor, actor, setup
 from test_inquiry_scheduling import seal, lease
 
 
-def prepared(env, *, only_children=False, count=1):
+def prepared(env, *, only_children=False, count=1, child_assignment=None):
     _, request = setup(env)
     children = [InquiryChild(key=f'synthesis{n}', title=f'Independent synthesis {n}',
-        assignment=f'Synthesize retained respondent dossiers independently, synthesis {n}.',
+        assignment=child_assignment or f'Synthesize retained respondent dossiers independently, synthesis {n}.',
         route=env['route']) for n in range(count)]
     # A separate owner key and no reused existing members avoid changing the
     # previously admitted group or taking control of its original participants.
@@ -124,6 +124,35 @@ async def test_created_children_share_existing_provider_capacity(lattice_env):
     status = op.groups.get(group['group_id'])['scheduling']
     assert status['active_respondents'] == 2
     assert status['waiting'][0]['conversation_id'] == cids[2]
+
+
+@pytest.mark.asyncio
+async def test_pending_child_assignment_is_bounded_and_fully_pageable_without_creating_it(lattice_env):
+    env = lattice_env
+    text = ''.join(f'Independent source requirement {n}. ' for n in range(700))
+    group, _ = prepared(env, only_children=True, child_assignment=text)
+    op = InquiryGroupOperator(env['store'], Supervisor())
+    gateway, scope = await actor(env, group, op)
+    assignment = await gateway.invoke(scope, InquiryGatewayRequest(request_id='bounded-child-assignment'))
+    excerpt = assignment['available_children'][0]['assignment']
+    assert len(excerpt['content']) <= 1000
+    assert excerpt['content'] == text[:excerpt['next_offset']]
+    assert excerpt['total_characters'] == len(text)
+    assert excerpt['source'] == {'group_id': group['group_id'], 'child': 'synthesis0'}
+    pieces, offset = [], 0
+    while True:
+        result = await gateway.invoke(scope, InquiryGatewayRequest(request_id=f'child-page:{offset}',
+            action=InquiryGroupAction(operation='member_read', member='synthesis0', offset=offset,
+                characters=4000, rationale='Inspect the exact approved source without materializing a conversation.')))
+        page = result['child']['assignment']
+        assert page['offset'] == offset and page['source'] == excerpt['source']
+        pieces.append(page['content'])
+        if page['next_offset'] is None:
+            break
+        offset = page['next_offset']
+    assert ''.join(pieces) == text
+    assert op.groups.get(group['group_id'])['members'] == []
+    assert InquiryStore(env['store']).list() == []
 
 
 def test_roster_validation_and_legacy_request_identity(lattice_env):
