@@ -88,7 +88,7 @@ class InquiryGateway:
             if result is not None:
                 return result
         inquiry = self.validate_actor(scope)
-        mutation = value.action is not None and value.action.operation not in ('read', 'observations', 'diagnostics', 'wait')
+        mutation = value.action is not None and value.action.operation not in ('read', 'observations', 'context', 'diagnostics', 'wait')
         if mutation and value.expected_respondent_revision is None:
             raise LatticeConflict('a mutating gateway action requires the observed respondent revision')
         current = self.inquiries.conversations.get(inquiry['respondent_conversation_id'], limit=1)

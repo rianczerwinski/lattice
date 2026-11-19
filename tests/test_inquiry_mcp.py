@@ -52,6 +52,12 @@ async def test_sdk_tools_hide_authority_and_forward_exact_operation_receipts():
         assert seen[-1]['expected_respondent_revision'] == 19
         assert seen[-1]['action']['member'] == 'approved-key'
         assert seen[-1]['action']['expected_member_cursor'] == 42
+        context = await client.call_tool('act', {'expected_revision': 4,
+            'action': {'operation': 'context', 'content': 'manifest', 'after': 17,
+                'offset': 80, 'characters': 100, 'rationale': 'Inspect retained context.'}})
+        assert not context.is_error
+        assert seen[-1]['action']['operation'] == 'context' and seen[-1]['action']['content'] == 'manifest'
+        assert (seen[-1]['action']['after'], seen[-1]['action']['offset'], seen[-1]['action']['characters']) == (17, 80, 100)
 
 
 @pytest.mark.contract
