@@ -6,11 +6,25 @@ from pathlib import Path
 import plistlib
 import sqlite3
 import subprocess
+import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import pytest
 from ops import install as i
 from ops import installer_backup_preservation as p
+
+
+def test_darwin_fixture_keeps_the_native_interpreter_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    case = Publication('test_success_and_explicitly_unloaded_backup')
+    case.fixture_root = tmp_path
+    try:
+        case.setUp()
+        assert sys.platform == 'linux'
+        assert i.sys.platform == 'darwin'
+    finally:
+        case.doCleanups()
 
 
 class Publication(unittest.TestCase):
@@ -50,7 +64,11 @@ class Publication(unittest.TestCase):
         self.mock(i, 'required_binary', lambda _name: Path('/synthetic/outport'))
         self.mock(i, 'runtime_path', lambda: '/synthetic/path')
         self.mock(i, 'installed_runtime_version', lambda _target: '0.3.1')
-        self.mock(i.sys, 'platform', 'darwin')
+        # Select the controlled publication backend without changing the real
+        # interpreter or other modules' durability/OS decisions. These tests
+        # prove pinned-component preservation, not Darwin drive-cache flushes.
+        self.mock(i, 'sys', SimpleNamespace(**{**vars(sys), 'platform': 'darwin'}))
+        self.mock(i, 'sync_file', os.fsync)
         self.payload = i.plist_payload(i.BACKUP_LABEL, backup=True, target=self.old)
         self.backup.write_bytes(plistlib.dumps(self.payload))
         self.backup.chmod(0o640)
