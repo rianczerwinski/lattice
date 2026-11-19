@@ -1560,7 +1560,11 @@ def provider_runtime_attestations(*, probe_versions: bool) -> list[dict]:
 
     from lattice.execution import installed_adapter_status
 
-    return sorted(installed_adapter_status(probe_versions=probe_versions), key=lambda item: item["provider_code"])
+    # Combined model choices are discovery metadata, not part of the exact
+    # immutable base profile sealed into an installed runtime attestation.
+    statuses = [{key: value for key, value in item.items() if key != 'available_models'}
+        for item in installed_adapter_status(probe_versions=probe_versions)]
+    return sorted(statuses, key=lambda item: item["provider_code"])
 
 
 def runtime_identity(lattice_revision: str, provider_attestations: list[dict]) -> str:

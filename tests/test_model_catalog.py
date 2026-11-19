@@ -61,6 +61,20 @@ def test_model_discovery_adds_choices_without_duplicate_provider_dispatch(monkey
     assert codex['profile_id'] == next(p for p in DEFAULT_ADAPTERS if p.provider_code == 'openai').profile_id
 
 
+def test_combined_model_discovery_does_not_change_exact_runtime_attestations(monkeypatch):
+    from lattice.execution import adapters
+    from lattice.runtime_attestation import validate_provider_attestations
+    from ops.install import provider_runtime_attestations
+    monkeypatch.setattr(adapters.shutil, 'which', lambda _: None)
+    attestations = provider_runtime_attestations(probe_versions=False)
+    assert validate_provider_attestations(attestations) == attestations
+    assert all('available_models' not in row for row in attestations)
+    # Keep unknown fields rejected at the immutable attestation boundary.
+    attestations[0]['available_models'] = ['unbound-model']
+    with pytest.raises(ValueError, match='profile disagrees'):
+        validate_provider_attestations(attestations)
+
+
 @pytest.mark.regression
 @pytest.mark.parametrize("provider,model", [(provider, model) for provider, models in CURRENT_MODELS.items() for model in models])
 def test_catalog_admits_current_models_without_adding_execution_authority(provider, model):
