@@ -179,6 +179,7 @@ def test_wrong_profile_grant_rolls_back_before_any_addition(ready,tmp_path,fault
 
 def test_conflicting_candidate_definition_refuses_before_admission(ready,monkeypatch):
     store,target = ready
+    _prior, actions = publication_seams(monkeypatch, target)
     before = rows(store)
     catalog = install.candidate_provider_profile_catalog(target)
     with store._connect() as db:
@@ -190,6 +191,7 @@ def test_conflicting_candidate_definition_refuses_before_admission(ready,monkeyp
         install.perform_upgrade(target,rollback_snapshot=None,
             verify_candidate=install.default_candidate_verification,before_cutover=lambda:None)
     assert rows(store) == before
+    assert actions == []
     assert not install.maintenance_record_path().exists()
 
 
