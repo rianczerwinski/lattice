@@ -53,15 +53,29 @@ def materialization_lock(home):
 def publish_materialization(stage, destination):
     """Atomically publish without replacing even an empty destination.
 
-    Darwin's rename(2) specifies RENAME_EXCL; sys/stdio.h defines it as 4.
+    Darwin uses RENAME_EXCL (4); Linux renameat2 uses RENAME_NOREPLACE (1).
+    https://man7.org/linux/man-pages/man2/rename.2.html
     An unavailable primitive refuses rather than weakening publication safety.
     """
-    if sys.platform != 'darwin':
-        raise OSError(errno.ENOTSUP, 'exclusive materialization publication requires Darwin renamex_np')
-    rename = ctypes.CDLL(None, use_errno=True).renamex_np
-    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    library = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == 'darwin':
+        symbol = 'renamex_np'
+        types = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        arguments = (os.fsencode(stage), os.fsencode(destination), 4)
+    elif sys.platform == 'linux':
+        symbol = 'renameat2'
+        types = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        # Linux AT_FDCWD is -100; absolute paths ignore the corresponding fd.
+        arguments = (-100, os.fsencode(stage), -100, os.fsencode(destination), 1)
+    else:
+        raise OSError(errno.ENOTSUP, 'exclusive materialization publication is unsupported on this platform')
+    try:
+        rename = getattr(library, symbol)
+    except AttributeError as error:
+        raise OSError(errno.ENOTSUP, f'exclusive materialization publication requires {symbol}') from error
+    rename.argtypes = types
     rename.restype = ctypes.c_int
-    if rename(os.fsencode(stage), os.fsencode(destination), 4) != 0:
+    if rename(*arguments) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), destination)
 
