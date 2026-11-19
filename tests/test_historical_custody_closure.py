@@ -3,6 +3,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,11 +12,14 @@ import unittest
 import uuid
 from types import SimpleNamespace, ModuleType
 from unittest.mock import patch
+import pytest
+from ops.source_verification import historical_test_entry
 
 ROOT = Path(__file__).resolve().parents[1]
-CODE=ROOT/'ops/historical_custody/code'
+ENTRY=historical_test_entry()
+CODE=ENTRY.parent/'code'
 sys.path.insert(0, str(CODE))
-sys.path.insert(0, str(ROOT/'ops/historical_custody'))
+sys.path.insert(0, str(ENTRY.parent))
 sys.path.insert(0, str(ROOT))
 import history as h
 import history_status as status
@@ -27,8 +31,7 @@ from lattice.config import LatticeConfig
 from lattice.store import LatticeStore, SCHEMA_VERSION
 from lattice.snapshot import create_snapshot, restore_snapshot
 
-RUN = ROOT/'dev/historical-custody-tests'/('closure-'+time.strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:6])
-RUN.mkdir(parents=True)
+RUN = Path(os.environ.get('LATTICE_TEST_EVIDENCE_ROOT', ROOT/'dev/historical-custody-tests'))/('closure-'+time.strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:6])
 
 
 def save(path, value):
@@ -36,6 +39,14 @@ def save(path, value):
 
 
 class Closure(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def isolate(self, tmp_path, monkeypatch):
+        # Passed pytest evidence is disposable; explicit retained script runs
+        # keep their existing evidence route. Collection creates no files.
+        if not os.environ.get('LATTICE_TEST_EVIDENCE_ROOT'):
+            monkeypatch.setitem(globals(), 'RUN', tmp_path/'historical-closure')
+        RUN.mkdir(parents=True, exist_ok=True)
+
     def test_01_actual_registration_address_survives_normal_snapshot_restore(self):
         config = LatticeConfig(data_root=RUN/'data', axisvi_root=None)
         store = LatticeStore(config)
@@ -114,6 +125,9 @@ class Closure(unittest.TestCase):
         repo = RUN/'plan-repository';repo.mkdir();(repo/'config').write_bytes(b'synthetic-only')
         work = RUN/'prospective-plan'
         plan = h.prepare(source,work,repo,Path(sys.executable))
+        if ENTRY.parent.name == 'portable':
+            self.assertIn(h.binding(ENTRY), plan['code'])
+            self.assertEqual(plan['generated_object']['producer']['version'], '1.1.0')
         self.assertIn('disposable-at-creation',plan['verification_payloads']['classification'])
         self.assertFalse((work/'restore').exists())
         self.assertFalse(list(work.glob('decoded-*')))
@@ -180,6 +194,7 @@ class Closure(unittest.TestCase):
 
 
 if __name__=='__main__':
+    RUN.mkdir(parents=True, exist_ok=True)
     print('RETAINED_RUN='+str(RUN),flush=True)
     result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Closure))
     save(RUN/'result.json',{'run':str(RUN),'run_count':result.testsRun,'success':result.wasSuccessful()})

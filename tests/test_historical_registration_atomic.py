@@ -15,17 +15,24 @@ import time
 import unittest
 import uuid
 from unittest.mock import patch
+import pytest
+from ops.source_verification import historical_test_entry
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRY = Path(os.environ.get('LATTICE_TEST_REGISTRATION_ENTRY', ROOT / 'ops/historical_custody/register.py'))
+ENTRY = historical_test_entry()
 RUN = Path(os.environ.get('LATTICE_TEST_EVIDENCE_ROOT', ROOT / 'dev/historical-custody-tests')) / ('registration-' + time.strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:6])
-RUN.mkdir(parents=True)
 spec = importlib.util.spec_from_file_location('registration_under_test', ENTRY)
 registration = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(registration)
 
 
 class AtomicManifest(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def isolate(self, tmp_path, monkeypatch):
+        if not os.environ.get('LATTICE_TEST_EVIDENCE_ROOT'):
+            monkeypatch.setitem(globals(), 'RUN', tmp_path/'historical-registration')
+        RUN.mkdir(parents=True, exist_ok=True)
+
     def setUp(self):
         self.home = RUN / self._testMethodName
         self.source = self.home / 'data/backups/20261002T120503-00779a5a-81e'
@@ -181,5 +188,6 @@ class AtomicManifest(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    RUN.mkdir(parents=True, exist_ok=True)
     print('RETAINED_RUN=' + str(RUN), flush=True)
     unittest.main(verbosity=2)

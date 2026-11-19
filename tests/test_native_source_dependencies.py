@@ -24,8 +24,8 @@ def test_path_selected_native_executable_has_no_homebrew_assumption(tmp_path, mo
     binary = executable(tmp_path/'linux-bin/restic')
     monkeypatch.setenv('PATH', str(binary.parent))
     assert native_restic() == binary.resolve()
-    assert native_dependency_binding() == {'restic': {
-        'path': str(binary.resolve()), 'sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}}
+    assert native_dependency_binding()['restic'] == {
+        'path': str(binary.resolve()), 'sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}
 
 
 def test_explicit_executable_and_optional_hash_take_precedence(tmp_path, monkeypatch):
@@ -42,7 +42,7 @@ def test_explicit_executable_and_optional_hash_take_precedence(tmp_path, monkeyp
 
 def test_absence_is_an_observed_cache_input_and_a_native_test_refusal(monkeypatch):
     monkeypatch.setenv('PATH', '')
-    assert native_dependency_binding() == {'restic': None}
+    assert native_dependency_binding()['restic'] is None
     with pytest.raises(RuntimeError, match='require restic'):
         native_restic()
 

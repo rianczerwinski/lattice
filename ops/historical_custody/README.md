@@ -1,6 +1,8 @@
 # Historical local custody
 
-The code directory retains the exact historical-generation adoption, restoration, independent oracle, initialization and shared volume admission dependencies. Use `code/history.py` for one explicitly bound finalized Backup/4 generation and `register.py` for its validated original-address alias. These helpers never authorize loose retirement. They are local historical recovery dependencies, not the global custody maintenance CLI.
+The [portable generation](portable/README.md) supplies newly prepared historical archive operations on Linux and macOS. Use `portable/code/history.py` for one explicitly bound finalized Backup/4 generation and `portable/register.py` for its validated original-address alias. It retains its native initialization and independent verification dependencies. These helpers never authorize loose retirement. They are local historical recovery dependencies, not the global custody maintenance CLI.
+
+The predecessor at `code/` and `register.py` remains byte-preserved for already-admitted operations. Continue those operations through the exact source paths and interpreter named by their retained plans. Do not substitute the portable generation for an existing operation or rewrite its provenance; native source membership checks refuse that mismatch.
 
 Prepare new operations against these canonical paths with an explicit pinned Python and native Restic route. Existing admitted operations keep their original helper, configuration, repository, key and Python bindings; preserve those paths until their aliases are explicitly migrated with independent qualification. Never rewrite old plans or immutable provenance to claim a relocation was unchanged.
 

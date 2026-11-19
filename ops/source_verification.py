@@ -72,13 +72,39 @@ def native_restic(*, required: bool = True) -> Path | None:
     return path
 
 
+def historical_test_entry() -> Path:
+    explicit = os.environ.get('LATTICE_TEST_REGISTRATION_ENTRY')
+    if explicit and not Path(explicit).is_absolute():
+        raise ValueError('LATTICE_TEST_REGISTRATION_ENTRY must be absolute')
+    base = Path(__file__).resolve().parents[1]/'ops/historical_custody'
+    selected = Path(explicit) if explicit else base/('portable/register.py' if sys.platform == 'linux' else 'register.py')
+    return selected.resolve(strict=True)
+
+
 def native_dependency_binding() -> dict:
     path = native_restic(required=False)
-    if path is None:
-        return {'restic': None}
-    with path.open('rb') as stream:
-        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    return {'restic': {'path': str(path), 'sha256': digest}}
+    dependencies = {'restic': None}
+    if path is not None:
+        with path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        dependencies['restic'] = {'path': str(path), 'sha256': digest}
+    entry = historical_test_entry()
+    code = entry.parent/'code'
+    if not all((code/name).is_file() for name in ('history.py', 'verify_history.py', 'initialization.py')):
+        raise ValueError('historical test helper source roster is incomplete')
+    members = [entry]
+    for member in code.rglob('*.py'):
+        if len(members) >= 64:
+            raise ValueError('historical test helper source roster exceeds 64 files')
+        members.append(member)
+    roster = {}
+    for member in sorted(members):
+        if member.stat().st_size > 1024 * 1024:
+            raise ValueError('historical test helper source exceeds 1MiB per file')
+        with member.open('rb') as stream:
+            roster[str(member)] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    dependencies['historical_helper'] = roster
+    return dependencies
 
 
 def verification_binding(root: Path, release_inputs: tuple[str, ...]) -> dict:
