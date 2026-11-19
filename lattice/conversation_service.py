@@ -508,7 +508,22 @@ class ConversationService:
         return await self.store.conversation_preparation.run(self.preview, conversation_id, **options)
 
     def _prepare_dispatch(self, conversation_id, continuation):
-        result = self.seal(conversation_id, continuation=continuation)
+        result = None
+        if continuation is None:
+            # Capacity waiting preserves already compiled work. A later wake
+            # admits that same invocation rather than compiling another round.
+            with self.store._connect() as conn:
+                row = conn.execute("SELECT e.invocation_id,e.round_id,c.revision FROM conversations c "
+                    "JOIN conversation_rounds r USING(conversation_id) JOIN conversation_executions e USING(round_id) "
+                    "JOIN invocations i USING(invocation_id) WHERE c.conversation_id=? AND r.state='active' "
+                    "AND i.state='sealed' AND e.ordinal=(SELECT MAX(x.ordinal) FROM conversation_executions x WHERE x.round_id=r.round_id) "
+                    "AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.invocation_id=i.invocation_id)", (conversation_id,)).fetchone()
+            if row is not None:
+                result = {'conversation_id': conversation_id, 'round_id': row['round_id'],
+                    'invocation_id': row['invocation_id'], 'revision': row['revision'],
+                    'event_cursor': self.store.latest_event_seq()}
+        if result is None:
+            result = self.seal(conversation_id, continuation=continuation)
         invocation_id = result['invocation_id']
         with self.store._connect() as conn:
             member = dict(conn.execute('SELECT batch_id,spec_id FROM invocation_batch_members WHERE invocation_id=?', (invocation_id,)).fetchone())
@@ -523,6 +538,7 @@ class ConversationService:
             conversation_id, continuation=continuation, wait_for_preparation=wait_for_preparation)))
 
     async def _dispatch(self, conversation_id, *, continuation, wait_for_preparation):
+        from .inquiry_scheduling import InquiryAdmissionDeferred
         if self.supervisor is None:
             raise RuntimeError('conversation dispatch requires the daemon supervisor')
         result, member, invocation = await self.store.conversation_preparation.run(
@@ -531,7 +547,11 @@ class ConversationService:
         if invocation['state'] in ('failed','interrupted') and not invocation['attempts']:
             return result  # Replay the admitted receipt, never retry a failed dispatch.
         try:
-            await self.supervisor.execute(invocation_id,ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}"))
+            admission = await self.supervisor.execute(invocation_id,ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}"))
+            if admission and admission.get('state') == 'deferred':
+                return {**result, 'scheduling': admission['scheduling']}
+        except InquiryAdmissionDeferred as deferred:
+            return {**result, 'scheduling': deferred.status}
         except MaintenanceDeferred:
             raise
         except Exception as error:

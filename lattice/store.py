@@ -4486,6 +4486,8 @@ class LatticeStore:
             active = conn.execute("SELECT 1 FROM leases WHERE invocation_id=? AND state='active'", (invocation_id,)).fetchone()
             if active:
                 raise LatticeConflict("invocation already has an active lease")
+            from .inquiry_scheduling import enforce
+            enforce(conn, invocation_id)
             number = conn.execute("SELECT COALESCE(MAX(attempt_number),0)+1 FROM attempts WHERE invocation_id=?", (invocation_id,)).fetchone()[0]
             attempt_id = opaque_id("attempt")
             lease_id = opaque_id("lease")

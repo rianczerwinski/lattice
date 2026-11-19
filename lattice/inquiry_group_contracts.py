@@ -15,6 +15,12 @@ class InquiryMember(StrictModel):
     operator_route: ProviderRoute = Field(default_factory=lambda: InquiryCreate.model_fields['operator_route'].default_factory())
 
 
+class InquiryScheduling(StrictModel):
+    # A group has at most 64 members; larger limits add no runnable capacity.
+    max_respondents: int = Field(default=4, ge=1, le=64, strict=True)
+    max_per_provider: int = Field(default=2, ge=1, le=64, strict=True)
+
+
 class InquiryGroupCreate(StrictModel):
     contract_version: Literal['InquiryGroup/1.0'] = 'InquiryGroup/1.0'
     project_id: str
@@ -24,6 +30,7 @@ class InquiryGroupCreate(StrictModel):
     # The caller supplies the chosen contact model; no silent model substitution.
     operator_route: ProviderRoute
     members: list[InquiryMember] = Field(min_length=1, max_length=64)
+    scheduling: InquiryScheduling | None = None
     idempotency_key: str = Field(min_length=8, max_length=250)
 
     @model_validator(mode='after')
@@ -45,7 +52,7 @@ class InquiryGroupCreate(StrictModel):
 
 class InquiryGroupAction(StrictModel):
     operation: Literal['member_read', 'member_delegate', 'member_direct', 'member_pause',
-        'member_resume', 'member_stop', 'group_checkpoint', 'group_wait', 'group_finish', 'group_escalate']
+        'member_resume', 'member_stop', 'group_configure', 'group_checkpoint', 'group_wait', 'group_finish', 'group_escalate']
     member: str | None = None
     content: str = Field(default='', max_length=200_000)
     rationale: str = Field(min_length=1, max_length=4000)

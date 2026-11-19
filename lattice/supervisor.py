@@ -188,11 +188,12 @@ class ExecutionSupervisor:
                 if await asyncio.to_thread(is_historical, self.store, 'invocations', member['invocation_id']):
                     continue
                 try:
-                    await self.execute(
+                    attempt = await self.execute(
                         member["invocation_id"],
                         ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}"),
                     )
-                    dispatched += 1
+                    if not attempt or attempt.get('state') != 'deferred':
+                        dispatched += 1
                 except MaintenanceDeferred:
                     self._set_startup_recovery_state('batch', 'pending')
                     complete = False
@@ -250,7 +251,12 @@ class ExecutionSupervisor:
                 return
             self._set_startup_recovery_state('conversations', 'running')
             try:
-                pages = self.store._startup_pages('conversation_rounds', "SELECT rowid AS _cursor,conversation_id,round_id FROM conversation_rounds WHERE state='queued'")
+                pages = self.store._startup_pages('conversation_rounds',
+                    "SELECT r.rowid AS _cursor,r.conversation_id,r.round_id FROM conversation_rounds r "
+                    "WHERE (r.state='queued' OR (r.state='active' AND EXISTS (SELECT 1 FROM conversation_executions e "
+                    "JOIN invocations i USING(invocation_id) WHERE e.round_id=r.round_id AND i.state='sealed' "
+                    "AND e.ordinal=(SELECT MAX(x.ordinal) FROM conversation_executions x WHERE x.round_id=r.round_id) "
+                    "AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.invocation_id=i.invocation_id))))", cursor_column='r.rowid')
                 async for row in self._startup_items(pages):
                     from .historical_restore import is_historical
                     if await asyncio.to_thread(is_historical, self.store, 'conversation_rounds', row['round_id']):
@@ -580,8 +586,15 @@ class ExecutionSupervisor:
         return selected
 
     async def execute(self, invocation_id: str, request: ExecuteRequest) -> dict[str, Any]:
+        from .inquiry_scheduling import InquiryAdmissionDeferred
         expires_at = int(time.time()) + self.store.config.lease_seconds
-        attempt = await asyncio.to_thread(self.store.create_attempt, invocation_id, request.idempotency_key, self.boot_id, expires_at)
+        try:
+            attempt = await asyncio.to_thread(self.store.create_attempt, invocation_id, request.idempotency_key, self.boot_id, expires_at)
+        except InquiryAdmissionDeferred as deferred:
+            # Waiting for an inquiry slot is a successful admission response,
+            # including through the public execute/batch entry points.
+            return {'invocation_id': invocation_id, 'state': 'deferred', 'scheduling': deferred.status,
+                'event_cursor': await asyncio.to_thread(self.store.latest_event_seq)}
         # Capture the replay cursor before scheduling provider work so the cockpit
         # cannot miss a chunk emitted between the HTTP response and EventSource.
         event_cursor = await asyncio.to_thread(self.store.latest_event_seq)

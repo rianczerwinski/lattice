@@ -15,7 +15,7 @@ from .conversation_service import ConversationService
 from .conversations import ConversationStore, replay, receipt
 from .inquiries import InquiryStore, InquiryOperator
 from .inquiry_contracts import InquiryCreate, InquiryControl
-from .inquiry_group_contracts import InquiryGroupCreate, InquiryGroupAction
+from .inquiry_group_contracts import InquiryGroupCreate, InquiryGroupAction, InquiryScheduling
 from .store import LatticeConflict
 
 
@@ -30,6 +30,9 @@ Read assignment first. Only approved roster keys are targets. Use act with membe
 member_direct, member_pause, member_resume or member_stop. Member controls require the observed member event
 cursor; the act expected_revision is the group revision. After mutations use the returned group_revision.
 group_checkpoint records understanding, evidence, open questions and next action. group_wait yields execution;
+group_configure replaces respondent limits using content JSON with max_respondents and max_per_provider;
+defaults are four total and two per provider. Operator requests have priority over new respondent starts.
+Read scheduling for actual leased/running counts and waiting causes. Lower limits never interrupt active work.
 new member findings or failures wake this same role. group_finish requires all approved assignments complete
 and a substantive final report. group_escalate identifies the precise unresolved owner boundary. Do not issue
 respondent questions over an asker's head. An unsuccessful lane must not strand healthy siblings. No shell,
@@ -66,6 +69,9 @@ class InquiryGroupStore:
 
     def create(self, value: InquiryGroupCreate):
         request = value.model_dump(mode='json')
+        # Neutral new controls preserve earlier creation-receipt identities.
+        if request['scheduling'] is None:
+            request.pop('scheduling')
         gid = 'inquiry_group_' + sha256_bytes(canonical_bytes([value.project_id, value.idempotency_key]))[:32]
         existing = self.events(gid)
         if existing:
@@ -143,7 +149,7 @@ class InquiryGroupStore:
                 checkpoint = {'seq': event['seq'], **payload}
             elif kind == 'delivery-ack':
                 cursor = max(cursor, payload['cursor'])
-            if kind in {'operator-bound', 'control', 'settled', 'member-linked', 'checkpoint'}:
+            if kind in {'operator-bound', 'control', 'settled', 'member-linked', 'checkpoint', 'scheduling'}:
                 revision = event['seq']
             elif kind == 'gateway-intent' and payload['request']['action'] is not None:
                 if payload['request']['action']['operation'] not in ('member_read', 'group_wait'):
@@ -160,7 +166,12 @@ class InquiryGroupStore:
                 'working_checkpoint': inquiry.get('working_checkpoint') if inquiry else None})
         last_control = max((e['seq'] for e in events if e['event_type'] == 'inquiry-group.control'), default=0)
         stop_failures = [e['payload'] for e in events if e['event_type'] == 'inquiry-group.stop-error' and e['seq'] > last_control]
+        from .inquiry_scheduling import group_status
+        with self.store._connect() as conn:
+            conn.execute('BEGIN')
+            scheduling = group_status(conn, group_id, created['request'])
         return {'group_id': group_id, **created, 'state': state, 'report': report,
+            'scheduling': scheduling,
             'stop_failures': stop_failures, 'stop_error': stop_failures[-1] if stop_failures else None,
             'revision': revision, 'event_cursor': events[-1]['seq'], 'delivery_cursor': cursor,
             'working_checkpoint': checkpoint, 'members': members,
@@ -193,6 +204,7 @@ class InquiryGroupStore:
             'working_checkpoint': self.excerpt(checkpoint['content'], source={'group_id': group_id,
                 'checkpoint_seq': checkpoint['seq']}) if checkpoint else None,
             'delivery_cursor': group['delivery_cursor'],
+            'scheduling': group['scheduling'],
             'members': [self.member_view(m) for m in group['members']]}
 
     def mailbox(self, group_id, *, limit=32):
@@ -280,6 +292,12 @@ class InquiryGroupOperator:
         if action.operation == 'group_checkpoint':
             return self.groups.append(group_id, 'checkpoint', {'content': action.content,
                 'rationale': action.rationale}, key)
+        if action.operation == 'group_configure':
+            settings = InquiryScheduling.model_validate_json(action.content)
+            result = self.groups.append(group_id, 'scheduling', settings.model_dump(), key,
+                expected_revision=group['revision'])
+            self.supervisor.kick_conversations()
+            return result
         if action.operation in ('group_finish', 'group_escalate'):
             if not action.content:
                 raise LatticeConflict('a substantive report or precise blocker is required')
