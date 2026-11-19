@@ -1,0 +1,161 @@
+"""An opt-in read boundary must not silently reinterpret existing routes."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import tomllib
+
+import pytest
+
+from lattice.contracts import DraftCreate, ProviderRoute, execution_policy
+from lattice.execution import adapters
+from lattice.execution.providers import codex
+
+
+def route(**changes):
+    value = dict(provider='openai', harness='codex', model='gpt-6.1-sol',
+        execution_profile='workspace-confined', tools=['shell'], sandbox='workspace-write')
+    value.update(changes)
+    return ProviderRoute(**value)
+
+
+def native_fixture(tmp_path, monkeypatch):
+    binary = tmp_path / 'codex-native'
+    binary.write_text('fixture native executable')
+    monkeypatch.setattr(codex, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(codex.platform, 'machine', lambda: 'x86_64')
+    return binary
+
+
+def configuration(command):
+    values = [command[i + 1] for i, word in enumerate(command[:-1]) if word == '--config']
+    profile = next(value for value in values if value.startswith('permissions.lattice-workspace-confined='))
+    return tomllib.loads(profile)['permissions']['lattice-workspace-confined']
+
+
+def test_legacy_profile_pin_is_unchanged_and_confined_profile_is_separate():
+    # Observed on the existing cloud route before this implementation.
+    legacy = route(execution_profile='workspace-agent')
+    assert legacy.provider_profile_id == 'provider-profile:7afde6f87c993ca74bd2cc84b94e9b8656e9e2e874d5e7466a8d1ab8dad1a377'
+    confined = route()
+    assert confined.provider_profile_id != legacy.provider_profile_id
+    selected = adapters.route_adapter(confined.model_dump())
+    assert selected.qualified_profiles == ('workspace-confined',)
+    assert selected.profile_id in {p.select_model('gpt-6.1-sol').profile_id
+        for p in adapters.admitted_provider_profiles() if p.provider_code == 'openai'}
+
+
+@pytest.mark.parametrize('changes', [dict(response_transport='native-text'),
+    dict(provider='anthropic', harness='claude', model='opus')])
+def test_unqualified_provider_or_transport_refuses(changes):
+    with pytest.raises(ValueError):
+        route(**changes)
+
+
+def test_legacy_profile_pin_cannot_authorize_the_confined_variant():
+    with pytest.raises(ValueError, match='profile identity disagrees'):
+        route(provider_profile_id=route(execution_profile='workspace-agent').provider_profile_id)
+
+
+def test_confined_route_seals_through_normal_project_boundary(lattice_env, tmp_path):
+    value = route(workspace=str(tmp_path))
+    draft = lattice_env['store'].create_draft(DraftCreate(project_id=lattice_env['project']['project_id'],
+        role_session_id=lattice_env['session']['role_session_id'], route=value, prompt='Synthetic confined task.'))
+    invocation = lattice_env['lattice'].seal(draft['draft_id'])
+    assert invocation['route']['execution_profile'] == 'workspace-confined'
+    assert invocation['route']['provider_profile_id'] == value.provider_profile_id
+
+
+@pytest.mark.parametrize('changes', [dict(sandbox='read-only'), dict(network_policy='provider_managed'),
+    dict(approval_policy='on-request'), dict(tools=[]), dict(permissions=['Read'])])
+def test_authority_variants_do_not_inherit_confined_qualification(tmp_path, changes):
+    value = route(workspace=str(tmp_path), **changes)
+    selected = adapters.route_adapter(value.model_dump())
+    with pytest.raises(adapters.SubscriptionRouteUnavailable):
+        adapters.validate_execution_policy(selected, **execution_policy(value.model_dump()))
+
+
+def test_compiler_preserves_literal_paths_and_denies_shared_temporary_roots(tmp_path, monkeypatch):
+    binary = native_fixture(tmp_path, monkeypatch)
+    private = tmp_path / 'private "scratch"'
+    private.mkdir()
+    args = codex.confined_workspace_configuration(str(binary), private)
+    profile = configuration(args)
+    assert profile['extends'] == ':workspace'
+    assert profile['filesystem'] == {':root': 'deny', ':minimal': 'read', ':tmpdir': 'write',
+        ':slash_tmp': 'deny', str(binary): 'read', str(private): 'write'}
+    assert profile['network'] == {'enabled': False}
+    assert args[:2] == ['--config', 'default_permissions="lattice-workspace-confined"']
+
+
+def test_unsupported_host_refuses_without_a_legacy_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex, 'sys', SimpleNamespace(platform='darwin'))
+    with pytest.raises(RuntimeError, match='Linux x86_64'):
+        codex.confined_workspace_configuration('/unused', tmp_path)
+
+
+def test_real_command_selects_explicit_profile_without_legacy_sandbox_override(tmp_path, monkeypatch):
+    binary = native_fixture(tmp_path, monkeypatch)
+    value = route(workspace=str(tmp_path))
+    selected = adapters.route_adapter(value.model_dump())
+    policy = adapters.validate_execution_policy(selected, **execution_policy(value.model_dump()))
+    command, stdin, _ = adapters.build_command(selected, binary=str(binary), isolated=tmp_path,
+        schema_path=tmp_path / 'schema.json', output_path=tmp_path / 'answer.json',
+        effort='low', prompt='Synthetic task', effective_policy=policy)
+    assert '--sandbox' not in command
+    assert configuration(command)['filesystem'][':root'] == 'deny'
+    assert configuration(command)['network']['enabled'] is False
+    assert '--ignore-user-config' in command and '--strict-config' in command
+    assert '--ignore-rules' in command and 'mcp_servers={}' in command
+    assert 'shell_tool' not in command and 'unified_exec' not in command
+    assert stdin == 'Synthetic task'
+
+
+def test_legacy_command_keeps_its_sandbox_and_receives_no_new_profile(tmp_path):
+    value = route(workspace=str(tmp_path), execution_profile='workspace-agent')
+    selected = adapters.route_adapter(value.model_dump())
+    policy = adapters.validate_execution_policy(selected, **execution_policy(value.model_dump()))
+    command, _, _ = adapters.build_command(selected, binary='codex', isolated=tmp_path,
+        schema_path=tmp_path / 'schema.json', output_path=tmp_path / 'answer.json',
+        effort='low', prompt='Legacy task', effective_policy=policy)
+    assert command[:5] == ['codex', '--model', 'gpt-6.1-sol', '--sandbox', 'workspace-write']
+    assert not any('lattice-workspace-confined' in word for word in command)
+
+
+def test_confined_control_probe_requires_the_native_permission_selector(monkeypatch):
+    monkeypatch.setattr(adapters, 'sys', SimpleNamespace(platform='linux'))
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[1:3] == ['features', 'list']:
+            text = '\n'.join(adapters.CODEX_DISABLED_FEATURES)
+        elif command[1:3] == ['exec', '--help']:
+            text = '\n'.join(adapters.CODEX_REQUIRED_EXEC_OPTIONS)
+        else:
+            text = 'Sandbox help without the required selector'
+        return SimpleNamespace(returncode=0, stdout=text, stderr='')
+    monkeypatch.setattr(adapters.subprocess, 'run', run)
+    qualified, detail = adapters._codex_capability_probe('codex', confined_workspace=True)
+    assert not qualified and 'permission-profile' in detail
+    assert calls[-1] == ['codex', 'help', 'sandbox']
+
+
+def test_executor_rebinds_temp_before_native_launch(tmp_path, monkeypatch):
+    binary = native_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(adapters.shutil, 'which', lambda _: str(binary))
+    value = route(workspace=str(tmp_path))
+    selected = adapters.route_adapter(value.model_dump())
+    seen = []
+    def launch(command, **kwargs):
+        scratch = Path(kwargs['env']['TMPDIR'])
+        profile = configuration(command)
+        assert scratch.name == 'tmp' and scratch.is_dir()
+        assert profile['filesystem'][str(scratch.parent)] == 'write'
+        assert profile['filesystem'][':slash_tmp'] == 'deny'
+        seen.append(scratch)
+        raise RuntimeError('private-scratch-inspected')
+    monkeypatch.setattr(adapters, 'run_bounded', launch)
+    with pytest.raises(RuntimeError, match='private-scratch-inspected'):
+        adapters.invoke_subscription(selected, prompt='Synthetic task', schema={'type': 'object'},
+            runs_dir=tmp_path / 'runs', subject='confined-fixture',
+            **execution_policy(value.model_dump()))
+    assert len(seen) == 1

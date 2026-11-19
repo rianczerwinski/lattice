@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -308,7 +309,17 @@ DEFAULT_ADAPTERS = (
 )
 
 
-EXECUTION_PROFILES = {"compiled-fresh", "research-fresh", "workspace-agent", "native-continuation", "conversation-operator"}
+EXECUTION_PROFILES = {"compiled-fresh", "research-fresh", "workspace-agent", "workspace-confined", "native-continuation", "conversation-operator"}
+
+
+def confined_workspace_profile(base: ProviderProfile) -> ProviderProfile:
+    if base.provider_code != 'openai':
+        raise SubscriptionRouteUnavailable('workspace-confined requires the official Codex route')
+    return replace(base, qualified_profiles=('workspace-confined',),
+        capability_compiler='codex-workspace-confined/1',
+        isolation=tuple(x for x in base.isolation if x not in {'read-only-sandbox', 'shell-tools-disabled'}) + (
+            'filesystem-root-denied', 'minimal-runtime-readable', 'native-executable-readable',
+            'attempt-private-scratch', 'shared-temporary-directories-denied', 'sandbox-network-disabled'))
 
 
 def native_text_profile(base: ProviderProfile) -> ProviderProfile:
@@ -339,7 +350,8 @@ def conversation_operator_profile(base: ProviderProfile) -> ProviderProfile:
 def admitted_provider_profiles(bases=None) -> tuple[ProviderProfile, ...]:
     bases = DEFAULT_ADAPTERS if bases is None else bases
     return (*bases, *(native_text_profile(p) for p in bases if p.provider_code in ('openai', 'xai')),
-        *(conversation_operator_profile(p) for p in bases if p.provider_code == 'openai'))
+        *(conversation_operator_profile(p) for p in bases if p.provider_code == 'openai'),
+        *(confined_workspace_profile(p) for p in bases if p.provider_code == 'openai'))
 
 
 def route_adapter(route: dict[str, Any]) -> ProviderProfile:
@@ -347,6 +359,10 @@ def route_adapter(route: dict[str, Any]) -> ProviderProfile:
     if base is None:
         raise SubscriptionRouteUnavailable('provider and official CLI route are not qualified together')
     transport = route.get('response_transport', 'structured')
+    if route.get('execution_profile') == 'workspace-confined':
+        if transport != 'structured':
+            raise SubscriptionRouteUnavailable('workspace-confined retains the structured workspace transport')
+        return confined_workspace_profile(base).select_model(route['model'])
     if transport == 'native-text':
         base = conversation_operator_profile(base) if route.get('execution_profile') == 'conversation-operator' else native_text_profile(base)
     elif transport != 'structured':
@@ -395,7 +411,7 @@ def _binary_sha256(binary: str) -> str:
     return digest.hexdigest()
 
 
-def _codex_capability_probe(binary: str, *, inquiry_tools: bool = False) -> tuple[bool, str]:
+def _codex_capability_probe(binary: str, *, inquiry_tools: bool = False, confined_workspace: bool = False) -> tuple[bool, str]:
     """Confirm the installed CLI still exposes every qualified isolation control."""
     try:
         features = subprocess.run(
@@ -431,6 +447,16 @@ def _codex_capability_probe(binary: str, *, inquiry_tools: bool = False) -> tupl
     missing_options = [option for option in CODEX_REQUIRED_EXEC_OPTIONS if option not in help_text]
     if missing_features or missing_options:
         return False, f"missing features={missing_features}; missing exec options={missing_options}"
+    if confined_workspace:
+        if sys.platform != 'linux':
+            return False, 'workspace-confined requires separately qualified Linux execution'
+        try:
+            profile_help = subprocess.run([binary, 'help', 'sandbox'], capture_output=True,
+                                          text=True, timeout=20, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return False, f'confined permission profile probe failed: {error}'
+        if profile_help.returncode != 0 or '--permission-profile' not in profile_help.stdout:
+            return False, 'Codex does not expose the required explicit permission-profile control'
     return True, "qualified Codex isolation controls are present"
 
 
@@ -484,7 +510,10 @@ def installed_adapter_status(
         compatibility_detail: str | None = None
         if probe_versions and binary and Path(binary).is_file():
             if adapter.provider_code == "openai":
-                compatibility, compatibility_detail = _codex_capability_probe(binary, inquiry_tools='conversation-operator' in adapter.qualified_profiles)
+                options = {'inquiry_tools': 'conversation-operator' in adapter.qualified_profiles}
+                if 'workspace-confined' in adapter.qualified_profiles:
+                    options['confined_workspace'] = True
+                compatibility, compatibility_detail = _codex_capability_probe(binary, **options)
             elif adapter.provider_code == "anthropic":
                 compatibility, compatibility_detail = _claude_capability_probe(binary)
             elif adapter.provider_code == "google":
@@ -505,7 +534,10 @@ def installed_adapter_status(
                 version = _cli_version(binary)
                 operational = not version.startswith("unreported:")
                 if adapter.provider_code == "openai":
-                    compatibility, compatibility_detail = _codex_capability_probe(binary, inquiry_tools='conversation-operator' in adapter.qualified_profiles)
+                    options = {'inquiry_tools': 'conversation-operator' in adapter.qualified_profiles}
+                    if 'workspace-confined' in adapter.qualified_profiles:
+                        options['confined_workspace'] = True
+                    compatibility, compatibility_detail = _codex_capability_probe(binary, **options)
                 elif adapter.provider_code == "anthropic":
                     compatibility, compatibility_detail = _claude_capability_probe(binary)
                 elif adapter.provider_code == "google":
@@ -652,11 +684,13 @@ def validate_execution_policy(
             if not network_capable and network_policy != "disabled":
                 raise SubscriptionRouteUnavailable("Claude cannot claim network authority without a network-capable tool")
     elif adapter.provider_code == "openai":
+        if execution_profile == 'workspace-confined' and (sandbox != 'workspace-write' or network_policy != 'disabled' or approval_policy != 'never'):
+            raise SubscriptionRouteUnavailable('workspace-confined requires workspace-write, network disabled and never approval')
         if sandbox == "provider-permissions":
             raise SubscriptionRouteUnavailable("Codex requires its explicit read-only or workspace-write sandbox")
         if normalized_permissions:
             raise SubscriptionRouteUnavailable("Codex permissions are expressed by sandbox and approval policy, not free-form permission strings")
-        if execution_profile in {"workspace-agent", "native-continuation"} and normalized_tools != ["shell"]:
+        if execution_profile in {"workspace-agent", "workspace-confined", "native-continuation"} and normalized_tools != ["shell"]:
             if normalized_tools:
                 raise SubscriptionRouteUnavailable("Codex workspace execution admits only its sandboxed shell tool surface")
             raise SubscriptionRouteUnavailable("Codex workspace execution must declare its sandboxed shell tool surface")
@@ -706,6 +740,10 @@ def validate_execution_policy(
         ]
     if execution_profile == "native-continuation":
         enforcement.append(f"provider-session-{continuation_mode}")
+    if execution_profile == 'workspace-confined':
+        enforcement.extend(['filesystem-root-denied', 'minimal-runtime-readable',
+                            'native-executable-readable', 'attempt-private-scratch',
+                            'shared-temporary-directories-denied', 'sandbox-network-disabled'])
     if adapter.provider_code == "anthropic":
         enforcement.extend(["provider-compaction-disabled", "requested-model-allowlist"])
     return {
@@ -804,14 +842,13 @@ def build_command(
         raise SubscriptionRouteUnavailable(f"{adapter.provider_code} official CLI has no qualified separate system-instruction channel")
     if adapter.provider_code == "openai":
         operator = policy['execution_profile'] == 'conversation-operator'
+        confined = policy['execution_profile'] == 'workspace-confined'
         if operator != (inquiry_tools is not None):
             raise SubscriptionRouteUnavailable('conversation-operator requires its executor-bound inquiry tools')
         command = [
                 binary,
                 "--model",
                 adapter.model_code,
-                "--sandbox",
-                policy["sandbox"],
                 "--cd",
                 policy["workspace"] or str(isolated),
                 "--strict-config",
@@ -830,6 +867,13 @@ def build_command(
                 "--config",
                 "apps={}",
             ]
+        if confined:
+            try:
+                command.extend(codex.confined_workspace_configuration(binary, isolated))
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                raise SubscriptionRouteUnavailable(f'workspace-confined is unavailable: {error}') from error
+        else:
+            command[3:3] = ['--sandbox', policy['sandbox']]
         for feature in CODEX_DISABLED_FEATURES:
             command.extend(["--disable", feature])
         if operator:
@@ -1312,6 +1356,10 @@ def invoke_subscription(
         output_path = isolated / "structured-output.json"
         execution_cwd = Path(effective_policy["workspace"]) if effective_policy["workspace"] else isolated
         execution_environment = subscription_environment()
+        if execution_profile == 'workspace-confined':
+            scratch = isolated / 'tmp'
+            scratch.mkdir()
+            execution_environment['TMPDIR'] = str(scratch.resolve())
         if inquiry_tools is not None:
             execution_environment[codex.INQUIRY_CAPABILITY_ENV] = inquiry_tools.capability
         if adapter.provider_code == 'anthropic':

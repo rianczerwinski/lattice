@@ -23,6 +23,14 @@ Provider adapters admit at most 64 MiB of input and 64 MiB of combined provider 
 
 Process ownership covers the whole same-session process group, not just its leader or standard pipes. Normal completion, cancellation, deadlines, and observation/setup failures all end that ownership before retiring the parent-death watchdog. Cleanup escalates to the group even when its leader has exited, and runs once after a successful stop. Sidecar read/projection failures remain visible while the provider is stopped; they cannot skip cleanup. This is not a sandbox for detached processes or a rollback of actions already performed.
 
+## Confined cloud workspace
+
+`execution_profile: "workspace-confined"` selects a separate structured Codex profile for Linux x86_64, with `tools: ["shell"]`, an explicit workspace, `sandbox: "workspace-write"`, `approval_policy: "never"` and `network_policy: "disabled"`. Other authority combinations and native-text transport refuse. Existing `workspace-agent` identities and behavior remain unchanged; that legacy profile does not promise read confinement.
+
+The compiler selects a named native permission profile instead of the legacy `--sandbox` flag. It denies the filesystem root, keeps the upstream `:workspace` protections, admits Codex's minimal runtime and exact native executable as readable, and supplies one attempt's private scratch directory. The executor resolves and rebinds `TMPDIR` before native launch; shared `/tmp` stays denied. The CLI's profile parser or an unsupported platform fails visibly without falling back to a broader sandbox. Native continuation is not qualified for this profile; first-class conversations retain exact portable recovery.
+
+The source tests exercise normal project admission, command compilation, profile identity, private-temp wiring, unsupported authority and legacy compatibility. [Cloud workspace continuity](../../assurance/recoverable-conversations/cloud-workspace-20261119.md) retains the actual Codex0.169.0 native sandbox probe and its broad-read falsifier. This proves the exercised native policy, not installed Lattice dispatch: activate a release containing the profile through the deployment owner, then qualify it through that actual service before advertising it as an installed portal capability. It is not a same-user host-compromise sandbox or a promise that dependencies outside the chosen workspace are automatically readable.
+
 ## Codex native prose
 
 Set a Codex route's `response_transport` to `native-text` for a `conversation`, `text` or `markdown` output contract. This selects a separate immutable provider profile without changing existing structured profiles. The native profile admits `compiled-fresh` and `research-fresh`; workspace and native-session continuation retain their existing structured routes. A structured JSON output contract is rejected before native-text dispatch.

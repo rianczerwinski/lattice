@@ -6,6 +6,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import platform
+import subprocess
 import sys
 from typing import Any
 
@@ -20,6 +22,39 @@ INQUIRY_TOOLS = ('assignment', 'conversation_read', 'observations_read', 'diagno
 INQUIRY_DISABLED_FEATURES = ('view_image', 'image_generation', 'computer_use', 'browser_use',
     'in_app_browser', 'skill_search', 'skill_mcp_dependency_install', 'workspace_dependencies',
     'code_mode')
+
+
+def confined_workspace_configuration(binary: str, isolated: Path) -> list[str]:
+    """Compile the exercised Linux profile, without editing user configuration.
+
+    The CLI must re-enter its native executable inside the sandbox. Grant that
+    exact program file, not its home or credentials. Shared temp directories are
+    denied; the executor supplies the one attempt's private scratch directory.
+    """
+    if sys.platform != 'linux' or platform.machine() != 'x86_64':
+        raise RuntimeError('workspace-confined requires the qualified Linux x86_64 route')
+    native = Path(binary).resolve(strict=True)
+    if native.suffix == '.js':
+        # Match the inspected official npm launcher's createRequire/vendor rule.
+        query = ('const {createRequire}=require("node:module"),p=require("node:path");'
+                 'const r=createRequire(process.argv[1]);let vendor;'
+                 'try{vendor=p.join(p.dirname(r.resolve("@openai/codex-linux-x64/package.json")),"vendor");}'
+                 'catch(e){if(e.code!=="MODULE_NOT_FOUND")throw e;vendor=p.join(p.dirname(process.argv[1]),"..","vendor");}'
+                 'console.log(p.join(vendor,"x86_64-unknown-linux-musl","bin","codex"));')
+        resolved = subprocess.run(['node', '-e', query, str(native)], capture_output=True,
+                                  text=True, timeout=20, check=True)
+        native = Path(resolved.stdout.strip()).resolve(strict=True)
+    if not native.is_file():
+        raise RuntimeError('workspace-confined requires a concrete native Codex executable')
+    # TMPDIR is rebound by the executor to isolated/tmp before CLI startup.
+    # Denying :tmpdir here would deny that very private scratch directory too.
+    filesystem = {':root': 'deny', ':minimal': 'read', ':tmpdir': 'write', ':slash_tmp': 'deny',
+                  str(native): 'read', str(isolated.resolve()): 'write'}
+    # A single TOML value avoids treating quoted dotted-path segments literally.
+    grants = ','.join(json.dumps(key) + '=' + json.dumps(value) for key, value in filesystem.items())
+    profile = '{extends=":workspace",filesystem={' + grants + '},network={enabled=false}}'
+    return ['--config', 'default_permissions="lattice-workspace-confined"', '--config',
+            'permissions.lattice-workspace-confined=' + profile]
 
 
 @dataclass(frozen=True)
