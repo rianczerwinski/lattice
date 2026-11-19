@@ -948,6 +948,8 @@ def _provider_failure_text(stdout: str, stderr: str) -> str:
         # assistant content can contain policy/refusal words without causing
         # the terminal failure. Do not classify those historical words.
         diagnostics = []
+        terminal_diagnostic = None
+        codex_stream = False
         for line in stdout.split('\n'):
             try:
                 record = json.loads(line)
@@ -955,13 +957,21 @@ def _provider_failure_text(stdout: str, stderr: str) -> str:
                 continue
             if not isinstance(record, dict):
                 continue
+            if record.get('type') in {'thread.started', 'turn.started', 'turn.completed', 'turn.failed', 'item.started', 'item.updated', 'item.completed'}:
+                codex_stream = True
             message = record.get('message') if record.get('type') == 'error' else None
             if record.get('type') == 'turn.failed' and isinstance(record.get('error'), dict):
                 message = record['error'].get('message')
+                if isinstance(message, str):
+                    terminal_diagnostic = message
             if isinstance(message, str):
                 diagnostics.append(message)
-        if diagnostics:
+        if terminal_diagnostic is not None:
+            diagnostic_stdout = terminal_diagnostic
+        elif diagnostics:
             diagnostic_stdout = '\n'.join(diagnostics)
+        elif codex_stream:
+            diagnostic_stdout = ''
     return f"{diagnostic_stdout}\n{stderr}".casefold()
 
 
@@ -988,6 +998,12 @@ def _provider_api_error_status(stdout: str) -> int | None:
     return status if type(status) is int else None
 
 
+def _subscription_usage_limit(text: str) -> bool:
+    # Native Codex0.169.0 carries both the backend code and displayed label.
+    # Only the selected failure diagnostic reaches here, never prior messages.
+    return 'usage_limit_reached' in text or 'usage limit reached' in text
+
+
 def provider_failure_diagnostic_code(stdout: str, stderr: str) -> str | None:
     """Expose only a bounded provider cause, never untrusted provider prose."""
 
@@ -998,6 +1014,8 @@ def provider_failure_diagnostic_code(stdout: str, stderr: str) -> str | None:
         return 'model_capacity'
     if "monthly spend limit" in text:
         return "monthly_spend_limit"
+    if _subscription_usage_limit(text):
+        return 'subscription_usage_limit'
     if "enotfound" in text or "eai_again" in text:
         return "dns_resolution_failed"
     if "connection refused" in text or "connectionrefused" in text or "econnrefused" in text:
@@ -1039,7 +1057,7 @@ def classify_provider_failure(returncode: int, stdout: str, stderr: str) -> str:
         )
     ):
         return "authentication"
-    if any(marker in text for marker in ("usage balance exhausted", "payment required", "insufficient balance", "insufficient credits", "monthly spend limit")):
+    if _subscription_usage_limit(text) or any(marker in text for marker in ("usage balance exhausted", "payment required", "insufficient balance", "insufficient credits", "monthly spend limit")):
         return "subscription_exhausted"
     if "structured_output_retry_exhausted" in text or "failed to provide valid structured output after" in text:
         return "malformed_output"

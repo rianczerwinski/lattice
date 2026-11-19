@@ -1020,6 +1020,83 @@ def test_regression_rate_limit_is_operational_not_semantic_failure() -> None:
 
 
 @pytest.mark.regression
+@pytest.mark.parametrize('diagnostic', ['usage_limit_reached', 'workspace_member_usage_limit_reached', 'Usage limit reached'])
+def test_codex_subscription_limit_is_not_an_outage(diagnostic: str) -> None:
+    native = json.dumps({'type': 'turn.failed', 'error': {'message': diagnostic}})
+    assert classify_provider_failure(1, native, '') == 'subscription_exhausted'
+    assert adapters.provider_failure_diagnostic_code(native, '') == 'subscription_usage_limit'
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize('earlier_kind', ['error', 'item.completed'])
+def test_codex_final_failure_supersedes_earlier_usage_diagnostic(earlier_kind: str) -> None:
+    earlier = {'type': 'error', 'message': 'usage_limit_reached'} if earlier_kind == 'error' else {
+        'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'usage_limit_reached'}}
+    native = '\n'.join(json.dumps(row) for row in [earlier, {'type': 'turn.failed', 'error': {'message': 'connection reset'}}])
+    assert classify_provider_failure(1, native, '') == 'outage'
+    assert adapters.provider_failure_diagnostic_code(native, '') is None
+
+
+@pytest.mark.regression
+def test_incomplete_codex_stream_does_not_promote_assistant_usage_text() -> None:
+    native = json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'usage_limit_reached'}})
+    assert classify_provider_failure(1, native, 'connection reset') == 'outage'
+    assert adapters.provider_failure_diagnostic_code(native, 'connection reset') is None
+
+
+@pytest.mark.regression
+def test_codex_subscription_limit_has_bounded_failure_and_retained_native_bytes(tmp_path: Path) -> None:
+    adapter = next(item for item in DEFAULT_ADAPTERS if item.provider_code == 'openai')
+    native = json.dumps({'type': 'turn.failed', 'error': {'message': 'usage_limit_reached; private account detail'}})
+
+    def failed_native(_command, **kwargs):
+        kwargs['stdout_journal'].write_text(native, encoding='utf-8')
+        return SimpleNamespace(returncode=1, stdout=native, stderr='')
+
+    with patch('lattice.execution.adapters._binary_sha256', return_value='f' * 64), patch(
+        'lattice.execution.adapters.shutil.which', return_value='/fixture/codex'), patch(
+        'lattice.execution.adapters._cli_version', return_value='Codex fixture'), patch(
+        'lattice.execution.adapters.run_bounded', side_effect=failed_native):
+        with pytest.raises(SubscriptionInvocationFailed) as raised:
+            invoke_subscription(adapter, prompt='bounded task', schema={'type': 'object'}, runs_dir=tmp_path/'runs', subject='subscription-limit')
+    failure = raised.value
+    terminal = json.loads((failure.journal/'terminal.json').read_text())
+    assert failure.kind == 'subscription_exhausted'
+    assert str(failure) == 'openai CLI exited 1 (subscription_usage_limit)'
+    assert terminal['diagnostic_code'] == 'subscription_usage_limit'
+    assert 'private account detail' not in str(failure)
+    assert 'private account detail' not in json.dumps(terminal)
+    assert (failure.journal/'stdout.log').read_text() == native
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+async def test_codex_subscription_limit_stops_inquiry_retries(lattice_env, monkeypatch) -> None:
+    from lattice.inquiries import InquiryOperator, InquiryStore
+    from test_inquiries import NoProviderSupervisor, provider, setup_inquiry
+
+    inquiry, _ = setup_inquiry(lattice_env)
+    operator = InquiryOperator(lattice_env['store'], NoProviderSupervisor())
+    iid = inquiry['inquiry_id']
+    assert await operator.step(iid)
+    assert not await operator.step(iid)
+    native = json.dumps({'type': 'turn.failed', 'error': {'message': 'usage_limit_reached'}})
+    actions = []
+    provider(lattice_env, inquiry['operator_conversation_id'], '', actions,
+        failure=classify_provider_failure(1, native, ''))
+
+    async def forbidden_retry(*args, **kwargs):
+        pytest.fail('subscription exhaustion requires capacity or an owner decision, not another attempt')
+
+    monkeypatch.setattr(operator, '_continue', forbidden_retry)
+    assert await operator.step(iid)
+    assert not await operator.step(iid)
+    assert InquiryStore(lattice_env['store']).get(iid)['state'] == 'needs_attention'
+    assert len(actions) == 1
+    assert len(lattice_env['store'].get_invocation(actions[0][2])['attempts']) == 1
+
+
+@pytest.mark.regression
 def test_codex_exhausted_output_is_not_a_provider_outage() -> None:
     diagnostic = "Incomplete response returned, reason: max_output_tokens"
     stream = "\n".join(json.dumps(record) for record in [
