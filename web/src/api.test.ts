@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { api, beginSession, extractWorkflow } from './api';
+import { api, ApiError, beginSession, extractWorkflow } from './api';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -16,6 +16,13 @@ describe('api boundary', () => {
   it('keeps request failure distinct from an empty successful response', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: 'backend unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } })));
     await expect(api('/api/v1/projects')).rejects.toThrow('backend unavailable');
+  });
+
+  it('retains HTTP conflict status so controls can distinguish rejection from lost acknowledgement', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: 'stale group revision' }), { status: 409 })));
+    const error = await api('/api/v1/inquiry-groups/g/control').catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 409, message: 'stale group revision' });
   });
 
   it('redeems a one-time CLI pairing token without sending it as a query or path', async () => {

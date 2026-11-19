@@ -1,5 +1,12 @@
 let csrf = '';
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
 export async function beginSession(): Promise<void> {
   const fragment = new URLSearchParams(window.location.hash.slice(1));
   const bootstrap = fragment.get('operator-bootstrap');
@@ -23,7 +30,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
     try { detail = (await response.json()).detail ?? detail; } catch (error: unknown) { console.warn('Lattice error response was not JSON:', error); }
-    throw new Error(detail);
+    throw new ApiError(detail, response.status);
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;

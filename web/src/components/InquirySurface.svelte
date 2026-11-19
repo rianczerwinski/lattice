@@ -1,14 +1,20 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { api, post } from '../api';
+  import { api, ApiError, post } from '../api';
+  import { controlIntent, controlStateObserved, groupState, parseInquiryGroups, validControl, type GroupControlAction, type GroupControlIntent, type InquiryGroup } from '../inquiryGroups';
   import { renderMarkdown } from '../renderMarkdown';
 
   export let projectId: string;
   export let selectedConversationId: string | null = null;
   type Inquiry = { inquiry_id: string; state: string; phase: string; operator_conversation_id: string; respondent_conversation_id: string; report: string | null; request: { assignment: string; owning_task_ref: string }; last_event: { kind: string; action?: { rationale: string } } | null };
-  type Saved = { assignment: string; authorization: string; pending: Record<string, unknown> | null };
+  type Saved = { assignment: string; authorization: string; pending: Record<string, unknown> | null; groupControls?: Record<string, GroupControlIntent> };
   const storageKey = `lattice.inquiries.v1:${projectId}`;
   let items: Inquiry[] = [];
+  let groups: InquiryGroup[] = [];
+  let groupError = '';
+  let groupControlErrors: Record<string, string> = {};
+  let groupBusy = new Set<string>();
+  let groupControls: Record<string, GroupControlIntent> = {};
   let loading = true;
   let error = '';
   let liveError = '';
@@ -21,13 +27,15 @@
   let destroyed = false;
   let refreshing: Promise<void> | null = null;
   let refreshAgain = false;
-  const failure = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
+  const failure = (cause: unknown) => cause instanceof ApiError ? `HTTP ${cause.status}: ${cause.message}` : cause instanceof Error ? cause.message : String(cause);
   const link = (id: string) => `?project=${encodeURIComponent(projectId)}&conversation=${encodeURIComponent(id)}`;
   const label = (phase: string) => ({ operator_ready: 'Asker choosing next action', asker_running: 'Asker working', respondent_running: 'Respondent working', recovering_asker: 'Recovering asker', recovery_pending: 'Respondent needs recovery', needs_attention: 'Needs assistance', paused: 'Paused', stopped: 'Stopped', completed: 'Completed', waiting: 'Waiting' }[phase] ?? phase);
+  $: grouped = new Set(groups.flatMap(group => group.members.map(member => member.inquiry_id).filter(Boolean)));
+  $: standalone = items.filter(item => !grouped.has(item.inquiry_id));
 
   function save(): boolean {
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ assignment, authorization, pending } satisfies Saved));
+      localStorage.setItem(storageKey, JSON.stringify({ assignment, authorization, pending, groupControls } satisfies Saved));
       persistenceError = '';
       return true;
     } catch (cause: unknown) {
@@ -42,13 +50,23 @@
     refreshing = (async () => {
       do {
         refreshAgain = false;
-        try {
-          const result = await api<{ items: Inquiry[] }>(`/api/v1/inquiries?project_id=${encodeURIComponent(projectId)}`);
-          if (!Array.isArray(result.items)) throw new Error('Inquiry response has no item list');
-          if (!destroyed) { items = result.items; error = ''; }
-        } catch (cause: unknown) {
-          if (!destroyed) error = `Inquiries unavailable: ${failure(cause)}`;
-        }
+        const [inquiries, supervision] = await Promise.allSettled([
+          api<{ items: Inquiry[] }>(`/api/v1/inquiries?project_id=${encodeURIComponent(projectId)}`),
+          api<unknown>(`/api/v1/inquiry-groups?project_id=${encodeURIComponent(projectId)}`).then(parseInquiryGroups),
+        ]);
+        if (destroyed) return;
+        if (inquiries.status === 'fulfilled' && Array.isArray(inquiries.value.items)) {
+          items = inquiries.value.items; error = '';
+        } else error = `Inquiries unavailable: ${inquiries.status === 'rejected' ? failure(inquiries.reason) : 'response has no item list'}`;
+        if (supervision.status === 'fulfilled') {
+          groups = supervision.value; groupError = '';
+          let reconciled = false;
+          for (const group of groups) {
+            const intent = groupControls[group.group_id];
+            if (intent && controlStateObserved(group, intent)) { delete groupControls[group.group_id]; reconciled = true; }
+          }
+          if (reconciled) { groupControls = { ...groupControls }; save(); }
+        } else groupError = `Supervision unavailable: ${failure(supervision.reason)}`;
       } while (refreshAgain && !destroyed);
     })();
     try { await refreshing; } finally { refreshing = null; loading = false; }
@@ -61,6 +79,30 @@
       await refresh();
     } catch (cause: unknown) { error = `Could not ${action} this inquiry: ${failure(cause)}`; }
     finally { busy = ''; }
+  }
+
+  async function controlGroup(group: InquiryGroup, action: GroupControlAction) {
+    groupBusy = new Set([...groupBusy, group.group_id]);
+    delete groupControlErrors[group.group_id]; groupControlErrors = { ...groupControlErrors };
+    const intent = controlIntent(groupControls[group.group_id], group, action);
+    groupControls = { ...groupControls, [group.group_id]: intent };
+    // A browser-storage fault must not prevent an explicit stop. Server-side
+    // admission and the observed group state remain authoritative after reload.
+    save();
+    try {
+      const result = await post<InquiryGroup>(`/api/v1/inquiry-groups/${encodeURIComponent(group.group_id)}/control`, intent);
+      delete groupControls[group.group_id]; groupControls = { ...groupControls }; save();
+      if (!controlStateObserved(result, intent)) groupControlErrors = { ...groupControlErrors,
+        [group.group_id]: `The original ${action} request was handled; supervision is now ${groupState(result)}. Review its current state before a new control.` };
+    } catch (cause: unknown) {
+      if (cause instanceof ApiError && [400, 409, 422].includes(cause.status)) {
+        delete groupControls[group.group_id]; groupControls = { ...groupControls }; save();
+      }
+      groupControlErrors = { ...groupControlErrors, [group.group_id]: `Could not confirm ${action}: ${failure(cause)}` };
+    } finally {
+      await refresh();
+      groupBusy.delete(group.group_id); groupBusy = new Set(groupBusy);
+    }
   }
 
   async function create() {
@@ -87,11 +129,16 @@
         const saved: Saved = JSON.parse(raw);
         if (typeof saved.assignment !== 'string' || typeof saved.authorization !== 'string' || (saved.pending !== null && typeof saved.pending !== 'object')) throw new Error('Unsupported saved inquiry draft');
         assignment = saved.assignment; authorization = saved.authorization; pending = saved.pending;
+        if (saved.groupControls !== undefined) {
+          if (!saved.groupControls || typeof saved.groupControls !== 'object' || Array.isArray(saved.groupControls) ||
+              !Object.values(saved.groupControls).every(validControl)) throw new Error('Unsupported saved supervision controls');
+          groupControls = saved.groupControls;
+        }
       }
     } catch (cause: unknown) { persistenceError = `Saved inquiry draft unavailable: ${failure(cause)}`; }
     void refresh();
     stream = new EventSource(`/api/v1/projects/${encodeURIComponent(projectId)}/events/stream?after=0`);
-    for (const event of ['inquiry.created', 'inquiry.operator-request', 'inquiry.decision', 'inquiry.action-result', 'inquiry.settled', 'inquiry.control', 'conversation.request-admitted', 'conversation.execution-bound', 'conversation.round-completed', 'conversation.needs-attention']) stream.addEventListener(event, () => { void refresh(); });
+    for (const event of ['inquiry.created', 'inquiry.operator-request', 'inquiry.decision', 'inquiry.action-result', 'inquiry.settled', 'inquiry.control', 'inquiry.checkpoint', 'inquiry.direction', 'inquiry-group.created', 'inquiry-group.operator-bound', 'inquiry-group.member-linked', 'inquiry-group.checkpoint', 'inquiry-group.control', 'inquiry-group.settled', 'inquiry-group.stop-error', 'inquiry-group.stop-ack', 'conversation.request-admitted', 'conversation.execution-bound', 'conversation.round-completed', 'conversation.needs-attention']) stream.addEventListener(event, () => { void refresh(); });
     stream.onerror = () => { liveError = 'Live inquiry updates interrupted. Showing last retrieved state; reconnecting…'; };
     stream.onopen = () => { liveError = ''; void refresh(); };
   });
@@ -103,8 +150,36 @@
   {#if error}<p role="alert" class="surface-failure">{error}{#if items.length} Displayed inquiries may be stale.{/if}</p>{/if}
   {#if liveError}<p role="status" class="surface-failure">{liveError}</p>{/if}
   {#if persistenceError}<p role="alert" class="surface-failure">{persistenceError}</p>{/if}
-  {#if loading}<p class="muted">Loading inquiries…</p>{:else if !error && !items.length}<p class="muted">No delegated inquiries in this project.</p>{/if}
-  {#each items as item (item.inquiry_id)}
+  {#if groupError}<p role="alert" class="surface-failure">{groupError}{#if groups.length} Displayed supervision may be stale.{/if}</p>{/if}
+  {#if loading}<p class="muted">Loading inquiries…</p>{:else if !error && !groupError && !items.length && !groups.length}<p class="muted">No delegated inquiries in this project.</p>{/if}
+  {#each groups as group (group.group_id)}
+    <article class="supervision" aria-label={`Supervision: ${group.request.assignment}`}>
+      <header><h3>Lieutenant · {group.request.operator_route?.model ?? 'Model unavailable'}</h3><strong>{groupState(group)}</strong></header>
+      <p class="assignment">{group.request.assignment}</p>
+      <p class="muted">Pause holds new coordination. Stop interrupts the lieutenant, askers and respondents.</p>
+      {#if group.operator_conversation_id}<a href={link(group.operator_conversation_id)}>Lieutenant conversation</a>
+      {:else}<p class="muted">Lieutenant conversation is not connected yet.</p>{/if}
+      {#if group.stop_error}<p role="alert" class="surface-failure">Some conversations have not stopped: {group.stop_error.error}</p>{/if}
+      {#if groupControlErrors[group.group_id]}<p role="alert" class="surface-failure">{groupControlErrors[group.group_id]}</p>{/if}
+      <div class="actions">
+        {#if group.state === 'active'}<button disabled={groupBusy.has(group.group_id)} on:click={() => controlGroup(group, 'pause')}>{groupControls[group.group_id]?.action === 'pause' ? 'Retry pause request' : 'Pause supervision'}</button>{/if}
+        {#if ['paused', 'needs_attention'].includes(group.state)}<button disabled={groupBusy.has(group.group_id)} on:click={() => controlGroup(group, 'resume')}>{groupControls[group.group_id]?.action === 'resume' ? 'Retry resume request' : 'Resume supervision'}</button>{/if}
+        {#if !['completed', 'stopped'].includes(group.state)}<button disabled={groupBusy.has(group.group_id)} on:click={() => controlGroup(group, 'stop')}>Stop all conversations</button>{/if}
+        {#if group.state === 'stopped' && !group.stop_acknowledged}<button disabled={groupBusy.has(group.group_id)} on:click={() => controlGroup(group, 'stop')}>Retry stopping conversations</button>{/if}
+      </div>
+      {#if group.working_checkpoint?.content}<details><summary>Lieutenant working checkpoint</summary><div class="markdown">{@html renderMarkdown(group.working_checkpoint.content)}</div></details>{/if}
+      {#if group.report}<details open={group.state === 'needs_attention'}><summary>{group.state === 'completed' ? 'Inquiry result' : 'Lieutenant report'}</summary><div class="markdown">{@html renderMarkdown(group.report)}</div></details>{/if}
+      {#each group.members as member (member.key)}
+        <section class="member" aria-label={`Participant ${member.key}`}>
+          <header><strong>{member.key}</strong><span>{member.phase === 'unassigned' ? 'Not delegated yet' : label(member.phase)}</span></header>
+          <nav aria-label={`${member.key} conversations`}><a href={link(member.respondent_conversation_id)}>Respondent conversation</a>{#if member.operator_conversation_id}<a href={link(member.operator_conversation_id)}>Asker conversation</a>{/if}</nav>
+          {#if member.working_checkpoint?.content}<details><summary>Asker working checkpoint</summary><div class="markdown">{@html renderMarkdown(member.working_checkpoint.content)}</div></details>{/if}
+          {#if member.report}<details><summary>Participant report</summary><div class="markdown">{@html renderMarkdown(member.report)}</div></details>{/if}
+        </section>
+      {/each}
+    </article>
+  {/each}
+  {#each standalone as item (item.inquiry_id)}
     <article>
       <header><strong>{label(item.phase)}</strong><small>{item.request.owning_task_ref}</small></header>
       <p class="assignment">{item.request.assignment}</p>
@@ -135,6 +210,7 @@
   header,nav,.actions { display:flex; align-items:baseline; flex-wrap:wrap; gap:.75rem; }
   header { height:auto; min-height:0; padding:0; border:0; background:transparent; }
   header h2 { margin:0; font-size:1rem; } header small { opacity:.7; }
+  header h3 { margin:0; font-size:.95rem; } .member { margin:.8rem 0 0; padding:.65rem; border-left:2px solid var(--border,#30353e); }
   a { color:var(--blue,#a8bddb); }
   article { border-top:1px solid var(--border,#30353e); padding:.8rem 0; }
   .assignment { white-space:pre-wrap; max-height:8rem; overflow:auto; }

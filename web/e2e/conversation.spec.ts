@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route as BrowserRoute } from '@playwright/test';
+import type { InquiryGroup } from '../src/inquiryGroups';
 
 type InvocationRecord = {
   invocation_id: string;
@@ -107,6 +108,7 @@ async function installDeterministicLattice(page: Page, options: { secondaryUnava
     const body = request.postData() ? request.postDataJSON() as Record<string, any> : {};
 
     if (path === '/api/v1/inquiries' && request.method() === 'GET') return json(intercepted, { items: [] });
+    if (path === '/api/v1/inquiry-groups' && request.method() === 'GET') return json(intercepted, { items: [] });
 
     if (path === '/api/v1/conversations' && request.method()==='GET') return json(intercepted,child ? [child] : []);
     if (path === '/api/v1/conversations' && request.method()==='POST') {
@@ -728,4 +730,115 @@ test('delegated inquiry: drafts and lost creation acknowledgement retain the exa
   expect(sent).toHaveLength(2);
   expect(sent[1]).toEqual(sent[0]);
   expect(sent[0].owning_task_ref).toBe('task:inquiry-creation');
+});
+
+function supervisionFixture(id = 'group_planted'): InquiryGroup {
+  return {
+    group_id: id, state: 'active', revision: 41, operator_conversation_id: `${id}_lieutenant`,
+    stop_acknowledged: false, stop_error: null, report: null,
+    working_checkpoint: { content: 'The quiet-source counterexample still needs investigation.' },
+    request: { assignment: `Compare mechanisms for ${id}.`, owning_task_ref: 'task:supervision', operator_route: { model: 'gpt-6.1-sol' } },
+    members: [{ key: 'opus', state: 'active', phase: 'respondent_running', inquiry_id: `${id}_inquiry`,
+      respondent_conversation_id: `${id}_respondent`, operator_conversation_id: `${id}_asker`,
+      working_checkpoint: null, report: '<img src=x onerror=alert(1)>Retained participant evidence.' }],
+  };
+}
+
+test('supervision: failed reads, original conversations and confirmed stop remain distinct', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const group = supervisionFixture();
+  let unavailable = true;
+  const sent: Array<{ action: string; idempotency_key: string; expected_event_cursor: number }> = [];
+  await page.route('**/api/v1/inquiry-groups**', async route => {
+    if (route.request().method() === 'GET') return unavailable ? json(route, { detail: 'planted supervision outage' }, 503) : json(route, { items: [group] });
+    const request = route.request().postDataJSON();
+    expect(request.expected_event_cursor).toBe(group.revision);
+    sent.push(request); group.revision++;
+    group.state = { pause: 'paused', resume: 'active', stop: 'stopped' }[request.action as 'pause' | 'resume' | 'stop'];
+    if (request.action === 'stop') {
+      group.stop_acknowledged = sent.filter(item => item.action === 'stop').length === 2;
+      group.stop_error = group.stop_acknowledged ? null : { error: 'One participant is still stopping.' };
+      if (group.stop_acknowledged) group.members[0].phase = 'stopped';
+    }
+    return json(route, group);
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Supervision fixture');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  await expect(surface.getByRole('alert')).toContainText('planted supervision outage');
+  await expect(surface).not.toContainText('No delegated inquiries');
+  unavailable = false;
+  await surface.getByRole('button', { name: 'Refresh inquiries' }).click();
+  const card = surface.getByRole('article', { name: `Supervision: ${group.request.assignment}` });
+  await expect(card.getByRole('link', { name: 'Lieutenant conversation' })).toHaveAttribute('href', /conversation=group_planted_lieutenant/);
+  await expect(card.getByRole('link', { name: 'Respondent conversation' })).toHaveAttribute('href', /conversation=group_planted_respondent/);
+  await expect(card.getByRole('link', { name: 'Asker conversation' })).toHaveAttribute('href', /conversation=group_planted_asker/);
+  await card.getByText('Participant report', { exact: true }).click();
+  await expect(card.locator('img')).not.toHaveAttribute('onerror');
+  await card.getByRole('button', { name: 'Pause supervision' }).click();
+  await expect(card).toContainText('Supervision paused');
+  await card.getByRole('button', { name: 'Resume supervision' }).click();
+  await card.getByRole('button', { name: 'Stop all conversations' }).click();
+  await expect(card).toContainText('Stopping conversations');
+  await expect(card.getByRole('strong').filter({ hasText: /^Stopped$/ })).toHaveCount(0);
+  await card.getByRole('button', { name: 'Retry stopping conversations' }).click();
+  await expect(card.getByRole('strong').filter({ hasText: /^Stopped$/ })).toBeVisible();
+  await expect(card.getByRole('button')).toHaveCount(0);
+  expect(sent.map(item => item.action)).toEqual(['pause', 'resume', 'stop', 'stop']);
+  expect(sent[2].idempotency_key).not.toBe(sent[3].idempotency_key);
+  await surface.screenshot({ path: test.info().outputPath('supervision-controls.png') });
+});
+
+test('supervision: an unconfirmed control retains exact request bytes across reload', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const group = supervisionFixture();
+  const sent: unknown[] = [];
+  await page.route('**/api/v1/inquiry-groups**', async route => {
+    if (route.request().method() === 'GET') return json(route, { items: [group] });
+    const request = route.request().postDataJSON(); sent.push(request);
+    if (sent.length === 1) return json(route, { detail: 'planted acknowledgement interruption' }, 503);
+    group.state = 'paused'; group.revision++;
+    return json(route, group);
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Retained supervision control');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  await surface.getByRole('button', { name: 'Pause supervision' }).click();
+  await expect(surface.getByRole('alert')).toContainText('Could not confirm pause');
+  await page.reload();
+  await surface.getByRole('button', { name: 'Retry pause request' }).click();
+  await expect(surface.getByRole('button', { name: 'Resume supervision' })).toBeVisible();
+  expect(sent).toHaveLength(2); expect(sent[1]).toEqual(sent[0]);
+  await page.reload();
+  await expect(surface.getByRole('button', { name: 'Resume supervision' })).toBeVisible();
+  expect(sent).toHaveLength(2);
+});
+
+test('supervision: a slow control does not disable another inquiry group', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const first = supervisionFixture('group_first'), second = supervisionFixture('group_second');
+  let release = () => {};
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/v1/inquiry-groups**', async route => {
+    if (route.request().method() === 'GET') return json(route, { items: [first, second] });
+    const target = new URL(route.request().url()).pathname.includes('group_first') ? first : second;
+    if (target === first) await blocked;
+    target.state = 'paused'; target.revision++;
+    return json(route, target);
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Independent supervision controls');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const a = page.getByRole('article', { name: `Supervision: ${first.request.assignment}` });
+  const b = page.getByRole('article', { name: `Supervision: ${second.request.assignment}` });
+  try {
+    await a.getByRole('button', { name: 'Pause supervision' }).click();
+    await expect(a.getByRole('button', { name: 'Retry pause request' })).toBeDisabled();
+    await expect(b.getByRole('button', { name: 'Pause supervision' })).toBeEnabled();
+    await b.getByRole('button', { name: 'Pause supervision' }).click();
+    await expect(b).toContainText('Supervision paused');
+  } finally { release(); }
+  await expect(a).toContainText('Supervision paused');
 });
