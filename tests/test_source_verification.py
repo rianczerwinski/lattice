@@ -121,7 +121,12 @@ def test_retry(tmp_path):
     launches = [json.loads(path.read_bytes()) for path in bank.glob('launch-*.json')]
     assert len(launches) == 1
     assert prior_fixture.is_relative_to(Path(launches[0]['temporary']))
-    assert Path(launches[0]['temporary']).parent == root / '.pytest_cache'
+    assert not Path(launches[0]['temporary']).resolve().is_relative_to(root.resolve())
+    evidence = next(bank.glob('fixtures-*.json'))
+    retained = json.loads(evidence.read_bytes())
+    assert retained['state'] == 'retained'
+    relative = prior_fixture.relative_to(Path(launches[0]['temporary']))
+    assert (Path(retained['copy']) / relative / 'retained.txt').read_text() == 'native failure evidence'
     (root / "allow").touch()
     home = run_pytest(root, Path(sys.executable), binding)
     assert (prior_fixture / "retained.txt").read_text() == "native failure evidence"
@@ -135,6 +140,21 @@ def test_retry(tmp_path):
     # A changed verification context cannot borrow old passed outcomes.
     run_pytest(root, Path(sys.executable), {"fixture": "changed"})
     assert (root / "dispatches").read_text().splitlines()[-2:] == ["pass", "retry"]
+
+
+def test_fixture_execution_does_not_inherit_the_source_git_context(tmp_path, monkeypatch):
+    environment(monkeypatch)
+    root = fixture(tmp_path, '''from pathlib import Path
+import subprocess
+def test_neutral_fixture(tmp_path):
+    result = subprocess.run(['git', '-C', str(tmp_path), 'rev-parse', '--show-toplevel'], capture_output=True)
+    assert result.returncode != 0, result.stdout
+    assert not tmp_path.resolve().is_relative_to(Path.cwd().resolve())
+''')
+    subprocess.run(['git', 'init', '-q', str(root)], check=True)
+    home = run_pytest(root, Path(sys.executable), {'fixture': 'neutral-git-context'})
+    launch = json.loads(next(home.glob('launch-*.json')).read_bytes())
+    assert not Path(launch['temporary']).exists(), 'passed fixture data was declared disposable'
 
 
 def test_collection_drift_cannot_be_hidden_by_saved_pass(tmp_path, monkeypatch):
@@ -275,7 +295,10 @@ def test_forged_summary_does_not_substitute_for_test_outcomes(tmp_path, monkeypa
     # Retain the apparently successful summary but remove its outcome evidence.
     for path in home.glob("attempt-*.jsonl"):
         path.write_bytes(b"")
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0))
+    actual_run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda arguments, **kwargs:
+        subprocess.CompletedProcess(arguments, 0) if '-m' in arguments and 'pytest' in arguments
+        else actual_run(arguments, **kwargs))
     with pytest.raises(RuntimeError, match="incomplete source verification coverage"):
         run_pytest(root, Path(sys.executable), {"fixture": "summary"})
 

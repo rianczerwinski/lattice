@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -85,7 +86,8 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
     binding = dict(binding, pytest_arguments=list(arguments), source_imports={
         'protocol': 1, 'root': checkout,
         'pythonpath_sha256': hashlib.sha256(_json(pythonpath)).hexdigest(),
-    })
+    }, fixtures={'protocol': 2, 'root': str(Path(tempfile.gettempdir()).resolve()),
+        'policy': 'neutral execution; failed evidence copied to check bank; passed fixtures disposable'})
     identity = hashlib.sha256(_json(binding)).hexdigest()
     home = root / ".pytest_cache" / "lattice-source" / identity
     home.mkdir(parents=True, exist_ok=True)
@@ -101,18 +103,36 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
         "PYTHONPYCACHEPREFIX": str(home / "bytecode"),
         "PYTHONPATH": pythonpath,
     })
-    # Retain source-local fixtures outside pytest's shared rotation. Avoid
-    # nesting them under the long hash bank: native SQLite VFS paths are bounded.
+    # Fixtures must not inherit checkout ignore rules or be mistaken for a
+    # development import by the installed-runtime verifier. Keep native paths
+    # short; the launch receipt binds their external diagnostic location.
     attempt = uuid.uuid4().hex
-    temporary = Path(tempfile.mkdtemp(prefix='t-', dir=root / '.pytest_cache'))
+    temporary = Path(tempfile.mkdtemp(prefix='lattice-source-')).resolve()
+    git_context = subprocess.run(['git', '-C', str(temporary), 'rev-parse', '--show-toplevel'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if git_context.returncode == 0:
+        temporary.rmdir()
+        raise RuntimeError('source verification requires a temporary directory outside Git worktrees')
     command = [str(python), "-m", "pytest", "-q", "-p", "ops.source_verification",
                "--basetemp", str(temporary), *arguments]
     _atomic(home / f"launch-{attempt}.json", {
         "command": command, "binding": identity, "temporary": str(temporary),
-        "retention": "keep failed/interrupted fixtures; native policy may retire passed fixtures",
+        "retention": "keep failed/interrupted originals; copy failed fixtures to check bank; passed fixtures disposable after completion",
     })
     result = subprocess.run(command, cwd=root, env=environment, check=False)
     if result.returncode:
+        retained = home / f'fixtures-{attempt}'
+        partial = home / f'.fixtures-{attempt}.partial'
+        try:
+            shutil.copytree(temporary, partial, symlinks=True)
+            partial.rename(retained)
+        except OSError as error:
+            _atomic(home / f'fixtures-{attempt}.json', {'state': 'copy-failed',
+                'original': str(temporary), 'partial': str(partial), 'error': str(error)})
+            raise RuntimeError(f'source pytest gate failed ({result.returncode}); fixture copy failed: {error}; original: {temporary}; outcomes: {home}') from error
+        _atomic(home / f'fixtures-{attempt}.json', {'state': 'retained',
+            'original': str(temporary), 'copy': str(retained),
+            'basis': 'post-pytest diagnostic copy; original paths remain available; not a resumable native snapshot'})
         raise RuntimeError(f"source pytest gate failed ({result.returncode}); retained outcomes: {home}")
     summary = json.loads((home / "summary.json").read_bytes())
     roster = json.loads((home / "collection.json").read_bytes())
@@ -120,6 +140,7 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
     if (summary["state"] != "passed" or not roster or set(roster) - completed.keys()
             or summary["collected"] != len(roster)):
         raise RuntimeError(f"incomplete source verification coverage: {home}")
+    shutil.rmtree(temporary)
     return home
 
 
