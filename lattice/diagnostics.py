@@ -118,15 +118,77 @@ def _run_directories(root):
             yield Path(entry.path)
 
 
-def _assess_model_runs(runs_root: Path, *, limits=DEFAULT_LIMITS, historical_journals: sqlite3.Connection | None = None) -> dict[str, int]:
+def _admitted_journals(connection: sqlite3.Connection, journals: sqlite3.Connection) -> None:
+    """Spool admission membership from the same pinned read as the ledger checks."""
+    journals.execute('CREATE TABLE admitted_journals(id TEXT PRIMARY KEY)')
+
+    def admit(path):
+        if not isinstance(path, str) or not path:
+            raise OSError('admitted model-run journal has no path identity')
+        journals.execute('INSERT OR IGNORE INTO admitted_journals VALUES(?)', (Path(path).name,))
+
+    for (path,) in connection.execute('SELECT journal_path FROM attempts WHERE journal_path IS NOT NULL'):
+        check_resources()
+        admit(path)
+    for (raw,) in connection.execute("SELECT payload_json FROM events WHERE event_type='attempt.journal'"):
+        check_resources()
+        try:
+            membership = json.loads(raw)
+        except (json.JSONDecodeError, TypeError) as error:
+            raise OSError('invalid admitted model-run journal membership') from error
+        if not isinstance(membership, dict):
+            raise OSError('invalid admitted model-run journal membership')
+        admit(membership.get('path'))
+        if membership.get('journal_id') is not None:
+            admit(membership['journal_id'])
+
+
+def _unadmitted_initializer(run_root: Path, start: dict[str, Any], streams: tuple[Path, ...], *, limits) -> bool:
+    """Recognize retained setup diagnostics, never a resumable/completed attempt.
+
+    bind_request writes request/prompt before generating the first checkpoint.
+    A packaging or process failure in that window must not prevent preservation
+    of unrelated admitted work. Empty streams alone do not establish admission
+    absence: the caller must also check the complete pinned ledger census.
+    """
+    if any(path.stat().st_size for path in streams):
+        return False
+    if any((run_root/name).exists() for name in ('checkpoint.json', 'continuation.json', 'terminal.json')):
+        return False
+    request = _read_json_object(run_root/'request.json', limits=limits)
+    if request.get('version') != 1 or start.get('version') != 2:
+        return False
+    if any(request.get(key) != start.get(key) for key in ('invocation_id', 'driver', 'subject', 'model', 'effort')):
+        return False
+    allowed = {'start.json', 'request.json', 'stdout.log', 'stderr.log', 'progress.jsonl'}
+    if streams != tuple(run_root/name for name in ('stdout.log', 'stderr.log', 'progress.jsonl')):
+        return False
+    for key, filename in (('prompt', 'prompt.txt'), ('provider_prompt', 'provider-prompt.txt'), ('system_prompt', 'system-prompt.txt')):
+        name, digest = request.get(key), request.get(key+'_sha256')
+        if name is None and key != 'prompt':
+            if digest is not None:
+                return False
+            continue
+        if name != filename or not isinstance(digest, str):
+            return False
+        path = run_root/name
+        if path.is_symlink() or not path.is_file() or hashlib.sha256(read_bounded_document(path, limits)).hexdigest() != digest:
+            return False
+        allowed.add(name)
+    return all(path.name in allowed and path.is_file() and not path.is_symlink() for path in _run_directories(run_root))
+
+
+def _assess_model_runs(runs_root: Path, *, limits=DEFAULT_LIMITS, historical_journals: sqlite3.Connection | None = None,
+                       admitted_journals: sqlite3.Connection | None = None) -> dict[str, int]:
     if not runs_root.exists():
-        return {"run_count": 0, "terminal_count": 0, "journal_bytes": 0, "historical_diagnostic_count": 0}
+        return {"run_count": 0, "terminal_count": 0, "journal_bytes": 0, "historical_diagnostic_count": 0, "unadmitted_initializer_count": 0}
     if runs_root.is_symlink() or not runs_root.is_dir():
         raise OSError(f"model-run journal root is not a real directory: {runs_root}")
     run_count = 0
     terminal_count = 0
     journal_bytes = 0
     historical_count = 0
+    initializer_count = 0
     for run_root in _run_directories(runs_root):
         check_resources()
         if run_root.is_symlink() or not run_root.is_dir():
@@ -167,6 +229,12 @@ def _assess_model_runs(runs_root: Path, *, limits=DEFAULT_LIMITS, historical_jou
         request = run_root / "request.json"
         checkpoint_path = run_root / "checkpoint.json"
         if request.exists() or checkpoint_path.exists():
+            if (request.is_file() and not request.is_symlink() and admitted_journals is not None
+                and admitted_journals.execute('SELECT 1 FROM admitted_journals WHERE id=?', (run_root.name,)).fetchone() is None
+                and _unadmitted_initializer(run_root, start, (stdout, stderr, progress), limits=limits)):
+                initializer_count += 1
+                run_count += 1
+                continue
             if request.is_symlink() or checkpoint_path.is_symlink() or not request.is_file() or not checkpoint_path.is_file():
                 raise OSError(f"model-run checkpoint pair is incomplete: {run_root}")
             try:
@@ -193,7 +261,7 @@ def _assess_model_runs(runs_root: Path, *, limits=DEFAULT_LIMITS, historical_jou
                 raise OSError(f"model-run terminal receipt disagrees with raw journals: {run_root}")
             terminal_count += 1
         run_count += 1
-    return {"run_count": run_count, "terminal_count": terminal_count, "journal_bytes": journal_bytes, "historical_diagnostic_count": historical_count}
+    return {"run_count": run_count, "terminal_count": terminal_count, "journal_bytes": journal_bytes, "historical_diagnostic_count": historical_count, "unadmitted_initializer_count": initializer_count}
 
 
 def _historical_journals(connection: sqlite3.Connection, data_root: Path, journals: sqlite3.Connection, *, limits=DEFAULT_LIMITS) -> bool:
@@ -265,6 +333,7 @@ def assess_data_root(data_root: Path, *, database_path: Path | None = None, limi
                 raise OSError(f"current Lattice schema is missing change-ledger contracts: {sorted(set(CHANGE_TABLES) - set(tracked_tables))}")
             LatticeStore._verify_current_views_against_change_ledger(connection, tracked_tables)
             historical = _historical_journals(connection, data_root, index.connection, limits=limits)
+            _admitted_journals(connection, index.connection)
             state_digest = _state_digest(connection, tracked_tables)
             index.connection.execute('CREATE TABLE diagnostic_refs(digest TEXT PRIMARY KEY)')
             for digest in iter_referenced_blob_digests(connection, data_root / 'blobs', limits=limits):
@@ -295,7 +364,7 @@ def assess_data_root(data_root: Path, *, database_path: Path | None = None, limi
             blob_bytes += _verify_blob(data_root/'blobs'/digest[:2]/digest, digest)
             blob_count += 1
         model_runs = _assess_model_runs(data_root / "model-runs", limits=limits,
-            historical_journals=index.connection if historical else None)
+            historical_journals=index.connection if historical else None, admitted_journals=index.connection)
         return {
             "data_root": str(data_root),
             "database": str(database),
