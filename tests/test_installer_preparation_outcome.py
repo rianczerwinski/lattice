@@ -13,13 +13,39 @@ import sqlite3
 import pytest
 
 from lattice.migration_permit import PreparationDeferred
-from lattice.snapshot_index import SnapshotResourceRefusal, current_resources
+from lattice.snapshot_index import SnapshotCancelled, SnapshotResourceRefusal, current_resources
 from ops import install
 from ops import installer_local_rollback as local
 from test_installer_local_rollback import isolated
 from test_installer_publication import publication_seams
 from test_migration_permit import candidate, setup, snapshot
 from test_restricted_upgrade import predecessor, rows
+
+
+def test_hash_watch_preserves_general_preparation_deadline(request, monkeypatch):
+    # Exercise Linux's real hash-based watch on either development platform.
+    # Native Mac kqueue remains covered by the ordinary cases below.
+    monkeypatch.delattr(install.select, 'kqueue', raising=False)
+    test_preparation_deadline_ownership(request, monkeypatch, route='general', boundary='preparation')
+
+
+@pytest.mark.parametrize('error_type', [SnapshotCancelled, SnapshotResourceRefusal])
+def test_hash_watch_keeps_native_refusal_identity(tmp_path, monkeypatch, error_type):
+    monkeypatch.delattr(install.select, 'kqueue', raising=False)
+    path = tmp_path/'control.json'
+    path.write_bytes(b'exact control')
+    control = install.WatchedControl(path)
+    error = error_type('planted native refusal')
+    def refuse(_path):
+        raise error
+    monkeypatch.setattr(install, 'exact_sha256', refuse)
+    try:
+        with pytest.raises(error_type) as observed:
+            control.verify()
+        assert observed.value is error
+        assert not control.invalid
+    finally:
+        control.close()
 
 
 @pytest.mark.parametrize('route', ['restricted', 'general'])

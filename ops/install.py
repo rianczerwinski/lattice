@@ -949,6 +949,7 @@ class WatchedControl:
     def verify(self) -> None:
         if self.closed:
             raise RollbackSnapshotStale(f"qualified publication input watch lost: {self.path}")
+        from lattice.snapshot_index import SnapshotCancelled, SnapshotResourceRefusal
         try:
             if self.queue is None:
                 changed = exact_sha256(self.path) != self.digest
@@ -960,6 +961,8 @@ class WatchedControl:
             self.invalid |= changed
             if self.invalid:
                 raise RollbackSnapshotStale(f"qualified publication input changed: {self.path}")
+        except (SnapshotCancelled, SnapshotResourceRefusal):
+            raise
         except (OSError, ValueError) as error:
             raise RollbackSnapshotStale(f"qualified publication input watch invalidated: {self.path}") from error
 
