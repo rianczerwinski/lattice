@@ -24,6 +24,7 @@ from conftest import completed_invocation
 from test_snapshot_restore_boundary import pending
 from test_backup_operator import config
 from test_backup_worker import wait_for
+from ops.source_verification import native_restic
 
 
 DELAY_NATIVE = r'''
@@ -190,7 +191,7 @@ def test_worker_native_warm_boundary_resume_and_holds(lattice_env, tmp_path, mon
     completed_invocation(lattice_env, 'exact old question', 'exact opaque old answer')
     conversation, _ = pending(lattice_env)
     repo = Repository.initialize(tmp_path/'repo', tmp_path/'kit', tmp_path/'native',
-        binary=Path('/opt/homebrew/bin/restic'), limits=RepositoryLimits(command_seconds=45, min_free_bytes=1024))
+        binary=native_restic(), limits=RepositoryLimits(command_seconds=45, min_free_bytes=1024))
     settings = config(tmp_path, root, reservation=True)
     value = json.loads(settings.read_text())
     value['worker_limits'].update(wall_seconds=240, terminate_seconds=2)

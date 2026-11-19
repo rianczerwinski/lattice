@@ -17,6 +17,7 @@ from lattice.repository_checkpoint import Checkpoints
 from lattice.snapshot_repository import Repository, RepositoryLimits
 from test_backup_operator import config
 from test_snapshot_restore_boundary import pending
+from ops.source_verification import native_restic
 
 
 CHILD = r'''
@@ -56,7 +57,7 @@ def test_normal_native_discovery_killed_restore_and_detached_pending(lattice_env
     new = snapshot.create_online_snapshot(root, reason='new-seal')
     native_limits = RepositoryLimits(command_seconds=40,min_free_bytes=1024)
     repo = Repository.initialize(tmp_path/'repo',tmp_path/'kit',tmp_path/'producer-control',
-        binary=Path('/opt/homebrew/bin/restic'),limits=native_limits)
+        binary=native_restic(),limits=native_limits)
     store = Checkpoints(repo)
     # Deliberately upload the older seal last; latest native timestamp/selected
     # is the wrong recovery point. Both generations retain the pending request.
@@ -213,7 +214,7 @@ def review11_native(lattice_env, tmp_path, monkeypatch):
     diagnostic.write_bytes(b'root A retained recovery bytes')
     native_limits = RepositoryLimits(command_seconds=40, min_free_bytes=1024)
     repo = Repository.initialize(tmp_path/'repo', tmp_path/'kit', tmp_path/'producer-control',
-        binary=Path('/opt/homebrew/bin/restic'), limits=native_limits)
+        binary=native_restic(), limits=native_limits)
     store = Checkpoints(repo)
     saved = snapshot.create_online_snapshot(root, reason='review11-root-A')
     admitted = RepositoryBackups(store).import_snapshot('rootA', saved)

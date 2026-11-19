@@ -10,9 +10,7 @@ import pytest
 from lattice.snapshot_repository import Repository, RepositoryLimits, document, sha, native_error_record
 from lattice.repository_checkpoint import Checkpoints
 from lattice.repository_verification import Scrubber, verify_namespace
-
-
-RESTIC = Path('/opt/homebrew/bin/restic')
+from ops.source_verification import native_restic
 
 
 def test_native_error_record_retains_completed_topology_diagnostics():
@@ -31,9 +29,7 @@ def test_native_error_record_retains_completed_topology_diagnostics():
 
 @pytest.fixture
 def repo(tmp_path):
-    if not RESTIC.is_file():
-        pytest.fail('native repository checks require explicit /opt/homebrew/bin/restic dependency')
-    return Repository.initialize(tmp_path / 'repository', tmp_path / 'recovery-kit', tmp_path / 'control', binary=RESTIC,
+    return Repository.initialize(tmp_path / 'repository', tmp_path / 'recovery-kit', tmp_path / 'control', binary=native_restic(),
                                  limits=RepositoryLimits(command_seconds=30, min_free_bytes=1024))
 
 

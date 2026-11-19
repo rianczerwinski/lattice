@@ -23,6 +23,7 @@ from lattice.repository_checkpoint import Checkpoints
 from lattice.snapshot_repository import Repository, RepositoryLimits, atomic, document
 from lattice.snapshot_verification import verified_repository_baseline
 from test_cli_activation_dispatch import installed, rebind
+from ops.source_verification import native_restic
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def native_result(lattice_env, tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'prefix', str(target / '.venv'))
     (target / '.venv/bin/lattice').touch()
     repo = Repository.initialize(tmp_path/'repo', tmp_path/'kit', tmp_path/'native',
-        binary=Path('/opt/homebrew/bin/restic'),
+        binary=native_restic(),
         limits=RepositoryLimits(command_seconds=40, min_free_bytes=1024))
     config = json.loads((scheduled/'operator.json').read_bytes())
     config['backend'] = {'kind':backup_repository.KIND, 'repository':str(repo.path),

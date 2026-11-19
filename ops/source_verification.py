@@ -48,6 +48,39 @@ def _atomic(path: Path, value: object) -> None:
     temporary.replace(path)
 
 
+def native_restic(*, required: bool = True) -> Path | None:
+    """Select the real repository-test executable; absence never becomes a skip."""
+    explicit = os.environ.get('LATTICE_QUALIFICATION_RESTIC')
+    expected = os.environ.get('LATTICE_QUALIFICATION_RESTIC_SHA256')
+    if expected and not explicit:
+        raise ValueError('LATTICE_QUALIFICATION_RESTIC_SHA256 requires an explicit executable')
+    if explicit and not Path(explicit).is_absolute():
+        raise ValueError('LATTICE_QUALIFICATION_RESTIC must be absolute')
+    selected = explicit or shutil.which('restic')
+    if selected is None:
+        if required:
+            raise RuntimeError('native repository checks require restic on PATH or LATTICE_QUALIFICATION_RESTIC')
+        return None
+    path = Path(selected).resolve(strict=True)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise OSError(f'native repository dependency is not executable: {path}')
+    if expected:
+        with path.open('rb') as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if actual != expected:
+            raise ValueError('native repository executable differs from LATTICE_QUALIFICATION_RESTIC_SHA256')
+    return path
+
+
+def native_dependency_binding() -> dict:
+    path = native_restic(required=False)
+    if path is None:
+        return {'restic': None}
+    with path.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return {'restic': {'path': str(path), 'sha256': digest}}
+
+
 def verification_binding(root: Path, release_inputs: tuple[str, ...]) -> dict:
     # Callers first require clean release inputs. Tree entries bind their bytes
     # without invalidating assurance for a commit to an unrelated journal.
@@ -65,6 +98,7 @@ def verification_binding(root: Path, release_inputs: tuple[str, ...]) -> dict:
         "packages": sorted({(d.metadata["Name"], d.version) for d in importlib.metadata.distributions()}),
         # Never retain credential-bearing environment values in a receipt.
         "environment": hashlib.sha256(_json(environment)).hexdigest(),
+        "native_test_dependencies": native_dependency_binding(),
     }
 
 
