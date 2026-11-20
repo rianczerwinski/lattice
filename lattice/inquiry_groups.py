@@ -26,6 +26,9 @@ Delegate source investigation to those relationships; choose what needs clarific
 or synthesis from what actually emerges. You may inspect their actual rounds and saved work, direct askers,
 pause/resume/stop a participant, and retain your working checkpoint. Ordinary recovery stays internal. Bring the
 owner only a real intent decision, missing authentication or authority beyond the retained grant.
+Failed asker turns wake you before their inquiry exhausts recovery. Use member_asker to inspect that member's
+retained asker rounds and typed attempt failures; member_read inspects its respondent. Both reads are paginated.
+An existing respondent can be read before delegation without creating an asker.
 Read assignment first. Only approved roster keys are targets. member_create materializes an available child
 with its owner's exact route, title and assignment, without sending a request. It cannot add destinations.
 Use member_delegate afterwards to conduct it through its asker. Create synthesis children when their source
@@ -52,10 +55,12 @@ class InquiryGroupStore:
         self.inquiries = InquiryStore(store)
         self.conversations = ConversationStore(store)
 
-    def events(self, group_id):
-        with self.store._connect() as conn:
-            return [{**dict(r), 'payload': json.loads(r['payload_json'])} for r in conn.execute(
-                "SELECT seq,event_type,payload_json FROM events WHERE subject_type='inquiry-group' AND subject_id=? ORDER BY seq", (group_id,))]
+    def events(self, group_id, *, connection=None):
+        if connection is None:
+            with self.store._connect() as conn:
+                return self.events(group_id, connection=conn)
+        return [{**dict(r), 'payload': json.loads(r['payload_json'])} for r in connection.execute(
+            "SELECT seq,event_type,payload_json FROM events WHERE subject_type='inquiry-group' AND subject_id=? ORDER BY seq", (group_id,))]
 
     def append(self, group_id, kind, payload, key, *, expected_revision=None):
         request = {'kind': kind, 'payload': payload}
@@ -150,8 +155,8 @@ class InquiryGroupStore:
                 (' AND project_id=?' if project_id else ''), (project_id,) if project_id else ()).fetchall()
         return [self.get(r[0]) for r in rows]
 
-    def get(self, group_id):
-        events = self.events(group_id)
+    def get(self, group_id, *, connection=None):
+        events = self.events(group_id, connection=connection)
         if not events:
             raise LatticeConflict('unknown inquiry group')
         created = {**events[0]['payload'], 'operator_conversation_id': None}
@@ -180,7 +185,7 @@ class InquiryGroupStore:
             if kind in {'operator-bound', 'control', 'settled', 'member-linked', 'member-created', 'checkpoint', 'scheduling'}:
                 revision = event['seq']
             elif kind == 'gateway-intent' and payload['request']['action'] is not None:
-                if payload['request']['action']['operation'] not in ('member_read', 'group_wait'):
+                if payload['request']['action']['operation'] not in ('member_read', 'member_asker', 'group_wait'):
                     revision = event['seq']
         members = []
         for spec in specs:
@@ -243,15 +248,23 @@ class InquiryGroupStore:
             'members': [self.member_view(m) for m in group['members']]}
 
     def mailbox(self, group_id, *, limit=32):
-        group = self.get(group_id)
-        ids = [m['inquiry_id'] for m in group['members'] if m['inquiry_id']]
         with self.store._connect() as conn:
+            # Membership, acknowledged cursor and source reads share one cut.
+            # A later event must not advance past a source queried before it.
+            conn.execute('BEGIN')
+            group = self.get(group_id, connection=conn)
+            ids = [m['inquiry_id'] for m in group['members'] if m['inquiry_id']]
+            askers = [m['operator_conversation_id'] for m in group['members'] if m['operator_conversation_id']]
             # Source transitions already commit with the state they describe.
-            sources = [('inquiry-group', group_id), *(('inquiry', iid) for iid in ids)]
+            sources = [('inquiry-group', group_id), *(('inquiry', iid) for iid in ids),
+                *(('conversation', cid) for cid in askers)]
             candidates = []
             for subject, identity in sources:
-                kinds = ('inquiry-group.created', 'inquiry-group.control', 'inquiry-group.execution-limit-warning') if subject == 'inquiry-group' else (
-                    'inquiry.checkpoint', 'inquiry.settled', 'inquiry.control', 'inquiry.direction', 'inquiry.execution-limit-warning')
+                kinds = {
+                    'inquiry-group': ('inquiry-group.created', 'inquiry-group.control', 'inquiry-group.execution-limit-warning'),
+                    'inquiry': ('inquiry.checkpoint', 'inquiry.settled', 'inquiry.control', 'inquiry.direction', 'inquiry.execution-limit-warning'),
+                    'conversation': ('conversation.needs-attention',),
+                }[subject]
                 for kind in kinds:
                     candidates.extend(dict(r) for r in conn.execute('''SELECT seq,event_id,event_type,subject_id,payload_json
                         FROM events WHERE subject_type=? AND subject_id=? AND event_type=? AND seq>?
@@ -328,12 +341,16 @@ class InquiryGroupOperator:
             self.supervisor.inquiries.kick()
             return {'inquiry_id': inquiry['inquiry_id']}
         if action.operation.startswith('member_'):
+            if action.operation == 'member_read':
+                return {'inquiry': self.groups.member_view(member, offset=action.offset, characters=action.characters),
+                    'respondent': self.inquiries._conversation_view(member['respondent_conversation_id'],
+                    after=action.after, limit=action.limit, offset=action.offset, characters=action.characters)}
             if not member['inquiry_id']:
                 raise LatticeConflict('delegate the participant before controlling its asker')
             iid = member['inquiry_id']
-            if action.operation == 'member_read':
+            if action.operation == 'member_asker':
                 return {'inquiry': self.groups.member_view(member, offset=action.offset, characters=action.characters),
-                    'respondent': self.inquiries.view(iid,
+                    'asker': self.inquiries.asker_view(iid,
                     after=action.after, limit=action.limit, offset=action.offset, characters=action.characters)}
             if action.expected_member_cursor is None:
                 raise LatticeConflict('participant control requires its observed event cursor')
@@ -456,7 +473,7 @@ class InquiryGroupOperator:
                     return True
                 continue_work, empty_reply = True, True
             else:
-                continue_work = all(p['request']['action']['operation'] in ('member_read', 'group_checkpoint') for p in actions)
+                continue_work = all(p['request']['action']['operation'] in ('member_read', 'member_asker', 'group_checkpoint') for p in actions)
         delivery = self.groups.mailbox(group_id)
         if not delivery['items'] and not continue_work:
             return False

@@ -259,7 +259,16 @@ class InquiryStore:
 
     def view(self, inquiry_id, *, after=0, limit=3, offset=0, characters=12000):
         inquiry = self.get(inquiry_id)
-        state = self.conversations.get(inquiry['respondent_conversation_id'], after=after, limit=limit)
+        return self._conversation_view(inquiry['respondent_conversation_id'],
+            after=after, limit=limit, offset=offset, characters=characters)
+
+    def asker_view(self, inquiry_id, *, after=0, limit=3, offset=0, characters=12000):
+        inquiry = self.get(inquiry_id)
+        return self._conversation_view(inquiry['operator_conversation_id'],
+            after=after, limit=limit, offset=offset, characters=characters)
+
+    def _conversation_view(self, conversation_id, *, after, limit, offset, characters):
+        state = self.conversations.get(conversation_id, after=after, limit=limit)
         rounds = []
         for row in state['rounds']:
             text = row.get('response', '')

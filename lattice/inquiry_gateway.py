@@ -130,7 +130,7 @@ class InquiryGateway:
         group = self.validate_actor(scope)
         if value.action is not None and not isinstance(value.action, InquiryGroupAction):
             raise LatticeConflict('lieutenants coordinate approved askers; use a participant action')
-        mutation = value.action is not None and value.action.operation not in ('member_read', 'group_wait')
+        mutation = value.action is not None and value.action.operation not in ('member_read', 'member_asker', 'group_wait')
         if mutation and value.expected_respondent_revision is None:
             raise LatticeConflict('coordination requires the observed group revision')
         if intent is None:

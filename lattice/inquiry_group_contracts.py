@@ -64,7 +64,7 @@ class InquiryGroupCreate(StrictModel):
 
 
 class InquiryGroupAction(StrictModel):
-    operation: Literal['member_create', 'member_read', 'member_delegate', 'member_direct', 'member_pause',
+    operation: Literal['member_create', 'member_read', 'member_asker', 'member_delegate', 'member_direct', 'member_pause',
         'member_resume', 'member_stop', 'group_configure', 'group_checkpoint', 'group_wait', 'group_finish', 'group_escalate']
     member: str | None = None
     content: str = Field(default='', max_length=200_000)
