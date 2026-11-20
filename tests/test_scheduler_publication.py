@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import plistlib
 import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -53,7 +55,8 @@ def test_exact_publication_and_real_plist_survive_source_mutation(scheduled, mon
         calls.append(command)
         return subprocess.CompletedProcess(command, 1 if command[1] == 'print' else 0)
     monkeypatch.setattr(install.subprocess, 'run', launchctl)
-    monkeypatch.setattr(install.sys, 'platform', 'darwin')
+    monkeypatch.setattr(install, 'sys', SimpleNamespace(**{**vars(sys), 'platform': 'darwin'}))
+    monkeypatch.setattr(install, 'sync_file', os.fsync)
     install.install_launchd(target)
     payload = plistlib.loads((install.LAUNCH_AGENTS / (install.BACKUP_LABEL + '.plist')).read_bytes())
     assert payload['ProgramArguments'] == [str(target / '.venv/bin/python'), str(selected['home'] / 'lattice_backup.py'), '--data-root', str(install.DEFAULT_DATA_ROOT), '--operator-config', str(selected['home'] / 'operator.json')]
@@ -109,7 +112,8 @@ def test_installed_drift_refuses_before_launchctl(scheduled, monkeypatch, name):
     path = selected['home'] / name
     path.chmod(0o600)
     path.write_text('planted corruption')
-    monkeypatch.setattr(install.sys, 'platform', 'darwin')
+    monkeypatch.setattr(install, 'sys', SimpleNamespace(**{**vars(sys), 'platform': 'darwin'}))
+    monkeypatch.setattr(install, 'sync_file', os.fsync)
     with pytest.raises(RuntimeError, match='component identity differs'):
         install.install_launchd(target)
     assert not install.LAUNCH_AGENTS.exists()
@@ -151,7 +155,8 @@ def test_partial_launchd_handover_restores_exact_prior_schedule(scheduled, monke
             bootstraps.append(payload)
         return subprocess.CompletedProcess(command, 0)
     monkeypatch.setattr(install.subprocess, 'run', launchctl)
-    monkeypatch.setattr(install.sys, 'platform', 'darwin')
+    monkeypatch.setattr(install, 'sys', SimpleNamespace(**{**vars(sys), 'platform': 'darwin'}))
+    monkeypatch.setattr(install, 'sync_file', os.fsync)
     prior = install.capture_publication_state()
     with pytest.raises(RuntimeError, match='planted handover interruption'):
         install.install_launchd(target)
@@ -160,3 +165,9 @@ def test_partial_launchd_handover_restores_exact_prior_schedule(scheduled, monke
     assert install.capture_publication_state() == prior
     assert backup_path.read_bytes() == prior_backup
     assert bootstraps[-2]['ProgramArguments'] == ['/synthetic/prior/python', '/synthetic/prior/wrapper']
+
+
+def test_scheduler_publication_keeps_the_interpreter_platform(scheduled, monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    test_exact_publication_and_real_plist_survive_source_mutation(scheduled, monkeypatch)
+    assert sys.platform == 'linux'

@@ -4,10 +4,12 @@ Only the logging subprocess runs: launchd, app construction and server startup
 are replaced at their boundaries. No sockets, native jobs or providers start.
 """
 import json
+import os
 from pathlib import Path
 import plistlib
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -132,7 +134,8 @@ def test_installer_publishes_private_log_root_through_actual_cli(tmp_path, monke
     for name, value in dict(LOG_ROOT=logs, LAUNCH_AGENTS=agents, CURRENT_LINK=tmp_path/'current',
                             DEFAULT_DATA_ROOT=tmp_path/'data', AXISVI_ROOT=tmp_path/'axis').items():
         monkeypatch.setattr(install, name, value)
-    monkeypatch.setattr(install.sys, 'platform', 'darwin')
+    monkeypatch.setattr(install, 'sys', SimpleNamespace(**{**vars(sys), 'platform': 'darwin'}))
+    monkeypatch.setattr(install, 'sync_file', os.fsync)
     monkeypatch.setattr(install, 'required_binary', lambda _: Path('/fixture/outport'))
     monkeypatch.setattr(install, 'runtime_path', lambda: '/usr/bin:/bin')
     monkeypatch.setattr(install, 'scheduled_components', lambda target: {'home': target/'schedule'})
@@ -186,3 +189,9 @@ def test_existing_isolated_restore_launch_retains_private_console_capture(tmp_pa
         cli.main(command[1:])
     assert result.value.code == 0
     assert calls[0][1]['log_config'] is cli.uvicorn.config.LOGGING_CONFIG
+
+
+def test_installer_logging_keeps_the_interpreter_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    test_installer_publishes_private_log_root_through_actual_cli(tmp_path, monkeypatch, True)
+    assert sys.platform == 'linux'
