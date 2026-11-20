@@ -30,7 +30,7 @@
   let refreshAgain = false;
   const failure = (cause: unknown) => cause instanceof ApiError ? `HTTP ${cause.status}: ${cause.message}` : cause instanceof Error ? cause.message : String(cause);
   const link = (id: string) => `?project=${encodeURIComponent(projectId)}&conversation=${encodeURIComponent(id)}`;
-  const label = (phase: string) => ({ operator_ready: 'Asker choosing next action', asker_running: 'Asker working', respondent_running: 'Respondent working', recovering_asker: 'Recovering asker', recovery_pending: 'Respondent needs recovery', needs_attention: 'Needs assistance', paused: 'Paused', stopped: 'Stopped', completed: 'Completed', waiting: 'Waiting' }[phase] ?? phase);
+  const label = (phase: string) => ({ operator_ready: 'Asker choosing next action', asker_queued: 'Asker waiting to start', respondent_queued: 'Respondent waiting to start', asker_running: 'Asker working', respondent_running: 'Respondent working', recovering_asker: 'Recovering asker', recovery_pending: 'Respondent needs recovery', needs_attention: 'Needs assistance', paused: 'Paused', stopped: 'Stopped', completed: 'Completed', waiting: 'Waiting' }[phase] ?? phase);
   $: grouped = new Set(groups.flatMap(group => group.members.map(member => member.inquiry_id).filter(Boolean)));
   $: standalone = items.filter(item => !grouped.has(item.inquiry_id));
 
@@ -139,7 +139,7 @@
     } catch (cause: unknown) { persistenceError = `Saved inquiry draft unavailable: ${failure(cause)}`; }
     void refresh();
     stream = new EventSource(`/api/v1/projects/${encodeURIComponent(projectId)}/events/stream?after=0`);
-    for (const event of ['inquiry.created', 'inquiry.operator-request', 'inquiry.decision', 'inquiry.action-result', 'inquiry.settled', 'inquiry.control', 'inquiry.checkpoint', 'inquiry.direction', 'inquiry-group.created', 'inquiry-group.operator-bound', 'inquiry-group.member-linked', 'inquiry-group.member-created', 'inquiry-group.scheduling', 'inquiry-group.checkpoint', 'inquiry-group.control', 'inquiry-group.settled', 'inquiry-group.stop-error', 'inquiry-group.stop-ack', 'conversation.request-admitted', 'conversation.execution-bound', 'conversation.round-completed', 'conversation.needs-attention']) stream.addEventListener(event, () => { void refresh(); });
+    for (const event of ['inquiry.created', 'inquiry.operator-request', 'inquiry.decision', 'inquiry.action-result', 'inquiry.settled', 'inquiry.control', 'inquiry.checkpoint', 'inquiry.direction', 'inquiry-group.created', 'inquiry-group.operator-bound', 'inquiry-group.member-linked', 'inquiry-group.member-created', 'inquiry-group.scheduling', 'inquiry-group.checkpoint', 'inquiry-group.control', 'inquiry-group.settled', 'inquiry-group.stop-error', 'inquiry-group.stop-ack', 'conversation.request-admitted', 'conversation.execution-bound', 'attempt.running', 'conversation.round-completed', 'conversation.needs-attention']) stream.addEventListener(event, () => { void refresh(); });
     stream.onerror = () => { liveError = 'Live inquiry updates interrupted. Showing last retrieved state; reconnecting…'; };
     stream.onopen = () => { liveError = ''; void refresh(); };
   });

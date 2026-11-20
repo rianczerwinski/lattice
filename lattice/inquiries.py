@@ -199,9 +199,9 @@ class InquiryStore:
             operator = self.conversations.get(created['operator_conversation_id'], limit=1)
             respondent = self.conversations.get(created['respondent_conversation_id'], limit=1)
             if operator['pending']:
-                phase = 'recovering_asker' if operator['pending']['state'] == 'needs_attention' else 'asker_running'
+                phase = self._pending_phase(operator['pending'], 'asker')
             elif respondent['pending']:
-                phase = 'recovery_pending' if respondent['pending']['state'] == 'needs_attention' else 'respondent_running'
+                phase = self._pending_phase(respondent['pending'], 'respondent')
             elif last and last.get('result', {}).get('waiting'):
                 phase = 'waiting'
             else:
@@ -210,6 +210,16 @@ class InquiryStore:
             'event_cursor': events[-1]['seq'], 'last_event': last, 'working_checkpoint': checkpoint,
             'recent_execution_warnings': [{'seq': e['seq'], **e['payload']} for e in events
                 if e['event_type'] == 'inquiry.execution-limit-warning'][-5:]}
+
+    def _pending_phase(self, pending, role):
+        if pending['state'] == 'needs_attention':
+            return 'recovering_asker' if role == 'asker' else 'recovery_pending'
+        with self.store._connect() as conn:
+            attempt = conn.execute('''SELECT a.state FROM conversation_executions x
+                LEFT JOIN attempts a USING(invocation_id) WHERE x.round_id=?
+                ORDER BY x.ordinal DESC,a.attempt_number DESC LIMIT 1''', (pending['round_id'],)).fetchone()
+        # Admission, sealing and a lease do not establish an executing attempt.
+        return role + ('_running' if attempt and attempt['state'] == 'running' else '_queued')
 
     def control(self, inquiry_id, value: InquiryControl):
         payload = {'action': value.action}
