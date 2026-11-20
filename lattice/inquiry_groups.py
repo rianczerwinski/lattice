@@ -250,8 +250,8 @@ class InquiryGroupStore:
             sources = [('inquiry-group', group_id), *(('inquiry', iid) for iid in ids)]
             candidates = []
             for subject, identity in sources:
-                kinds = ('inquiry-group.created', 'inquiry-group.control') if subject == 'inquiry-group' else (
-                    'inquiry.checkpoint', 'inquiry.settled', 'inquiry.control', 'inquiry.direction')
+                kinds = ('inquiry-group.created', 'inquiry-group.control', 'inquiry-group.execution-limit-warning') if subject == 'inquiry-group' else (
+                    'inquiry.checkpoint', 'inquiry.settled', 'inquiry.control', 'inquiry.direction', 'inquiry.execution-limit-warning')
                 for kind in kinds:
                     candidates.extend(dict(r) for r in conn.execute('''SELECT seq,event_id,event_type,subject_id,payload_json
                         FROM events WHERE subject_type=? AND subject_id=? AND event_type=? AND seq>?

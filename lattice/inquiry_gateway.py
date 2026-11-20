@@ -101,6 +101,7 @@ class InquiryGateway:
             result = {'inquiry_id': iid, 'assignment': inquiry['request']['assignment'],
                 'authorization': inquiry['request']['authorization'], 'phase': inquiry['phase'],
                 'working_checkpoint': inquiry.get('working_checkpoint'),
+                'recent_execution_warnings': inquiry['recent_execution_warnings'],
                 'respondent': self.inquiries.view(iid, limit=1),
                 'recent_operations': [e['payload'] for e in events if e['event_type'] == 'inquiry.action-result'][-5:]}
             self.inquiries.append(iid, 'action-result', {'key': key, 'result': result}, key + ':result')

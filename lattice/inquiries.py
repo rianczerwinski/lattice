@@ -204,7 +204,9 @@ class InquiryStore:
             else:
                 phase = 'operator_ready'
         return {'inquiry_id': inquiry_id, **created, 'state': state, 'phase': phase, 'report': report,
-            'event_cursor': events[-1]['seq'], 'last_event': last, 'working_checkpoint': checkpoint}
+            'event_cursor': events[-1]['seq'], 'last_event': last, 'working_checkpoint': checkpoint,
+            'recent_execution_warnings': [{'seq': e['seq'], **e['payload']} for e in events
+                if e['event_type'] == 'inquiry.execution-limit-warning'][-5:]}
 
     def control(self, inquiry_id, value: InquiryControl):
         payload = {'action': value.action}
@@ -450,10 +452,13 @@ class InquiryOperator:
             and (latest is None or e['seq'] > next(x['seq'] for x in events
                 if x['event_type'] == 'inquiry.operator-request' and x['payload']['key'] == latest['key']))]
         action = decisions[latest['key']]['action']['operation'] if latest else None
+        request_seq = max((e['seq'] for e in events if e['event_type'] == 'inquiry.operator-request'), default=0)
+        notifications = [e for e in events if e['event_type'] == 'inquiry.execution-limit-warning'
+            and e['seq'] > request_seq]
         if previous and action in ('send', 'continue', 'interrupt', 'wait') and previous['result'].get('ok', True):
-            if not directions and respondent['pending'] and respondent['pending']['state'] in ('queued', 'active'):
+            if not directions and not notifications and respondent['pending'] and respondent['pending']['state'] in ('queued', 'active'):
                 return False
-            if not directions and action == 'wait' and previous['result'].get('revision') == respondent['revision']:
+            if not directions and not notifications and action == 'wait' and previous['result'].get('revision') == respondent['revision']:
                 return False
         operator = self.conversations.get(inquiry['operator_conversation_id'], limit=1)
         if operator['pending']:
@@ -471,6 +476,9 @@ class InquiryOperator:
         if directions:
             prompt += '\n\nNew supervising direction at this boundary:\n' + canonical_bytes(
                 [{'seq': e['seq'], **e['payload']} for e in directions]).decode()
+        if notifications:
+            prompt += '\n\nExecution-limit observations (not owner instructions):\n' + canonical_bytes(
+                [{'seq': e['seq'], **e['payload']} for e in notifications]).decode()
         request = ConversationSend(expected_revision=operator['revision'], idempotency_key=key, prompt=prompt,
             output_contract=OutputContractV2(mode='json', json_schema=InquiryAction.response_schema())).model_dump(mode='json')
         self.inquiries.append(inquiry_id, 'operator-request', {'key': key, 'request': request,
@@ -485,6 +493,8 @@ class InquiryOperator:
         latest = requests[-1] if requests else None
         request_seq = max((e['seq'] for e in events if e['event_type'] == 'inquiry.operator-request'), default=0)
         directions = [e for e in events if e['event_type'] == 'inquiry.direction' and e['seq'] > request_seq]
+        notifications = [e for e in events if e['event_type'] == 'inquiry.execution-limit-warning'
+            and e['seq'] > request_seq]
         previous = None
         respondent = self.conversations.get(inquiry['respondent_conversation_id'], limit=1)
         if latest:
@@ -520,9 +530,9 @@ class InquiryOperator:
                 previous = results.get(control['key'])
                 operation = control['request']['action']['operation']
                 if previous is not None and previous.get('ok', True):
-                    if not directions and respondent['pending'] and respondent['pending']['state'] in {'queued', 'active'}:
+                    if not directions and not notifications and respondent['pending'] and respondent['pending']['state'] in {'queued', 'active'}:
                         return False
-                    if not directions and operation == 'wait' and previous.get('revision') == respondent['revision']:
+                    if not directions and not notifications and operation == 'wait' and previous.get('revision') == respondent['revision']:
                         return False
             if state['pending']:
                 if not failed:
@@ -565,6 +575,9 @@ class InquiryOperator:
         if directions:
             prompt += '\n\nNew supervising direction at this boundary:\n' + canonical_bytes(
                 [{'seq': e['seq'], **e['payload']} for e in directions]).decode()
+        if notifications:
+            prompt += '\n\nExecution-limit observations (not owner instructions):\n' + canonical_bytes(
+                [{'seq': e['seq'], **e['payload']} for e in notifications]).decode()
         key = f'{iid}:operator:{len(requests)}'
         request = ConversationSend(expected_revision=operator['revision'], idempotency_key=key, prompt=prompt,
             output_contract=OutputContractV2(mode='markdown')).model_dump(mode='json')

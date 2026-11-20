@@ -712,6 +712,8 @@ class ExecutionSupervisor:
                 journal = root
                 membership = initial_membership(root, self.store.blobs)
                 self.store.record_event(project_id=project_id, event_type="attempt.journal", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id":invocation["invocation_id"], **membership})
+                from .inquiry_limits import record_execution_window
+                record_execution_window(self.store, attempt_id, float(self.store.config.provider_execution_seconds))
 
             def on_input_admitted(offset: int, raw: bytes) -> None:
                 ObservationStore(self.store).admit_input(attempt_id, offset, raw)

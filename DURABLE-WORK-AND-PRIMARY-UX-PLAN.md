@@ -55,7 +55,7 @@ The owner can take over any conversation and later return it to its asker. A hum
 | Tools | Operators receive inquiry/conversation controls and bounded diagnostics; respondents receive their declared research or work tools; no ambient workspace access |
 | Continuity | Continue compatible native sessions where supported by the existing route; use explicit portable context for edited joins, blinding, incompatible changes or unavailable native state |
 | Working answers | A soft target of 1,500 words per ordinary respondent reply; split larger findings and dossiers into linked rounds instead of truncating them |
-| Execution bound | Thirty minutes per provider invocation, independent of renewable ownership; approaching the bound wakes the responsible operator to split the unit or select a permitted extension |
+| Execution bound | Thirty minutes per provider invocation, independent of renewable ownership; an early warning at 80% of the retained dispatch allowance wakes the responsible operator to split the unit or select a permitted extension |
 | Concurrency | Four active respondent requests per inquiry, at most two per provider; operator turns take priority over new respondent launches; explicit inquiry settings can change these limits |
 | Failure handling | Diagnose and adapt within the existing grant; stop the same operation after three consecutive failures and escalate internally, preserving its latest request and all earlier work |
 | Waiting | Persist the wait and release the model execution; wake on a relevant event rather than purchasing repeated polling turns |

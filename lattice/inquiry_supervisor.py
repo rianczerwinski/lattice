@@ -61,6 +61,9 @@ class InquirySupervisor:
                     if parent and parent['state'] != 'active':
                         continue
                     try:
+                        from .inquiry_limits import observe_execution_limits
+                        await asyncio.to_thread(observe_execution_limits, self.store, self.execution.boot_id,
+                            scope_id=inquiry['inquiry_id'])
                         unit = self.store.publication_owners.start('inquiry.operator:' + inquiry['inquiry_id'],
                             lambda: asyncio.create_task(operator.step(inquiry['inquiry_id'])))
                         if await unit:
@@ -75,6 +78,9 @@ class InquirySupervisor:
                     if self._stopping:
                         return
                     try:
+                        from .inquiry_limits import observe_execution_limits
+                        await asyncio.to_thread(observe_execution_limits, self.store, self.execution.boot_id,
+                            scope_id=group['group_id'])
                         unit = self.store.publication_owners.start('inquiry.lieutenant:' + group['group_id'],
                             lambda: asyncio.create_task(lieutenant.step(group['group_id'])))
                         if await unit:
