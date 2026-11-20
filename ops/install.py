@@ -2322,7 +2322,10 @@ def installer_maintenance_client():
 
 def recover_maintenance(*, preparation_limits=None, local_preparation_identity=None) -> bool:
     from lattice.migration_permit import PreparationLimits, preparation_scope
-    record = read_maintenance_record()
+    # Validating a retained entry hashes its installer files. That first read
+    # needs a fresh allowance too, before its exact retained limits are known.
+    with preparation_scope(preparation_limits or PreparationLimits(), independent=True):
+        record = read_maintenance_record()
     retained = record.get('preparation') if record else None
     accepted = PreparationLimits.from_mapping(retained['limits']) if retained else PreparationLimits()
     if retained is not None and accepted.identity() != retained:
@@ -3439,15 +3442,14 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
         local.status(i,home,'published',completed=['copy','migration','startup'],remaining=[])
     except BaseException as error:
         local.status(i,home,'failed',error=type(error).__name__+': '+str(error))
-        if read_maintenance_record() is not None:
-            try:
-                with rollback_section():
-                    from lattice.migration_permit import PreparationDeferred
-                    from lattice.snapshot_index import SnapshotResourceRefusal
-                    recovery_identity = identity if isinstance(error, (PreparationDeferred, SnapshotResourceRefusal, TimeoutError)) else None
-                    recover_maintenance(local_preparation_identity=recovery_identity)
-            except BaseException as recovery_error:
-                raise BaseExceptionGroup('restricted upgrade and recovery failed',[error,recovery_error])
+        try:
+            with rollback_section():
+                from lattice.migration_permit import PreparationDeferred
+                from lattice.snapshot_index import SnapshotResourceRefusal
+                recovery_identity = identity if isinstance(error, (PreparationDeferred, SnapshotResourceRefusal, TimeoutError)) else None
+                recover_maintenance(local_preparation_identity=recovery_identity)
+        except BaseException as recovery_error:
+            raise BaseExceptionGroup('restricted upgrade and recovery failed',[error,recovery_error])
         raise
     finally:
         if identity is not None:

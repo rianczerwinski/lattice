@@ -59,8 +59,21 @@ def execute(target):
 
 
 @pytest.mark.parametrize('budget', ['deadline', 'spool'])
-def test_copy_exhaustion_reopens_prior_gate_without_restore_or_dispatch(isolated, monkeypatch, budget):
+@pytest.mark.parametrize('hashed_loader', [False, True])
+def test_copy_exhaustion_reopens_prior_gate_without_restore_or_dispatch(isolated, monkeypatch, budget, hashed_loader):
     store, target, prior, actions, client, seen = held_copy(isolated, monkeypatch, budget=budget)
+    if hashed_loader:
+        # Service-only recovery entries hash their retained executable files.
+        # Paired fixtures normally omit that I/O, hiding an expired-scope read.
+        entry = store.config.data_root / 'recovery-entry-specimen.py'
+        entry.write_text('retained executable bytes')
+        read = install.read_maintenance_record
+        def bound_record():
+            record = read()
+            if record is not None:
+                install.exact_sha256(entry)
+            return record
+        monkeypatch.setattr(install, 'read_maintenance_record', bound_record)
     def healthy(*args, **kwargs):
         assert client.maintenance_status()['phase'] == 'serving'
         assert args == (prior.current_target.name, '0.3.1')
@@ -89,6 +102,35 @@ def test_copy_exhaustion_reopens_prior_gate_without_restore_or_dispatch(isolated
     store.create_project(ProjectCreate(title='accepted after automatic recovery'))
     with store._connect() as db:
         store._validate_integrity(db)
+    assert current_resources() is None
+
+
+def test_recovery_initial_record_hash_does_not_inherit_expired_parent(tmp_path, monkeypatch):
+    entry = tmp_path / 'retained-recovery-entry.py'
+    entry.write_text('exact retained installer bytes')
+    limits = PreparationLimits(seconds=30)
+    loaded, recovered = [], []
+
+    def read():
+        install.exact_sha256(entry)
+        loaded.append(current_resources())
+        return {'preparation': limits.identity()}
+
+    def recover(*, local_preparation_identity=None):
+        recovered.append(current_resources())
+        return True
+
+    monkeypatch.setattr(install, 'read_maintenance_record', read)
+    monkeypatch.setattr(install, '_recover_maintenance', recover)
+    with pytest.raises(PreparationDeferred, match='deadline'):
+        with preparation_scope(limits):
+            parent = current_resources()
+            parent.deadline = 0
+            assert install.recover_maintenance()
+            assert current_resources() is parent
+            assert parent.deadline == 0
+    assert len(loaded) == len(recovered) == 1
+    assert loaded[0] is not parent and recovered[0] is not parent
     assert current_resources() is None
 
 
