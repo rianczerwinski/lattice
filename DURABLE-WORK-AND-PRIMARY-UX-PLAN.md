@@ -48,7 +48,7 @@ The owner can take over any conversation and later return it to its asker. A hum
 | Setting | Initial default |
 |---|---|
 | Lieutenant | The owner's chosen contact model; retain the named model when explicitly selected |
-| Asker | Sol, initially the available `gpt-6.1-sol` route; one persistent asker role per substantial consultation |
+| Asker | Sol, using the available `gpt-6.2-sol` route for new default assignments; retained explicit and replayed routes remain pinned; one persistent asker role per substantial consultation |
 | Reasoning | High for routine operator turns; deepest supported mode for requested deep synthesis or when the operator deliberately selects it for a difficult unit |
 | Model resolution | Resolve a requested latest family at inquiry creation, record the effective model, and pin that identity through continuation; an unavailable explicit model remains visible |
 | Native instructions | Preserve the official harness defaults and add the role/task through supported channels; make intentional replacement a versioned provider-profile choice |
