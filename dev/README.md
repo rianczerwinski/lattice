@@ -11,3 +11,5 @@ Exploratory work stays private here. Durable architectural choices live in [deci
 [Maintenance outage investigation](maintenance-rca-20261026/README.md) retains the October outage RCA route, isolated failure probes and their input-bound logs. Permanent safeguards and regression checks live in the installer and test tree.
 
 [Maintenance reliability implementation](maintenance-execution-20261026T023222/README.md) retains the repair goal's model conversations, source-bound isolated workspaces, per-unit implementation evidence and deployment checkpoints.
+
+[Prior-art program](prior-art/README.md) retains the module-carved prior-art search program, the five completed module reports, and the status ledger for unrun modules, cross-module findings, and the owner decisions they raised.

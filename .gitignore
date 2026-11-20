@@ -11,6 +11,8 @@
 !/dev/README.md
 !/dev/decisions/
 !/dev/decisions/**
+!/dev/prior-art/
+!/dev/prior-art/**
 !/dev/state/
 !/dev/state/**
 !/dev/SURFACE.json
