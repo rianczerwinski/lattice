@@ -28,6 +28,7 @@ paid APIs, publication, messages to people or other conversations are available 
 Choose one operation: read (ordered rounds; after is an ordinal, offset/characters page response text), diagnostics
 (latest failure and recovery options), observations (raw admitted provider output, including partial research and
 exposed tools; after is an event cursor, offset/characters page decoded text; follow returned cursor/next_offset),
+observations with content facts pages normalized provider records and their raw source references, with index status,
 context (content selects manifest or prompt; after is an execution-bound event cursor; offset/characters page text),
 checkpoint (content records current understanding, evidence, disagreements and next action),
 send (content is the next respondent question), steer (content amends its
@@ -59,6 +60,8 @@ Waiting releases execution: do not poll the respondent repeatedly in one model t
 state changes. If you cannot usefully act until then, call wait and yield. Give actual substantive results and
 evidence references through finish when the assignment is fulfilled. Use escalate for a precise unresolved issue
 requiring lieutenant assistance. Your prose reply is unrestricted; control operations happen through tools.
+For normalized provider facts, use observations with content facts; empty content reads original raw output.
+The facts view includes index status and marks unclassified records; absence of decoded facts is not zero activity.
 """
 
 
@@ -262,13 +265,17 @@ class InquiryStore:
             'has_more': state['has_more'], 'next_after': rounds[-1]['ordinal'] if rounds else after,
             'route': state['route']}
 
-    def observations(self, inquiry_id, *, after=0, limit=3, offset=0, characters=12000):
+    def observations(self, inquiry_id, *, after=0, limit=3, offset=0, characters=12000, kind='raw'):
         """Page original admitted chunks once, bounded across the whole result.
 
         Text is a decoded inspection view; the blob reference and byte length
         identify the exact original. Never substitute the 1,000-character live
         preview for research or use duplicated index records as new evidence.
         """
+        if kind == 'facts':
+            return self._observation_facts(inquiry_id, after=after, limit=limit, offset=offset, characters=characters)
+        if kind != 'raw':
+            raise LatticeConflict('observation content must select raw or facts')
         if after < 0 or offset < 0 or not 1 <= limit <= 20 or not 100 <= characters <= 24000:
             raise LatticeConflict('invalid inquiry observation pagination')
         cid = self.get(inquiry_id)['respondent_conversation_id']
@@ -302,6 +309,57 @@ class InquiryStore:
         return {'conversation_id': cid, 'items': items, 'cursor': cursor, 'next_offset': next_offset,
             'has_more': bool(next_offset or len(rows) > len(items)),
             'text_view': 'UTF-8 replacement decoding; original bytes remain at content_ref'}
+
+    def _observation_facts(self, inquiry_id, *, after, limit, offset, characters):
+        from .observations import ObservationStore
+        if after < 0 or offset < 0 or not 1 <= limit <= 20 or not 100 <= characters <= 24000:
+            raise LatticeConflict('invalid inquiry facts pagination')
+        cid = self.get(inquiry_id)['respondent_conversation_id']
+        with self.store._connect() as conn:
+            rows = conn.execute("""SELECT v.seq,v.subject_id,v.payload_json FROM events v
+                JOIN attempts a ON a.attempt_id=v.subject_id
+                JOIN conversation_executions x USING(invocation_id)
+                JOIN conversation_rounds r USING(round_id)
+                WHERE v.subject_type='attempt' AND v.event_type='attempt.observation'
+                    AND r.conversation_id=? AND v.seq>? ORDER BY v.seq LIMIT ?""",
+                (cid, after, limit + 1)).fetchall()
+            latest = conn.execute("""SELECT a.attempt_id FROM attempts a
+                JOIN conversation_executions x USING(invocation_id)
+                JOIN conversation_rounds r USING(round_id) WHERE r.conversation_id=?
+                ORDER BY a.rowid DESC LIMIT 1""", (cid,)).fetchone()
+        status = ({'attempt_id': latest['attempt_id'],
+            **ObservationStore(self.store).index_status(latest['attempt_id'], 'stdout')} if latest else None)
+        items, cursor, next_offset, remaining = [], after, offset, characters
+        for row in rows[:limit]:
+            value = json.loads(row['payload_json'])
+            raw = self.store.blobs.get(value['sha256'])
+            if sha256_bytes(raw) != value['sha256'] or len(raw) != value['end_offset'] - value['offset']:
+                raise LatticeConflict('indexed observation source bytes disagree')
+            text = canonical_bytes(value['records']).decode()
+            if next_offset > len(text):
+                raise LatticeConflict('facts offset is beyond the retained records')
+            content = text[next_offset:next_offset + remaining]
+            end = next_offset + len(content)
+            partial = end < len(text)
+            items.append({'event_cursor': row['seq'], 'attempt_id': row['subject_id'],
+                'channel': value['channel'], 'raw_source_ref': value['source_ref'],
+                'raw_sha256': value['sha256'], 'framing': value['framing'],
+                'classification': 'known' if value['records'] else 'unclassified',
+                'fact_count': len(value['records']), 'content': content,
+                'text_offset': next_offset, 'text_characters': len(text), 'truncated': partial})
+            remaining -= len(content)
+            if partial:
+                next_offset = end
+                break
+            cursor, next_offset = row['seq'], 0
+            if remaining == 0:
+                break
+        return {'conversation_id': cid, 'kind': 'facts', 'latest_index': status,
+            'state': 'records' if items else status['state'] if status else 'no-attempt',
+            'items': items, 'cursor': cursor, 'next_offset': next_offset,
+            'has_more': bool(next_offset or len(rows) > len(items)),
+            'text_view': 'JSON pages of normalized provider facts; raw sources remain separately referenced',
+            'counts': {'events_read': len(items), 'text_characters': characters - remaining}}
 
     def context(self, inquiry_id, *, kind='manifest', after=0, limit=3, offset=0, characters=12000):
         """Page retained execution context for this respondent, never arbitrary IDs."""
@@ -638,7 +696,7 @@ class InquiryOperator:
                     limit=action.limit, offset=action.offset, characters=action.characters)
             elif action.operation == 'observations':
                 result = await asyncio.to_thread(self.inquiries.observations, iid, after=action.after,
-                    limit=action.limit, offset=action.offset, characters=action.characters)
+                    limit=action.limit, offset=action.offset, characters=action.characters, kind=action.content or 'raw')
             elif action.operation == 'context':
                 result = await asyncio.to_thread(self.inquiries.context, iid, kind=action.content or 'manifest',
                     after=action.after, limit=action.limit, offset=action.offset, characters=action.characters)

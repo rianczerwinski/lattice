@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .canonical import sha256_json, strict_json_loads
 from .execution.providers.claude import is_synthetic_error
+from .execution.providers.muse_observations import normalize as normalize_muse
 from .execution.provider_evidence import CONTRACT
 from .store import LatticeConflict
 from .durability import sync_checkpoint, sync_directory
@@ -62,6 +63,8 @@ def _claude_metadata(message: dict) -> bool:
 
 def normalize(message: dict) -> list[dict]:
     """Extract exposed protocol facts, without promoting their content to authority."""
+    if 'payload_type' in message:
+        return normalize_muse(message)
     kind = message.get('type')
     records = []
     if kind == 'system' and message.get('subtype') == 'init':

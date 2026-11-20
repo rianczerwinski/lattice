@@ -22,7 +22,7 @@ def channel_declarations(root: Path, provider: str, sidecars: dict, *, has_input
         return {"stream_id": f"{root.name}:{channel}", "role": role, "parser": parser, **extra}
 
     channels = {
-        "stdout": declare("stdout", "provider-output", "provider-jsonl" if provider in {"anthropic", "openai", "google"} else "opaque"),
+        "stdout": declare("stdout", "provider-output", "provider-jsonl" if provider in {"anthropic", "openai", "google", "meta"} else "opaque"),
         "stderr": declare("stderr", "diagnostic", "opaque"),
     }
     if has_input:

@@ -4,6 +4,8 @@ Each module owns one official subscription-CLI boundary: capability qualificatio
 
 `muse.py` admits Meta Spark only through Muse Code's owner-only device-code OAuth metadata and keychain session. Muse requires that metadata at its native config root to resolve the Keychain item, so the adapter censes that root, admits only auth plus the bounded provider/model/TUI settings and exact-path trust registry, and overrides the execution-relevant settings on the command line. Muse data, cache, state, and workspace paths remain disposable; developer credentials and proxy overrides are excluded; foreign personal context, durable native session logs, shell, writes, and parallel tool calls are disabled; and the web-search surface is gated by the selected Lattice profile.
 
+[`muse_observations.py`](muse_observations.py) extracts known model, successful tool-result, partial text and completed-terminal facts from the observed Muse 1.3 MSP envelope. New Meta stdout declarations use the ordinary JSONL observation pipeline. Raw bytes and their source references remain authoritative; unknown versions, fields, outcomes or mismatched command bindings remain unknown without failing the model response. Model-authored JSON stays text, native clocks do not become Lattice clocks, and unexposed usage is not reconstructed. Earlier publisher declarations of opaque output remain unchanged.
+
 The kernel recovery, journal, bound, and Claude system-instruction contracts live in the parent [`../README.md`](../README.md).
 
 ## Model catalog
