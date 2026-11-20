@@ -19,7 +19,10 @@ from ..process import run_bounded
 MINIMUM_VERSION = (1, 0, 2)
 OFFICIAL_API_HOST = "api.meta.ai"
 NATIVE_CONFIG_NAMES = {"auth.json", "settings.json", "trust.json", ".auth.json.lock", ".settings.json.lock", ".trust.json.lock"}
-_ATTESTED: dict[tuple[str, str, str, bool], tuple[tuple[str, str], ...]] = {}
+_ATTESTED: dict[tuple, tuple[tuple[str, str], ...]] = {}
+# Twenty queries plus source reads and a final response need multiple native steps.
+# This bounds native work; the ordinary process deadline independently bounds time.
+RESEARCH_MODEL_STEPS = 64
 
 
 class MuseBoundaryError(RuntimeError):
@@ -209,9 +212,17 @@ def parse_output(text: str) -> dict[str, Any]:
     return value
 
 
-def capability_probe(binary: str, *, model: str, effort: str, allow_web: bool) -> tuple[bool, str]:
-    key = (binary, model, effort, allow_web)
+def _attestation_key(binary: str, model: str, effort: str, allow_web: bool, research_boundary: bool):
+    if research_boundary and not allow_web:
+        raise MuseBoundaryError('Muse research boundary requires declared web research')
+    legacy = (binary, model, effort, allow_web)
+    return (*legacy, 'muse-research-isolation/2') if research_boundary else legacy
+
+
+def capability_probe(binary: str, *, model: str, effort: str, allow_web: bool,
+        research_boundary: bool = False) -> tuple[bool, str]:
     try:
+        key = _attestation_key(binary, model, effort, allow_web, research_boundary)
         identity_before = _binary_identity(binary)
         if _ATTESTED.get(key) == identity_before:
             return True, "qualified Muse subscription boundary is attested for this executable"
@@ -252,6 +263,7 @@ def capability_probe(binary: str, *, model: str, effort: str, allow_web: bool) -
                 prompt_path=probe_prompt,
                 workspace=workspace,
                 allow_web=allow_web,
+                research_boundary=research_boundary,
                 provider="echo",
             )
             command = [item for item in command if item != "--no-parallel-tool-calls"]
@@ -276,7 +288,9 @@ def _command(
     workspace: Path,
     allow_web: bool,
     provider: str = "meta",
+    research_boundary: bool = False,
 ) -> list[str]:
+    _attestation_key(binary, model, effort, allow_web, research_boundary)
     command = [
         binary,
         "exec",
@@ -296,11 +310,11 @@ def _command(
         "--approval-judge",
         "off",
         "--sandbox-network",
-        "restricted",
+        "proxy-only" if research_boundary else "restricted",
         "--disable-write",
         "--disable-shell",
         "--max-model-steps",
-        "1",
+        str(RESEARCH_MODEL_STEPS) if research_boundary else "1",
         "--max-tool-output-bytes",
         str(1024 * 1024),
         "--user-input-auto-resolve",
@@ -327,9 +341,10 @@ def prepare(
     prompt: str,
     schema: dict[str, Any],
     allow_web: bool,
+    research_boundary: bool = False,
 ) -> tuple[list[str], str | None, Path, dict[str, str], dict[str, Path], str]:
     identity = _binary_identity(binary)
-    if _ATTESTED.get((binary, model, effort, allow_web)) != identity:
+    if _ATTESTED.get(_attestation_key(binary, model, effort, allow_web, research_boundary)) != identity:
         raise MuseBoundaryError("Muse Code executable has not passed the matching qualification probe")
     _, workspace, environment = isolated_state(root)
     provider_prompt = compile_prompt(prompt, schema)
@@ -343,5 +358,6 @@ def prepare(
         prompt_path=prompt_path,
         workspace=workspace,
         allow_web=allow_web,
+        research_boundary=research_boundary,
     )
     return command, None, workspace, environment, {}, provider_prompt

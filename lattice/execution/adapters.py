@@ -353,11 +353,22 @@ def conversation_operator_profile(base: ProviderProfile) -> ProviderProfile:
         capability_compiler='codex-inquiry-tools/1')
 
 
+def muse_research_profile(base: ProviderProfile) -> ProviderProfile:
+    """Add web retrieval without changing any historical Muse profile definition."""
+    if base.provider_code != 'meta':
+        raise SubscriptionRouteUnavailable('Muse research requires the official Muse route')
+    return replace(base, qualified_profiles=('research-fresh',),
+        isolation=tuple(x for x in base.isolation if x != 'single-model-step') + (
+            'proxy-only-network', 'bounded-64-model-steps'),
+        capability_compiler='muse-research-isolation/2')
+
+
 def admitted_provider_profiles(bases=None) -> tuple[ProviderProfile, ...]:
     bases = (*DEFAULT_ADAPTERS, *MODEL_ADDITIONS) if bases is None or bases is DEFAULT_ADAPTERS else bases
     return (*bases, *(native_text_profile(p) for p in bases if p.provider_code in ('openai', 'xai')),
         *(conversation_operator_profile(p) for p in bases if p.provider_code == 'openai'),
-        *(confined_workspace_profile(p) for p in bases if p.provider_code == 'openai'))
+        *(confined_workspace_profile(p) for p in bases if p.provider_code == 'openai'),
+        *(muse_research_profile(p) for p in bases if p.provider_code == 'meta'))
 
 
 def route_adapter(route: dict[str, Any]) -> ProviderProfile:
@@ -376,6 +387,10 @@ def route_adapter(route: dict[str, Any]) -> ProviderProfile:
         base = conversation_operator_profile(base) if route.get('execution_profile') == 'conversation-operator' else native_text_profile(base)
     elif transport != 'structured':
         raise SubscriptionRouteUnavailable('unsupported provider response transport')
+    if base.provider_code == 'meta' and route.get('execution_profile') == 'research-fresh':
+        # Retained routes explicitly naming the old profile keep its exact compiler.
+        if route.get('provider_profile_id') != base.select_model(route['model']).profile_id:
+            base = muse_research_profile(base)
     return base.select_model(route['model'])
 
 
@@ -531,7 +546,9 @@ def installed_adapter_status(
                 compatibility, compatibility_detail = grok.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False,
                     native_text=adapter.response_mode == 'native_json_text')
             elif adapter.provider_code == "meta":
-                compatibility, compatibility_detail = muse.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False)
+                research = adapter.capability_compiler == 'muse-research-isolation/2'
+                compatibility, compatibility_detail = muse.capability_probe(binary, model=adapter.model_code,
+                    effort="high", allow_web=research, **({'research_boundary': True} if research else {}))
             if compatibility is not None:
                 operational = bool(operational) and compatibility
             current_binary = shutil.which(adapter.executable)
@@ -555,7 +572,9 @@ def installed_adapter_status(
                     compatibility, compatibility_detail = grok.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False,
                         native_text=adapter.response_mode == 'native_json_text')
                 elif adapter.provider_code == "meta":
-                    compatibility, compatibility_detail = muse.capability_probe(binary, model=adapter.model_code, effort="high", allow_web=False)
+                    research = adapter.capability_compiler == 'muse-research-isolation/2'
+                    compatibility, compatibility_detail = muse.capability_probe(binary, model=adapter.model_code,
+                        effort="high", allow_web=research, **({'research_boundary': True} if research else {}))
                 if compatibility is not None:
                     operational = operational and compatibility
                 stable_binary = shutil.which(adapter.executable)
@@ -1437,7 +1456,10 @@ def invoke_subscription(
             )
         elif adapter.provider_code == "meta":
             allow_web = effective_policy["execution_profile"] == "research-fresh"
-            qualified, detail = muse.capability_probe(binary, model=adapter.model_code, effort=effort, allow_web=allow_web)
+            research_options = ({'research_boundary': True}
+                if adapter.capability_compiler == 'muse-research-isolation/2' else {})
+            qualified, detail = muse.capability_probe(binary, model=adapter.model_code, effort=effort,
+                allow_web=allow_web, **research_options)
             if not qualified:
                 raise SubscriptionRouteUnavailable(detail)
             command, input_text, execution_cwd, execution_environment, observed_files, provider_prompt = muse.prepare(
@@ -1448,6 +1470,7 @@ def invoke_subscription(
                 prompt=prompt,
                 schema=schema,
                 allow_web=allow_web,
+                **research_options,
             )
         else:
             command, input_text, observed_files = build_command(
