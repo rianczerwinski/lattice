@@ -9,7 +9,7 @@ from lattice.conversations import ConversationStore
 from lattice.inquiries import InquiryOperator
 from lattice.inquiry_gateway import InquiryGatewayRequest
 from lattice.inquiry_group_contracts import InquiryGroupAction
-from lattice.inquiry_groups import InquiryGroupStore, InquiryGroupOperator
+from lattice.inquiry_groups import InquiryGroupOperator
 from test_inquiries import provider
 from test_inquiry_groups import setup, Supervisor, actor, complete, delegate
 
