@@ -11,10 +11,10 @@ import json
 from pathlib import Path
 
 from .canonical import canonical_bytes, opaque_id, sha256_bytes, stamp
-from .contracts import OutputContractV2, ProviderRoute, RoleCreate
+from .contracts import ContextBlockCreate, OutputContractV2, ProviderRoute, RoleCreate
 from .conversation_contracts import ConversationCreate, ConversationSend, ConversationSteer, ConversationMutation, ConversationContinue
 from .conversation_service import ConversationService
-from .conversations import ConversationStore, receipt, replay
+from .conversations import ConversationStore, current as conversation_current, receipt, replay
 from .inquiry_contracts import InquiryAction, InquiryCreate, InquiryControl
 from .store import LatticeConflict
 
@@ -65,6 +65,14 @@ evidence references through finish when the assignment is fulfilled. Use escalat
 requiring lieutenant assistance. Your prose reply is unrestricted; control operations happen through tools.
 For normalized provider facts, use observations with content facts; empty content reads original raw output.
 The facts view includes index status and marks unclassified records; absence of decoded facts is not zero activity.
+"""
+
+SUMMARY_CONTROL = """The summary operation publishes your reusable working understanding, evidence,
+disagreements and open questions as a model-authored context block and checkpoint. Its content is your summary;
+the returned context_block_id can be selected on a later send or continue through context_selection.context_block_ids.
+When shortening earlier history, retain current owner constraints and material disagreements. Publication retains
+your author invocation and available-context boundary; it does not certify the assertions. Select the resulting
+block separately from publishing it. Original sources remain retained.
 """
 
 
@@ -393,8 +401,89 @@ class InquiryStore:
                 FROM conversation_rounds r JOIN conversation_executions x USING(round_id)
                 JOIN invocations i USING(invocation_id), json_each(i.manifest_json,'$.segments') s
                 WHERE r.conversation_id=?""", (cid,))}
+            allowed.update(row[0] for row in conn.execute("""SELECT json_extract(payload_json,'$.context_block_id')
+                FROM events WHERE subject_type='inquiry' AND subject_id=? AND event_type='inquiry.checkpoint'
+                AND json_type(payload_json,'$.context_block_id')='text'""", (inquiry_id,)))
         if set(selection.context_block_ids) - allowed:
             raise LatticeConflict('context selection names blocks outside this respondent history')
+
+    def publish_summary(self, inquiry_id, *, content, rationale, operator_round_id, respondent_revision, key):
+        """Atomically publish model-authored context and its replayable checkpoint.
+
+        The invocation manifest and inquiry-event boundary retain the context
+        available to the author. They do not certify the summary's assertions.
+        """
+        if not content.strip():
+            raise LatticeConflict('a working summary requires substantive content')
+        request = {'content': content, 'rationale': rationale, 'operator_round_id': operator_round_id,
+                   'respondent_revision': respondent_revision}
+        raw = content.encode('utf-8')
+        digest = self.store.blobs.put(raw)
+        with self.store.transaction() as conn:
+            scope = 'inquiry-summary:' + inquiry_id
+            prior = replay(conn, scope, key, request)
+            if prior is not None:
+                return prior
+            created = conn.execute("""SELECT project_id,payload_json FROM events WHERE subject_type='inquiry'
+                AND subject_id=? AND event_type='inquiry.created'""", (inquiry_id,)).fetchone()
+            if created is None:
+                raise LatticeConflict('unknown inquiry')
+            inquiry = json.loads(created['payload_json'])
+            control = conn.execute("""SELECT event_type,payload_json FROM events WHERE subject_type='inquiry'
+                AND subject_id=? AND event_type IN ('inquiry.control','inquiry.settled') ORDER BY seq DESC LIMIT 1""",
+                (inquiry_id,)).fetchone()
+            if control and (control['event_type'] != 'inquiry.control'
+                            or json.loads(control['payload_json'])['action'] != 'resume'):
+                raise LatticeConflict('inquiry is not active')
+            conversation_current(self.store, conn, inquiry['respondent_conversation_id'], respondent_revision)
+            author = conn.execute('SELECT * FROM conversation_rounds WHERE round_id=? AND conversation_id=?',
+                (operator_round_id, inquiry['operator_conversation_id'])).fetchone()
+            if author is None:
+                raise LatticeConflict('summary author is outside the assigned asker conversation')
+            intent = conn.execute("""SELECT event_id,seq,payload_json,event_type FROM events WHERE subject_type='inquiry'
+                AND subject_id=? AND event_type IN ('inquiry.gateway-intent','inquiry.decision')
+                AND json_extract(payload_json,'$.key')=?""", (inquiry_id, key)).fetchone()
+            if intent is None:
+                raise LatticeConflict('summary requires its retained author action')
+            value = json.loads(intent['payload_json'])
+            if intent['event_type'] == 'inquiry.gateway-intent':
+                if value['actor']['round_id'] != operator_round_id:
+                    raise LatticeConflict('summary action belongs to another author round')
+                invocation = conn.execute("""SELECT i.invocation_id,i.manifest_sha256 FROM attempts a
+                    JOIN invocations i USING(invocation_id) JOIN conversation_executions x USING(invocation_id)
+                    WHERE a.attempt_id=? AND x.round_id=?""",
+                    (value['actor']['attempt_id'], operator_round_id)).fetchone()
+            else:
+                if value['operator_round_id'] != operator_round_id:
+                    raise LatticeConflict('summary decision belongs to another author round')
+                invocation = conn.execute("""SELECT i.invocation_id,i.manifest_sha256 FROM context_blocks b
+                    JOIN invocations i ON i.invocation_id=b.producing_invocation_id WHERE b.block_id=?""",
+                    (author['accepted_response_id'],)).fetchone()
+            if invocation is None:
+                raise LatticeConflict('summary author invocation is unavailable')
+            source = {'relation': 'available-to-author', 'inquiry_id': inquiry_id,
+                      'through_event_cursor': intent['seq'], 'author_action_event_id': intent['event_id'],
+                      'author_action_sha256': sha256_bytes(intent['payload_json'].encode()),
+                      'operator_round_id': operator_round_id, 'operator_request_sha256': author['request_sha256'],
+                      'invocation_id': invocation['invocation_id'], 'manifest_sha256': invocation['manifest_sha256'],
+                      'respondent_conversation_id': inquiry['respondent_conversation_id'],
+                      'respondent_revision': respondent_revision}
+            block_id = opaque_id('block')
+            block = ContextBlockCreate(project_id=created['project_id'], semantic_type='inquiry-working-summary',
+                content=content, producing_invocation_id=invocation['invocation_id'],
+                source_ref='lattice:invocation/' + invocation['invocation_id'],
+                source_sha256=invocation['manifest_sha256'], authority='model-proposal',
+                evidence_level='attributed-working-summary',
+                transformation={'kind': 'inquiry-working-summary-v1', 'summarized': True,
+                                'source_binding': source, 'rationale': rationale})
+            self.store._insert_context_block(conn, block, block_id=block_id, content=raw, digest=digest,
+                now=stamp(), issuer_kind='invocation', issuer_ref=invocation['invocation_id'])
+            event_id = self.store._event(conn, project_id=created['project_id'], event_type='inquiry.checkpoint',
+                subject_type='inquiry', subject_id=inquiry_id, payload={'content': content, 'rationale': rationale,
+                    'operator_round_id': operator_round_id, 'context_block_id': block_id,
+                    'content_sha256': digest, 'source_binding': source})
+            return receipt(conn, scope, key, request, {'context_block_id': block_id,
+                'content_sha256': digest, 'event_id': event_id, 'source_binding': source})
 
     def context(self, inquiry_id, *, kind='manifest', after=0, limit=3, offset=0, characters=12000):
         """Page retained execution context for this respondent, never arbitrary IDs."""
@@ -565,7 +654,7 @@ class InquiryOperator:
         with self.store._connect() as conn:
             last_ordinal = conn.execute('SELECT COALESCE(MAX(ordinal),0) FROM conversation_rounds WHERE conversation_id=?', (inquiry['respondent_conversation_id'],)).fetchone()[0]
         view = self.inquiries.view(inquiry_id, after=max(0, last_ordinal - 2), limit=3)
-        prompt += '\n\nCurrent respondent state:\n' + canonical_bytes(view).decode() + '\n\nChoose the next scoped operation.'
+        prompt += '\n\nCurrent respondent state:\n' + canonical_bytes(view).decode() + '\n\n' + SUMMARY_CONTROL + '\nChoose the next scoped operation.'
         if directions:
             prompt += '\n\nNew supervising direction at this boundary:\n' + canonical_bytes(
                 [{'seq': e['seq'], **e['payload']} for e in directions]).decode()
@@ -671,6 +760,7 @@ class InquiryOperator:
         if notifications:
             prompt += '\n\nExecution-limit observations (not owner instructions):\n' + canonical_bytes(
                 [{'seq': e['seq'], **e['payload']} for e in notifications]).decode()
+        prompt += '\n\n' + SUMMARY_CONTROL
         key = f'{iid}:operator:{len(requests)}'
         request = ConversationSend(expected_revision=operator['revision'], idempotency_key=key, prompt=prompt,
             output_contract=OutputContractV2(mode='markdown')).model_dump(mode='json')
@@ -742,6 +832,12 @@ class InquiryOperator:
             elif action.operation == 'checkpoint':
                 result = self.inquiries.append(iid, 'checkpoint', {'content': action.content,
                     'rationale': action.rationale, 'operator_round_id': decision['operator_round_id']}, key + ':checkpoint')
+            elif action.operation == 'summary':
+                if action.context_selection is not None:
+                    raise LatticeConflict('summary attribution is bound to its author; select the published block on send or continue')
+                result = self.inquiries.publish_summary(iid, content=action.content, rationale=action.rationale,
+                    operator_round_id=decision['operator_round_id'], respondent_revision=decision['respondent_revision'],
+                    key=decision['key'])
             elif action.operation == 'continue':
                 retained_intent = any(e['event_type'] == 'inquiry.continue-intent' and e['payload']['key'] == key
                     for e in self.inquiries.events(iid))
