@@ -1,7 +1,8 @@
 """Material candidates through the installed owner-authenticated Octopus client.
 
-The declared registered scope is bounded before evaluation. Incomplete windows,
-missing text/vectors, errors and unsupported native spaces cannot admit work.
+The selected registered population is evaluated before delivery is bounded.
+Incomplete delivery, missing text/vectors and errors cannot admit work. Valid
+historical complete-window observations retain their eligibility and identity.
 The descriptor extends conversation retrieval without relabelling source files
 or reading products as conversations.
 """
@@ -40,7 +41,7 @@ class OctopusMaterialSearch:
         body = self.request_for(query, top, source)
         record = {'source': 'octopus-materials', 'descriptor': source.model_dump(mode='json'), 'query': query,
                   'proposal_max_results_per_query': top, 'request': body, 'request_sha256': sha256_bytes(canonical_bytes(body)),
-                  'source_ref': self.base_url + '/api/materials/v1/query'}
+                  'source_ref': self.base_url + '/api/materials/v1/search'}
         try:
             binary = self.binary or shutil.which('octopus-materials')
             if binary is None:
@@ -54,7 +55,7 @@ class OctopusMaterialSearch:
             with tempfile.NamedTemporaryFile('w', suffix='.json', prefix='lattice-material-query-') as request:
                 json.dump(body['query'], request)
                 request.flush()
-                command = [str(binary), '--base-url', self.base_url, '--timeout', str(self.timeout), 'query', '--request', request.name]
+                command = [str(binary), '--base-url', self.base_url, '--timeout', str(self.timeout), 'search', '--request', request.name]
                 for scope in source.scopes:
                     command.extend(['--scope', scope])
                 with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
@@ -100,12 +101,25 @@ def candidates(searches, *, max_results):
                           and isinstance(states, dict) and not set(states) - {'ready', 'native-rendition-required', 'bounded-rendition-required'}
                           and all(type(count) is int and count >= 0 for count in states.values())
                           and coverage.get('source_text_complete') is all(key == 'ready' or count == 0 for key, count in states.items()))
-        valid = (search.get('http_status') == 200 and page.get('contract') == 'MaterialQueryPage/1'
-                 and isinstance(rows, list) and page.get('page_complete') is True
-                 and evaluation.get('complete') is True and evaluation.get('page_complete') is True
-                 and evaluation.get('scope') == 'admitted-material-window'
-                 and type(page.get('ceiling')) is int and type(page.get('after')) is int
-                 and 0 <= page['after'] <= page['ceiling']
+        legacy = page.get('contract') == 'MaterialQueryPage/1'
+        population_complete = (
+            page.get('page_complete') is True and evaluation.get('page_complete') is True
+            and evaluation.get('scope') == 'admitted-material-window'
+            and type(page.get('after')) is int and type(page.get('ceiling')) is int
+            and 0 <= page['after'] <= page['ceiling']
+        ) if legacy else (
+            page.get('contract') == 'MaterialSearchPage/1'
+            and evaluation.get('scope') == 'selected-registered-materials'
+            and evaluation.get('source_inventory_complete') is False
+            and page.get('delivery_complete') is True
+            and type(page.get('omitted')) is int and page['omitted'] == 0
+            and type(page.get('matched')) is int and page['matched'] == page.get('delivered')
+            and isinstance(page.get('request_id'), str) and re.fullmatch(r'msearch_[0-9a-f]{64}', page['request_id']) is not None
+            and len(semantic) == 1 and semantic[0].get('selection') == 'max-chunk-cosine-within-selected-library'
+        )
+        valid = (search.get('http_status') == 200 and population_complete
+                 and isinstance(rows, list) and evaluation.get('complete') is True
+                 and type(page.get('ceiling')) is int and page['ceiling'] >= 0
                  and len(text) == 1 and len(semantic) == 1
                  and all(leg.get('complete') is True for leg in legs)
                  and semantic[0].get('space_id') == SPACE and semantic[0].get('recipe') == RECIPE
@@ -117,6 +131,9 @@ def candidates(searches, *, max_results):
             valid = valid and all(type(value) is int and value >= 0 for value in counts)
             if all(type(value) is int for value in counts):
                 valid = valid and counts[0] == sum(counts[1:])
+                if not legacy:
+                    valid = valid and coverage_valid and sum(states.values()) == counts[0] - counts[1]
+            seen = set()
             for row in rows:
                 if (not isinstance(row, dict) or not isinstance(row.get('id'), str) or re.fullmatch(r'mver_[0-9a-f]{64}', row['id']) is None
                         or not isinstance(row.get('sha256'), str) or re.fullmatch(r'[0-9a-f]{64}', row['sha256']) is None
@@ -125,6 +142,9 @@ def candidates(searches, *, max_results):
                         or descriptor.get('kind') is not None and row.get('kind') != descriptor['kind']):
                     valid = False
                     continue
+                if row['id'] in seen:
+                    valid = False
+                seen.add(row['id'])
                 ref = 'octopus:material:' + row['id']
                 item = by_ref.setdefault(ref, {'candidate_ref': ref, 'source': 'octopus-materials',
                                              'candidate_sha256': sha256_bytes(canonical_bytes(row)), 'queries': [], 'result': row})
@@ -133,6 +153,6 @@ def candidates(searches, *, max_results):
         if not valid:
             complete = False
             issues.append({'query': search['query'], 'source': 'octopus-materials', 'code': 'MATERIAL_COVERAGE_INCOMPLETE',
-                           'affectsCompleteness': True, 'reason': 'Need complete declared registered scope, lexical and exact-space semantic evaluation, full delivery and scope-correct material references; inspect the retained native response. Media/rendition gaps and source-inventory limits remain declared, never whole-source coverage.',
+                           'affectsCompleteness': True, 'reason': 'Need complete declared registered population, lexical and exact-space semantic evaluation, full delivery and scope-correct material references; inspect the retained native response. Media/rendition gaps and source-inventory limits remain declared, never whole-source coverage.',
                            **({'cause': page['reason'][:2000]} if isinstance(page.get('reason'), str) else {})})
     return sorted(by_ref.values(), key=lambda item: item['candidate_ref']), issues, complete

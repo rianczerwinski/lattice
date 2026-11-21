@@ -111,6 +111,7 @@ def test_installed_material_client_owns_authentication_and_exact_query(monkeypat
         assert command[0] == '/fixture/installed-octopus-materials'
         assert '--base-url' in command and '--scope' in command and command[-1] == 'canon'
         assert '--capability' not in command
+        assert command[command.index('--request') - 1] == 'search'
         body = json.loads(Path(command[command.index('--request') + 1]).read_text())
         assert [clause['op'] for clause in body['query']['should']] == ['text', 'semantic']
         assert body['query']['should'][1]['top'] == 200 and body['limit'] == 1000 and body['after'] == 0
@@ -120,6 +121,95 @@ def test_installed_material_client_owns_authentication_and_exact_query(monkeypat
     search = material_corpus.OctopusMaterialSearch('http://127.0.0.1:8000', binary='/fixture/installed-octopus-materials')
     result = search('earlier reading', 200, SOURCE)
     assert material_corpus.candidates([result], max_results=200)[2] is True
+    assert result['source_ref'].endswith('/api/materials/v1/search')
+
+
+def library_page():
+    value = page()
+    value.update(contract='MaterialSearchPage/1', examined=2501, filtered=2500,
+                 request_id='msearch_' + 'c' * 64, matched=1, omitted=0, delivery_complete=True, ceiling=3000)
+    value.pop('after')
+    value.pop('page_complete')
+    value['evaluation'].pop('page_complete')
+    value['evaluation']['scope'] = 'selected-registered-materials'
+    value['evaluation']['text_coverage']['states'] = {'ready': 2501}
+    value['legs'][1]['selection'] = 'max-chunk-cosine-within-selected-library'
+    return value
+
+
+def test_large_library_coverage_accepts_complete_evaluation_without_expiring_old_windows(lattice_env):
+    def search(query, top, source):
+        result = material_search(query, top, source)
+        result['response'] = library_page()
+        return result
+    registry = CumulativeWorkRegistry(lattice_env['store'], lambda *args: pytest.fail('material-only source'), search)
+    item = registry.propose(material_proposal('full-library-coverage'))
+    assert item['coverage_receipt']['complete'] is True
+    assert registry.reserve(item['work_id'], reserve_request(item))['state'] == 'active'
+    # Complete old observations remain useful: changing the transport does not
+    # invent a reason to repeat a completed source search.
+    old = material_search('retained old query', 200, SOURCE)
+    assert material_corpus.candidates([old], max_results=200)[2] is True
+
+
+def test_complete_legacy_producer_window_keeps_its_original_coverage_interpretation():
+    selected = WorkMaterialSourceV1(source='octopus-materials', scopes=['canon'], producer='canon-native')
+    old = material_search('retained reading', 200, selected)
+    # The legacy window counts six records removed by its producer filter.
+    # Its text coverage correctly describes only the one selected record.
+    old['response'].update(examined=7, filtered=6, after=7, ceiling=7)
+    assert material_corpus.candidates([old], max_results=200)[2] is True
+
+
+def test_interrupted_collector_keeps_completed_legacy_query_across_search_route_upgrade(lattice_env):
+    calls = []
+    class Before:
+        request_for = staticmethod(material_corpus.OctopusMaterialSearch.request_for)
+        def __call__(self, query, top, source):
+            calls.append(('old', query))
+            if query == 'pending-query':
+                raise KeyboardInterrupt()
+            return material_search(query, top, source)
+    value = material_proposal('interrupted-route-upgrade').model_dump(mode='json')
+    value['search_queries'] = ['completed-query', 'pending-query']
+    proposal = WorkProposalV1.model_validate(value)
+    registry = CumulativeWorkRegistry(lattice_env['store'], lambda *args: pytest.fail('material-only source'), Before())
+    with pytest.raises(KeyboardInterrupt):
+        registry.propose(proposal)
+    class After:
+        request_for = staticmethod(material_corpus.OctopusMaterialSearch.request_for)
+        def __call__(self, query, top, source):
+            calls.append(('new', query))
+            result = material_search(query, top, source)
+            result['response'] = library_page()
+            return result
+    registry.material_search = After()
+    resumed = registry.propose(proposal)
+    assert calls == [('old', 'completed-query'), ('old', 'pending-query'), ('new', 'pending-query')]
+    assert resumed['coverage_receipt']['complete'] is True
+
+
+@pytest.mark.parametrize('fault', ['omitted', 'delivery', 'scope-kind', 'request', 'selection', 'partial-counts', 'coverage-census', 'duplicate-hit'])
+def test_false_full_library_success_cannot_reserve_work(lattice_env, fault):
+    def search(query, top, source):
+        result = material_search(query, top, source)
+        value = result['response'] = library_page()
+        if fault == 'omitted': value.update(matched=2, omitted=1, filtered=2499)
+        if fault == 'delivery': value['delivery_complete'] = False
+        if fault == 'scope-kind': value['evaluation']['scope'] = 'admitted-material-window'
+        if fault == 'request': value['request_id'] = 'not-a-native-request'
+        if fault == 'selection': value['legs'][1]['selection'] = 'unbounded-claim'
+        if fault == 'partial-counts': value['examined'] = 1000
+        if fault == 'coverage-census': value['evaluation']['text_coverage']['states'] = {'ready': 1000}
+        if fault == 'duplicate-hit':
+            value['results'] *= 2
+            value.update(delivered=2, matched=2, filtered=2499)
+        return result
+    registry = CumulativeWorkRegistry(lattice_env['store'], lambda *args: pytest.fail('material-only source'), search)
+    item = registry.propose(material_proposal('false-full-library-' + fault))
+    assert item['coverage_receipt']['complete'] is False
+    with pytest.raises(LatticeConflict, match='coverage is incomplete'):
+        registry.reserve(item['work_id'], reserve_request(item))
 
 
 def test_missing_installed_client_is_unavailable_not_empty(monkeypatch):
