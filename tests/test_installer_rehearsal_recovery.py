@@ -194,9 +194,11 @@ def test_corruption_before_baseline_cannot_be_admitted(setup, tmp_path):
     assert not (home/'baseline.json').exists()
 
 
-def wait_for(path):
-    deadline = time.monotonic()+20
+def wait_for(path, *, process=None, timeout=20):
+    deadline = time.monotonic()+timeout
     while not path.exists():
+        if process is not None and (code := process.poll()) is not None:
+            pytest.fail(f'local child exited before boundary ({code}): {path}')
         if time.monotonic() >= deadline:
             pytest.fail('local child did not reach boundary: '+str(path))
         time.sleep(0.05)
@@ -235,7 +237,9 @@ LatticeStore._initialize_schema = _fixture_pause
             str(home), str(env['config'].data_root), 'never'], cwd=install.SOURCE_ROOT,
             env={**os.environ, 'PYTHONPATH': str(install.SOURCE_ROOT)}, stdout=log, stderr=log)
         try:
-            wait_for(ready)
+            # Includes restore and baseline preparation, like crash() above.
+            # The recovery exclusion assertion begins only after this marker.
+            wait_for(ready, process=process, timeout=60)
             process.kill()
             process.wait(timeout=5)
             with pytest.raises(BlockingIOError, match='surviving migration'):
