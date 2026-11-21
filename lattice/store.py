@@ -67,9 +67,6 @@ from .contracts import (
 )
 
 
-MAX_AXIAL_CONCERNS = 10_000
-MAX_AXIAL_SOURCE_CLAIMS = 100_000
-MAX_AXIAL_PROJECTION_BYTES = 16 * 1024 * 1024
 SCHEMA_VERSION = 17
 CURRENT_BLOB_PREFIX = "lattice:blob/"
 LEGACY_BLOB_PREFIX = "loom:blob/"
@@ -3078,40 +3075,6 @@ class LatticeStore:
             return
         conn.execute("UPDATE external_operations SET state='terminal',updated_at=? WHERE invocation_id=?", (now, invocation_id))
         self._event(conn, project_id=project_id, event_type="execution-submission.terminal", subject_type="external-operation", subject_id=f"{operation['external_project_key']}:{operation['operation_key']}", payload={"invocation_id": invocation_id, "terminal_kind": terminal_kind})
-
-    def project_enduring_graph(self, project_id: str) -> dict[str, Any]:
-        """Return the bounded enduring identities Axial may mirror from Lattice."""
-
-        with self._connect() as conn:
-            project = self._row(conn.execute("SELECT project_id,title,purpose,workflow_pack,created_at FROM projects WHERE project_id=?", (project_id,)).fetchone(), project_id)
-            rows = [dict(row) for row in conn.execute(
-                """SELECT e.edge_id,e.source_type,e.source_id,e.source_revision,e.target_id,e.target_revision,e.metadata_json,s.name AS slice_name
-                   FROM edges e LEFT JOIN slices s ON s.external_ref=e.target_id
-                   WHERE e.project_id=? AND e.relation='concerns' AND e.target_type='external-concern'
-                   ORDER BY e.target_id,e.edge_id LIMIT ?""",
-                (project_id, MAX_AXIAL_SOURCE_CLAIMS + 1),
-            )]
-        if len(rows) > MAX_AXIAL_SOURCE_CLAIMS:
-            raise LatticeConflict(f"Axial projection exceeds its {MAX_AXIAL_SOURCE_CLAIMS}-claim limit")
-        grouped: dict[str, dict[str, Any]] = {}
-        claims: list[dict[str, str]] = []
-        for row in rows:
-            metadata = json.loads(row["metadata_json"])
-            ref = row["target_id"]
-            prefix = ref.split(":", 1)[0] if ":" in ref else "concern"
-            kind = prefix if prefix in {"project", "topic", "person", "slate"} else "concern"
-            fallback = ref.split(":", 1)[-1].replace("-", " ")
-            value = grouped.setdefault(ref, {"external_ref": ref, "label": row["slice_name"] or metadata.get("label") or fallback, "kind": kind})
-            if len(grouped) > MAX_AXIAL_CONCERNS:
-                raise LatticeConflict(f"Axial projection exceeds its {MAX_AXIAL_CONCERNS}-concern limit")
-            if row["slice_name"]:
-                value["label"] = row["slice_name"]
-            claims.append({key: str(row[key]) for key in ("edge_id", "source_type", "source_id", "source_revision", "target_id", "target_revision")})
-        material = {"contract_version": "LatticeAxialProjection/1.0", "project": project, "concerns": [grouped[key] for key in sorted(grouped)], "source_claims": claims}
-        encoded = canonical_bytes(material)
-        if len(encoded) > MAX_AXIAL_PROJECTION_BYTES:
-            raise LatticeConflict(f"Axial projection exceeds its {MAX_AXIAL_PROJECTION_BYTES}-byte limit")
-        return {**material, "projection_sha256": sha256_bytes(encoded)}
 
     def list_projects(self) -> list[dict[str, Any]]:
         with self._connect() as conn:

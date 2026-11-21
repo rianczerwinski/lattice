@@ -654,10 +654,6 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     ):
         return store.page_trailheads(project_id, limit=limit, before_created_at=before_created_at, before_invocation_id=before_invocation_id)
 
-    @app.get("/api/v1/projects/{project_id}/axial-projection")
-    async def axial_projection(project_id: str):
-        return store.project_enduring_graph(project_id)
-
     @app.post("/api/v1/projects/{project_id}/roles")
     async def create_role(project_id: str, value: RoleCreate):
         return store.create_role(project_id, value)

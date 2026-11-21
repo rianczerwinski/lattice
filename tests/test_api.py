@@ -1249,25 +1249,29 @@ def test_oracle_workflow_blackboard_refresh_replaces_current_view_and_preserves_
     assert {item["response"] for item in live_slice["items"]} == {'{"generation":1}', '{"generation":2}'}
 
 
-@pytest.mark.oracle
-def test_axial_projection_is_bounded_source_bound_and_contains_enduring_concerns(lattice_env) -> None:
-    invocation = completed_invocation(lattice_env, "private prompt", "private response")
-    lattice_env["lattice"].tag(invocation["invocation_id"], TagRequest(concern_ref="person:ada", label="Ada"))
-    lattice_env["lattice"].tag(invocation["invocation_id"], TagRequest(concern_ref="slate:canon-quaternary-german", label="Canon > Quaternary > German"))
+@pytest.mark.contract
+def test_axial_projection_route_is_absent_without_changing_native_history(lattice_env) -> None:
+    invocation = completed_invocation(lattice_env, "retained prompt", "retained response")
+    store = lattice_env["store"]
+    for ref in ("person:ada", "slate:canon-quaternary-german", "axial:historical"):
+        lattice_env["lattice"].tag(invocation["invocation_id"], TagRequest(concern_ref=ref, label=ref))
+    retained = store.get_invocation(invocation["invocation_id"])
+    with store._connect() as connection:
+        edges = [tuple(row) for row in connection.execute("SELECT * FROM edges ORDER BY edge_id")]
     app = create_app(lattice_env["config"])
-
+    route = "/api/v1/projects/{project_id}/axial-projection"
+    assert route not in {getattr(item, "path", None) for item in app.routes}, "withdrawn Axial route is still registered"
+    assert route not in app.openapi()["paths"]
     with TestClient(app) as client:
         _operator_session(client, lattice_env)
-        project = client.get(f"/api/v1/projects/{lattice_env['project']['project_id']}").json()
-        response = client.get(f"/api/v1/projects/{lattice_env['project']['project_id']}/axial-projection")
-
-    projection = response.json()
-    assert response.status_code == 200
-    assert {item["kind"] for item in projection["concerns"]} == {"person", "slate"}
-    assert all(set(item) == {"external_ref", "label", "kind"} for item in projection["concerns"])
-    assert len(projection["projection_sha256"]) == 64
-    assert "private prompt" not in response.text and "private response" not in response.text
-    assert all("manifest_json" not in item and "compiled_prompt_sha256" not in item for item in project["trailheads"])
+        assert client.get(f"/api/v1/projects/{lattice_env['project']['project_id']}/axial-projection").status_code == 404
+        assert client.get(f"/api/v1/projects/{lattice_env['project']['project_id']}").status_code == 200
+        navigation = client.get(f"/api/v1/invocations/{invocation['invocation_id']}/navigation")
+        assert navigation.status_code == 200
+        assert navigation.json()["slate_topics"][0]["external_ref"] == "slate:canon-quaternary-german"
+    assert store.get_invocation(invocation["invocation_id"]) == retained
+    with store._connect() as connection:
+        assert [tuple(row) for row in connection.execute("SELECT * FROM edges ORDER BY edge_id")] == edges
 
 
 @pytest.mark.contract
@@ -1286,15 +1290,12 @@ def test_invocation_navigation_endpoint_exposes_live_identifiers_without_private
     assert "private navigation response" not in response.text
 
 
-@pytest.mark.regression
-def test_negative_control_axial_projection_is_bounded_at_its_authoritative_source(lattice_env, monkeypatch) -> None:
-    invocation = completed_invocation(lattice_env, "bounded projection", "bounded result")
-    lattice_env["lattice"].tag(invocation["invocation_id"], TagRequest(concern_ref="person:ada", label="Ada"))
-    lattice_env["lattice"].tag(invocation["invocation_id"], TagRequest(concern_ref="person:grace", label="Grace"))
-    monkeypatch.setattr("lattice.store.MAX_AXIAL_SOURCE_CLAIMS", 1)
-
-    with pytest.raises(LatticeConflict, match="claim limit"):
-        lattice_env["store"].project_enduring_graph(lattice_env["project"]["project_id"])
+@pytest.mark.contract
+def test_axial_projection_store_contract_is_absent() -> None:
+    from lattice import store
+    assert not hasattr(store.LatticeStore, "project_enduring_graph"), "withdrawn Axial store method remains callable"
+    assert not hasattr(store.LatticeStore, "project_axial_projection")
+    assert not any(name.startswith("MAX_AXIAL_") for name in vars(store))
 
 
 @pytest.mark.contract
