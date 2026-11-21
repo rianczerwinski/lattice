@@ -69,11 +69,12 @@ def test_cli_legacy_restore_preserves_assessment(lattice_env, tmp_path, monkeypa
     monkeypatch.setattr(cli.LatticeConfig, 'from_environment', lambda: lattice_env['config'])
     original = cli.assess_data_root
     calls = []
-    def assess(path):
-        calls.append(path)
-        return original(path)
+    def assess(path, *, limits):
+        calls.append((path, limits))
+        return original(path, limits=limits)
     monkeypatch.setattr(cli, 'assess_data_root', assess)
     destination = tmp_path / 'legacy-restored'
     assert invoke(saved, destination) == 0
-    assert calls == [destination]
+    from lattice.backup_recovery import limits as recovery_limits
+    assert calls == [(destination, recovery_limits(None)[0])]
     assert json.loads(capsys.readouterr().out)['state_digest']
