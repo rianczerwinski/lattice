@@ -1,6 +1,8 @@
 """Explicit limits reach actual installer work; recovery rejects changed inputs."""
 import json
 from pathlib import Path
+import subprocess
+import sys
 import pytest
 from lattice.migration_permit import PreparationLimits, PreparationDeferred, current_preparation_limits, preparation_scope
 from ops import install
@@ -78,14 +80,33 @@ def test_retained_limits_recover_exactly_and_refuse_change(tmp_path,monkeypatch)
     assert len(observed)==1
 
 
-def test_independent_verifier_receives_explicit_limits(monkeypatch,tmp_path):
-    commands=[]
-    monkeypatch.setattr(install,'run',lambda args,**kw:commands.append((args,kw)))
-    selected=PreparationLimits(row_bytes=1024,spool_bytes=400000)
-    with preparation_scope(selected):
-        install.verify_candidate_backup(tmp_path,tmp_path/'saved')
-    assert 0 < commands[0][1]['timeout'] <= selected.seconds
-    assert json.loads(commands[0][0][-2])=={'document_bytes':1024,'spool_bytes':400000}
+def test_independent_verifier_receives_explicit_limits(tmp_path):
+    # The real preparation guard charges open unlinked files. Pytest capture
+    # can own megabytes of those; none belong to this fresh installer process.
+    probe = """
+import json, sys
+from pathlib import Path
+from unittest.mock import patch
+from lattice.migration_permit import PreparationLimits, preparation_scope
+from ops import install
+
+target = Path(sys.argv[1])
+with preparation_scope(PreparationLimits(seconds=30, row_bytes=1024, spool_bytes=400000)):
+    with patch.object(install, 'run') as dispatch:
+        install.verify_candidate_backup(target, target / 'saved')
+dispatch.assert_called_once()
+argv, kw = dispatch.call_args
+print(json.dumps([json.loads(argv[0][-2]), float(argv[0][-1]), kw['timeout']]))
+"""
+    result = subprocess.run(
+        [sys.executable, '-B', '-c', probe, str(tmp_path)],
+        cwd=Path(install.__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
+    limits, child_seconds, timeout = json.loads(result.stdout)
+    assert 0 < timeout <= 30 and child_seconds == timeout
+    assert limits == {'document_bytes': 1024, 'spool_bytes': 400000}
 
 
 def test_actual_publication_retains_selected_limits(lattice_env,candidate,monkeypatch,tmp_path):
