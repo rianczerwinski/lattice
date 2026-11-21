@@ -421,14 +421,21 @@ def verify_source() -> str:
     from ops.source_verification import run_pytest, verification_binding
     revision = git_revision(SOURCE_ROOT)
     binding = verification_binding(SOURCE_ROOT, RELEASE_INPUTS)
-    run_pytest(SOURCE_ROOT, source_python(), binding)
+
+    def require_unchanged_inputs():
+        if git_revision(SOURCE_ROOT) != revision:
+            raise RuntimeError("source revision changed during verification; restart from one immutable release input set")
+        if verification_binding(SOURCE_ROOT, RELEASE_INPUTS) != binding:
+            raise RuntimeError("source verification inputs changed during assurance")
+
+    # The build may expose stale committed assets. Refuse that drift before
+    # spending hours on Python assurance, while retaining the final guard.
     run(["npm", "run", "check"], cwd=SOURCE_ROOT / "web")
     run(["npm", "run", "build"], cwd=SOURCE_ROOT / "web")
+    require_unchanged_inputs()
+    run_pytest(SOURCE_ROOT, source_python(), binding)
     run(["npm", "test", "--", "--run"], cwd=SOURCE_ROOT / "web")
-    if git_revision(SOURCE_ROOT) != revision:
-        raise RuntimeError("source revision changed during verification; restart from one immutable release input set")
-    if verification_binding(SOURCE_ROOT, RELEASE_INPUTS) != binding:
-        raise RuntimeError("source verification inputs changed during assurance")
+    require_unchanged_inputs()
     return revision
 
 
