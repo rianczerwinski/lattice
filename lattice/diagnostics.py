@@ -305,6 +305,61 @@ def _historical_journals(connection: sqlite3.Connection, data_root: Path, journa
     return journals.execute('SELECT 1 FROM diagnostic_journals LIMIT 1').fetchone() is not None
 
 
+def assess_database(connection: sqlite3.Connection, *, limits=DEFAULT_LIMITS) -> dict[str, Any]:
+    """Assess application SQL state on the caller's pinned read snapshot.
+
+    This is the SAME database half of ordinary root diagnostics. It accepts a
+    separately recovered image without any original root/blob/journal access.
+    A caller still owes complete CAS, journal and historical-receipt evidence;
+    this result alone cannot attest application recoverability.
+    """
+    if not connection.in_transaction:
+        raise OSError('database assessment requires a pinned read snapshot')
+    # Check record sizes in SQLite before legacy integrity code decodes row
+    # images. The CASE-based reference iterator separately bounds documents.
+    for (table,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+        quote = lambda name: '"' + name.replace('"', '""') + '"'
+        columns = [row[1] for row in connection.execute('PRAGMA table_info('+quote(table)+')')]
+        size = '+'.join('coalesce(length(CAST('+quote(c)+' AS BLOB)),0)' for c in columns)
+        if connection.execute('SELECT 1 FROM '+quote(table)+' WHERE ('+size+')>? LIMIT 1', (limits.document_bytes,)).fetchone():
+            raise SnapshotResourceRefusal('diagnostic SQLite row exceeds byte limit: '+table)
+    integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+    if integrity != "ok":
+        raise OSError(f"SQLite integrity check failed: {integrity}")
+    foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchmany(5)
+    if foreign_keys:
+        raise OSError(f"SQLite foreign-key check failed: {foreign_keys[:5]}")
+    LatticeStore._verify_integrity_chain(connection)
+    schema_version = int(connection.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0])
+    tracked_tables = _tracked_tables(connection)
+    if schema_version >= SCHEMA_VERSION and set(tracked_tables) != set(CHANGE_TABLES):
+        raise OSError(f"current Lattice schema is missing change-ledger contracts: {sorted(set(CHANGE_TABLES) - set(tracked_tables))}")
+    LatticeStore._verify_current_views_against_change_ledger(connection, tracked_tables)
+    state_digest = _state_digest(connection, tracked_tables)
+    present_tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    durable_runs = {
+        "total": int(connection.execute("SELECT COUNT(*) FROM runs").fetchone()[0]) if "runs" in present_tables else 0,
+        "active": int(connection.execute("SELECT COUNT(*) FROM runs WHERE state IN ('running','waiting','stopping')").fetchone()[0]) if "runs" in present_tables else 0,
+        "units": int(connection.execute("SELECT COUNT(*) FROM run_units").fetchone()[0]) if "run_units" in present_tables else 0,
+        "present_artifact_bytes": int(connection.execute("SELECT COALESCE(SUM(byte_count),0) FROM run_artifacts WHERE state='present'").fetchone()[0]) if "run_artifacts" in present_tables else 0,
+    }
+    active_work = {
+        "attempts": int(connection.execute("SELECT COUNT(*) FROM attempts WHERE state IN ('leased','running')").fetchone()[0]),
+        "runs": durable_runs["active"],
+        "commands": int(connection.execute("SELECT COUNT(*) FROM workflow_commands WHERE state='running'").fetchone()[0]),
+        "imports": int(connection.execute("SELECT COUNT(*) FROM conversation_imports WHERE state='running'").fetchone()[0]),
+        "leases": int(connection.execute("SELECT COUNT(*) FROM leases WHERE state='active'").fetchone()[0]),
+    }
+    return {
+        'schema_version': schema_version,
+        'expected_schema_version': SCHEMA_VERSION,
+        'state_digest': state_digest,
+        'tracked_table_count': len(tracked_tables),
+        'durable_runs': durable_runs,
+        'active_work': active_work,
+    }
+
+
 def assess_data_root(data_root: Path, *, database_path: Path | None = None, limits=DEFAULT_LIMITS) -> dict[str, Any]:
     with SnapshotIndex(limits=limits) as index:
         data_root = data_root.expanduser().resolve(strict=True)
@@ -312,46 +367,12 @@ def assess_data_root(data_root: Path, *, database_path: Path | None = None, limi
         connection = _connect_read_only(database)
         try:
             _begin_read_snapshot(connection)
-            # Check record sizes in SQLite before legacy integrity code decodes row
-            # images. The CASE-based reference iterator separately bounds documents.
-            for (table,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
-                quote = lambda name: '"' + name.replace('"', '""') + '"'
-                columns = [row[1] for row in connection.execute('PRAGMA table_info('+quote(table)+')')]
-                size = '+'.join('coalesce(length(CAST('+quote(c)+' AS BLOB)),0)' for c in columns)
-                if connection.execute('SELECT 1 FROM '+quote(table)+' WHERE ('+size+')>? LIMIT 1', (limits.document_bytes,)).fetchone():
-                    raise SnapshotResourceRefusal('diagnostic SQLite row exceeds byte limit: '+table)
-            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
-            if integrity != "ok":
-                raise OSError(f"SQLite integrity check failed: {integrity}")
-            foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchmany(5)
-            if foreign_keys:
-                raise OSError(f"SQLite foreign-key check failed: {foreign_keys[:5]}")
-            LatticeStore._verify_integrity_chain(connection)
-            schema_version = int(connection.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0])
-            tracked_tables = _tracked_tables(connection)
-            if schema_version >= SCHEMA_VERSION and set(tracked_tables) != set(CHANGE_TABLES):
-                raise OSError(f"current Lattice schema is missing change-ledger contracts: {sorted(set(CHANGE_TABLES) - set(tracked_tables))}")
-            LatticeStore._verify_current_views_against_change_ledger(connection, tracked_tables)
+            sql_assessment = assess_database(connection, limits=limits)
             historical = _historical_journals(connection, data_root, index.connection, limits=limits)
             _admitted_journals(connection, index.connection)
-            state_digest = _state_digest(connection, tracked_tables)
             index.connection.execute('CREATE TABLE diagnostic_refs(digest TEXT PRIMARY KEY)')
             for digest in iter_referenced_blob_digests(connection, data_root / 'blobs', limits=limits):
                 index.connection.execute('INSERT INTO diagnostic_refs VALUES(?)', (digest,))
-            present_tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            durable_runs = {
-                "total": int(connection.execute("SELECT COUNT(*) FROM runs").fetchone()[0]) if "runs" in present_tables else 0,
-                "active": int(connection.execute("SELECT COUNT(*) FROM runs WHERE state IN ('running','waiting','stopping')").fetchone()[0]) if "runs" in present_tables else 0,
-                "units": int(connection.execute("SELECT COUNT(*) FROM run_units").fetchone()[0]) if "run_units" in present_tables else 0,
-                "present_artifact_bytes": int(connection.execute("SELECT COALESCE(SUM(byte_count),0) FROM run_artifacts WHERE state='present'").fetchone()[0]) if "run_artifacts" in present_tables else 0,
-            }
-            active_work = {
-                "attempts": int(connection.execute("SELECT COUNT(*) FROM attempts WHERE state IN ('leased','running')").fetchone()[0]),
-                "runs": durable_runs["active"],
-                "commands": int(connection.execute("SELECT COUNT(*) FROM workflow_commands WHERE state='running'").fetchone()[0]),
-                "imports": int(connection.execute("SELECT COUNT(*) FROM conversation_imports WHERE state='running'").fetchone()[0]),
-                "leases": int(connection.execute("SELECT COUNT(*) FROM leases WHERE state='active'").fetchone()[0]),
-            }
         finally:
             # Release the pinned snapshot as soon as the last SQL read is done. The blob
             # and model-run journal hashing below is filesystem work that can take many
@@ -368,15 +389,10 @@ def assess_data_root(data_root: Path, *, database_path: Path | None = None, limi
         return {
             "data_root": str(data_root),
             "database": str(database),
-            "schema_version": schema_version,
-            "expected_schema_version": SCHEMA_VERSION,
-            "state_digest": state_digest,
-            "tracked_table_count": len(tracked_tables),
+            **sql_assessment,
             "referenced_blob_count": blob_count,
             "referenced_blob_bytes": blob_bytes,
             "model_runs": model_runs,
-            "durable_runs": durable_runs,
-            "active_work": active_work,
         }
 
 
