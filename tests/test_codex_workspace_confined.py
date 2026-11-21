@@ -40,8 +40,17 @@ def test_legacy_profile_pin_is_unchanged_and_confined_profile_is_separate():
     assert confined.provider_profile_id != legacy.provider_profile_id
     selected = adapters.route_adapter(confined.model_dump())
     assert selected.qualified_profiles == ('workspace-confined',)
-    assert selected.profile_id in {p.select_model('gpt-6.1-sol').profile_id
-        for p in adapters.admitted_provider_profiles() if p.provider_code == 'openai'}
+    registered = adapters.admitted_provider_profiles()
+    assert selected.profile_id in {
+        profile.select_model(confined.model).profile_id
+        for profile in registered
+        if (profile.provider_code, profile.harness) == (confined.provider, confined.harness)
+        and confined.model in (profile.supported_models or (profile.model_code,))
+    }
+    sibling = route(model='gpt-6.2-sol')
+    assert sibling.provider_profile_id != selected.profile_id
+    with pytest.raises(ValueError, match='profile identity disagrees'):
+        route(model=sibling.model, provider_profile_id=selected.profile_id)
 
 
 @pytest.mark.parametrize('changes', [dict(response_transport='native-text'),
