@@ -2,7 +2,7 @@
 
 The [portable generation](portable/README.md) supplies newly prepared historical archive operations on Linux and macOS. Use `portable/code/history.py` for one explicitly bound finalized Backup/4 generation and `portable/register.py` for its validated original-address alias. It retains its native initialization and independent verification dependencies. These helpers never authorize loose retirement. They are local historical recovery dependencies, not the global custody maintenance CLI.
 
-The [scalable catalogue](scalable/README.md) supplies a bounded disk-backed inventory component for larger historical generations. Its native archive/recovery integration and scale qualification are separate from the currently usable portable entry. It grants no production admission or retirement.
+The [scalable generation](scalable/README.md) extends this protocol with disk-backed producer and independent verification catalogues, bounded native results, resumable readback and explicit peak-space admission for larger historical populations. Its exact source and native-scale qualification are recorded separately from production availability; no synthetic result grants production admission or retirement.
 
 The predecessor at `code/` and `register.py` remains byte-preserved for already-admitted operations. Continue those operations through the exact source paths and interpreter named by their retained plans. Do not substitute the portable generation for an existing operation or rewrite its provenance; native source membership checks refuse that mismatch.
 
