@@ -2,6 +2,8 @@
 
 No installed qualification, native backup, provider dispatch or power-loss claim.
 """
+from lattice.file_birth import lstat as allocation_lstat
+
 from contextlib import closing, contextmanager
 import json
 import multiprocessing
@@ -272,7 +274,7 @@ def test_between_page_refusal_preserves_cursor_credit_and_positive_charge(tmp_pa
         before = saved(ledger)
         base = next(row[5] for row in before['files'] if row[0] == str(retained))
         retained.write_bytes(b'g' * 32768)
-        info = retained.stat()
+        info = allocation_lstat(retained)
         expected = max(info.st_size, info.st_blocks*512) - base
         identity = (info.st_dev, info.st_ino, allocation.birth(info))
         assert expected > 0
@@ -319,7 +321,7 @@ def test_commit_abort_retains_measurements_without_false_cursor(tmp_path, monkey
         before = saved(ledger)
         base = next(row[5] for row in before['files'] if row[0] == str(retained))
         retained.write_bytes(b'g' * 32768)
-        info = retained.stat()
+        info = allocation_lstat(retained)
         expected = max(info.st_size, info.st_blocks*512) - base
         identity = (info.st_dev, info.st_ino, allocation.birth(info))
         assert expected > 0
@@ -380,13 +382,13 @@ def test_abrupt_batch_reopens_from_committed_cursor_without_rebase_or_omission(t
         # independently of the candidate's discovered growth or file rows.
         namespace_keys = set()
         for name in expected:
-            info = Path(name).lstat()
+            info = allocation_lstat(Path(name))
             namespace_keys.add(('control', info.st_dev, info.st_ino, allocation.birth(info)))
         base = next(row[5] for row in original['files'] if row[0] == str(retained))
-        initial_info = retained.lstat()
+        initial_info = allocation_lstat(retained)
         assert base == max(initial_info.st_size, initial_info.st_blocks * 512)
         retained.write_bytes(b'g' * 32768)
-        grown_info = retained.lstat()
+        grown_info = allocation_lstat(retained)
         planted_key = ('control', grown_info.st_dev, grown_info.st_ino, allocation.birth(grown_info))
         planted_growth = max(grown_info.st_size, grown_info.st_blocks * 512) - base
         assert planted_key in namespace_keys and planted_growth > 0

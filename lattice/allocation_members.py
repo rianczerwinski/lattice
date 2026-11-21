@@ -15,6 +15,7 @@ import uuid
 from functools import wraps
 
 from .backup_allocation import signature, birth
+from .file_birth import lstat as allocation_lstat
 from .snapshot_index import SnapshotResourceRefusal
 
 PAGE = 256
@@ -161,7 +162,7 @@ class MemberAccounting:
         self.ledger.db.execute('DELETE FROM state WHERE k=?', ('watch:'+str(path),))
         if info is None:
             try:
-                info = path.lstat()
+                info = allocation_lstat(path)
             except FileNotFoundError:
                 if verify:
                     raise OSError('closed capture member disappeared outside mediated effect')
@@ -206,7 +207,7 @@ class MemberAccounting:
                     self._group_check(began)
                     # Queue finite observations if storage aborts their commit.
                     try:
-                        info = Path(path).lstat()
+                        info = allocation_lstat(Path(path))
                     except FileNotFoundError:
                         info = None
                     if info is not None:
@@ -399,7 +400,7 @@ class MemberAccounting:
     def _fence(self, scope, *, pending):
         old = self.ledger.db.execute('SELECT identity FROM member_paths WHERE scope=? AND path=?', (scope,scope)).fetchone()
         try:
-            info = Path(scope).lstat()
+            info = allocation_lstat(Path(scope))
         except FileNotFoundError:
             if old:
                 raise OSError('capture member root replaced') from None

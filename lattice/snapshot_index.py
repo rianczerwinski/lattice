@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
+from .file_birth import birth, fstat as allocation_fstat
+
 
 class SnapshotResourceRefusal(OSError):
     """Required snapshot input exceeds an explicit processing budget."""
@@ -206,8 +208,12 @@ class JobResources:
                         continue
                     key = (info.st_dev, info.st_ino)
                     if stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and key not in identities and key not in self.stdio_identities:
+                        observed = allocation_fstat(descriptor)
+                        if (observed.st_dev, observed.st_ino) != key:
+                            raise SnapshotResourceRefusal('anonymous allocation descriptor identity changed')
+                        info = observed
                         identities.add(key)
-                        born = str(getattr(info, 'st_birthtime_ns', getattr(info, 'st_birthtime', 'unknown')))
+                        born = birth(info)
                         self.anonymous_allocations[(*key, born)] = max(info.st_size, info.st_blocks * 512)
                         anon += info.st_size
                         anon_allocated += info.st_blocks * 512

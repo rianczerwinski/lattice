@@ -18,13 +18,14 @@ from .allocation_coverage import CoverageChanged, WriterCoverage, family
 from .allocation_members import MemberAccounting
 from .allocation_retirement import RecurringRetirement, route_coverage
 from .native_settlement import canonical, digest, source
+from .file_birth import lstat as allocation_lstat
 
 
 # Exact relevant modules, rather than the whole package revision. Changes to an
 # unrelated model catalog do not invalidate accounting qualification. The parent
 # qualifies this declared closure, including native/late writers, independently.
 SOURCES = frozenset(('protected_integrity', 'snapshot', 'verifier_workspace', 'protected_recovery', 'restore_custody', 'backup_recovery', 'cli', 'allocation_inventory', 'inventory_entry', 'installed_accounting', 'allocation_members',
-    'allocation_retirement', 'allocation_coverage', 'backup_allocation',
+    'allocation_retirement', 'allocation_coverage', 'backup_allocation', 'file_birth',
     'backup_worker', 'backup_repository', 'snapshot_capture', 'snapshot_index',
     'snapshot_repository', 'repository_online', 'repository_checkpoint',
     'repository_backup', 'repository_verification', 'repository_operation',
@@ -60,7 +61,7 @@ def preopen_family(ledger, paths):
             ledger.safe(path)
             domain = ledger.domain(path)
             try:
-                info = path.lstat()
+                info = allocation_lstat(path)
             except FileNotFoundError:
                 info = None
             if info is not None:

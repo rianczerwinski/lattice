@@ -3,6 +3,8 @@
 Independent readers use fresh SQLite connections and actual ownership locks.
 Planted false-progress/owner rows check assertion sensitivity, not reliability.
 """
+from lattice.file_birth import lstat as allocation_lstat
+
 import copy
 from dataclasses import asdict
 import hashlib
@@ -274,7 +276,7 @@ def test_supervisor_startup_publication_failure_never_launches_payload(tmp_path,
             reached.append(True)
             def fail_after_temporary(temporary):
                 kwargs['startup_output'](temporary)
-                failed_output.append(temporary.stat())
+                failed_output.append(allocation_lstat(temporary))
                 raise OSError('planted baseline status failure')
             return original(path, value, **dict(kwargs, startup_output=fail_after_temporary))
         return original(path, value, **kwargs)

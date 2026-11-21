@@ -1,4 +1,6 @@
 """Ledger contention keeps resource checks active without recursive acquisition."""
+from lattice.file_birth import fstat as allocation_fstat
+
 from contextlib import contextmanager
 import fcntl
 import os
@@ -69,7 +71,7 @@ def test_sustained_contention_refuses_at_original_freshness_and_retains_spill(ob
     with spill.open("rb") as stream, monkeypatch.context() as scoped:
         descriptor = stream.fileno()
         original_fstat = os.fstat
-        info = original_fstat(descriptor)
+        info = allocation_fstat(descriptor)
         identity = (info.st_dev, info.st_ino, allocation.birth(info))
         amount = allocation.allocation(info)
         def fstat(fd):
@@ -108,7 +110,7 @@ def test_eventual_acquisition_keeps_original_wait_and_persists_closed_spill(obse
     with spill.open("rb") as stream, peer_lock(ledger) as peer, monkeypatch.context() as scoped:
         descriptor = stream.fileno()
         original_fstat = os.fstat
-        info = original_fstat(descriptor)
+        info = allocation_fstat(descriptor)
         identity = (info.st_dev, info.st_ino, allocation.birth(info))
         amount = allocation.allocation(info)
         def fstat(fd):

@@ -3,6 +3,8 @@
 The fixed population is 64 empty directories and 11 files in a paged directory.
 Fresh read-only SQLite connections observe durable state, not ledger caches.
 """
+from lattice.file_birth import lstat as allocation_lstat
+
 import copy
 import hashlib
 import json
@@ -244,7 +246,7 @@ def test_between_page_refusal_preserves_positive_charges_and_counters(tmp_path, 
                 ledger.db.commit()
             base = next(row for row in read_committed(ledger.home)['files'] if row[0] == str(retained))
             retained.write_bytes(b'g' * 32768)
-            info = retained.stat()
+            info = allocation_lstat(retained)
             expected = max(info.st_size, info.st_blocks * 512) - base[4]
             assert expected > 0
             monkeypatch.setattr(allocation, 'time', SimpleNamespace(monotonic=lambda: 100.0))
@@ -287,7 +289,7 @@ def test_between_page_refusal_preserves_positive_charges_and_counters(tmp_path, 
 
 def test_commit_abort_requeues_positive_measurements_for_close(tmp_path, monkeypatch):
     repository, retained, _ = population(tmp_path)
-    info = retained.stat()
+    info = allocation_lstat(retained)
     with operation(repository) as lease:
         ledger = open_ledger(tmp_path, repository, lease, volatile_roots=(retained,))
         real = ledger.db

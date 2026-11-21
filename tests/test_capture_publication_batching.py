@@ -4,6 +4,8 @@ Reuse the retained small fixture rather than copying its qualification or
 launching the 8200-member population. SQLite trace and independent connections
 observe transactions, intent, charges and completion; wall time is diagnostic.
 """
+from lattice.file_birth import lstat as allocation_lstat
+
 from contextlib import closing
 import json
 import multiprocessing
@@ -333,7 +335,7 @@ def test_settlement_abort_restores_drained_and_new_positive_measurements(prepare
     ledger, members, q, scratch, capture = prepared
     prior, target = scratch.control/'queued-highwater', capture.staging/'aborted-highwater'
     prior.write_bytes(b'p'*32768)
-    prior_info = prior.stat()
+    prior_info = allocation_lstat(prior)
     ledger.pending.append(('charge', prior, ledger.domain(prior), prior_info, False))
     connection, original_observe = ledger.db, members._observe
     def observe(scope, path, **kwargs):
@@ -366,7 +368,7 @@ def test_settlement_abort_restores_drained_and_new_positive_measurements(prepare
                 settle_publication_group()
     finally:
         ledger.db = connection
-    target_info = target.stat()
+    target_info = allocation_lstat(target)
     assert read(ledger, 'SELECT state FROM member_effects') == [('failed',)]
     # Planted shrink after refusal cannot erase a measurement already drained
     # into the aborted transaction. The ordinary buffered-charge route owns it.

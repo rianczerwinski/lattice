@@ -13,6 +13,7 @@ import pytest
 from lattice import backup_allocation as allocation, snapshot_index
 from lattice import snapshot_repository as repository
 from lattice.snapshot_index import JobResources, SnapshotResourceRefusal
+from lattice.file_birth import lstat as allocation_lstat
 from test_backup_allocation import ledger_factory, seal
 from test_backup_allocation_contention import peer_lock, clock_during_wait
 
@@ -32,7 +33,7 @@ def amount(path):
 
 
 def charge(ledger, path):
-    info = path.stat()
+    info = allocation_lstat(path)
     row = ledger.db.execute('SELECT amount FROM growth WHERE dev=? AND ino=? AND birth=?',
                             (info.st_dev, info.st_ino, allocation.birth(info))).fetchone()
     return None if row is None else row[0]

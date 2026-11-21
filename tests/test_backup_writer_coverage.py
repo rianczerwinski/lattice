@@ -4,6 +4,8 @@ Planted filesystem effects and independent SQLite readers supply the expected
 truth. Assertions include deliberately omitted tokens and stale measurements.
 These checks do not qualify real descendant closure or power-loss behavior.
 """
+from lattice.file_birth import lstat as allocation_lstat
+
 from contextlib import closing
 from dataclasses import replace
 import hashlib
@@ -63,7 +65,7 @@ def test_observed_block_commits_before_effect_and_refuses_failed_registration(ro
             effect = output / 'effect'
             effect.write_bytes(b'planted effect')
             ledger.tick(force=True)
-            info = database.stat()
+            info = allocation_lstat(database)
             key = (info.st_dev, info.st_ino, birth(info))
             # Aggregate growth could hide an omitted coverage database behind
             # the allocation ledger's own overhead. Require this exact inode.

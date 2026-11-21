@@ -4,6 +4,8 @@ Core truth is planted records checked through a fresh SQLite reader. Entry uses
 real files, leases, ledgers and observed_operation, substituting only the
 independent closure authority and platform resource acquisition.
 """
+from lattice.file_birth import lstat as allocation_lstat
+
 from contextlib import closing, contextmanager
 import json
 import os
@@ -253,7 +255,7 @@ def test_shared_overhead_is_local_and_closed_reopen_refuses(entry_world):
         entry=ledger.inventory_entry
         row=ledger.db.execute('SELECT base,amount FROM files WHERE path=?',(str(entry.coverage.path),)).fetchone()
         assert row is not None and row[0]==0 and row[1]>0
-        info=entry.coverage.path.stat()
+        info=allocation_lstat(entry.coverage.path)
         assert entry.inventory.inode(entry.number,(info.st_dev,info.st_ino,birth(info))) is None
         with pytest.raises(CoverageChanged,match='closed shared history reopened'):
             entry.coverage.begin('unexpected','unexpected',(w.history/'new',),route='fixture')

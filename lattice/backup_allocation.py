@@ -26,6 +26,7 @@ from functools import wraps
 
 from .backup_attribution import CONTRACT, DOMAINS, owned_growth
 from .canonical import stamp
+from .file_birth import birth, identity_policy, lstat as allocation_lstat
 from .allocation_retirement import guarded_sample
 from .snapshot_index import SnapshotResourceRefusal
 
@@ -46,10 +47,6 @@ def allocation(info):
 
 def signature(info):
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
-
-
-def birth(info):
-    return str(getattr(info, 'st_birthtime_ns', getattr(info, 'st_birthtime', 'unknown')))
 
 
 def ledger_serialized(method):
@@ -112,8 +109,14 @@ class AllocationLedger:
         self.waiting = False
         self.required_peer = None
         self._gate = os.open(self.home/'ledger.lock', os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW, 0o600)
-        with self.serialized():
-            self._initialize(execution, excluded)
+        try:
+            with self.serialized():
+                self._initialize(execution, excluded)
+        except BaseException:
+            if hasattr(self, 'db'):
+                self.db.close()
+            os.close(self._gate)
+            raise
 
     def _initialize(self, execution, excluded):
         self.db = sqlite3.connect(self.home/'ledger.sqlite3')
@@ -144,6 +147,21 @@ class AllocationLedger:
             'anchors': {p: list(signature(Path(p).stat())[:2]) for p in self.roots},
             'excluded': self.excluded, 'volatile_roots': list(map(str,self.volatile_roots))}, sort_keys=True)
         found = self.get('config')
+        policy = self.get('allocation-birth-policy')
+        expected_policy = identity_policy()
+        if found is not None:
+            if policy is None:
+                # Old Linux stat assigned every root the same missing birth.
+                # Check only the bounded root roster by its primary key; never
+                # rescan population-sized historical files on ordinary retry.
+                roots = [self.db.execute('SELECT birth FROM files WHERE path=?', (path,)).fetchone()
+                         for path in self.roots]
+                if expected_policy == 'linux-native-handle-v1' or any(row == ('unknown',) for row in roots):
+                    raise OSError('legacy allocation birth identity is ambiguous; retained ledger requires owner reconciliation')
+            elif policy != expected_policy:
+                raise OSError('allocation birth identity policy changed; retain original ledger')
+        if policy is None:
+            self.put('allocation-birth-policy', expected_policy)
         self.new_execution = found is None
         if found is not None and found != config:
             raise OSError('allocation baseline execution/root identity drift')
@@ -325,7 +343,7 @@ class AllocationLedger:
     def _record(self, path, domain, *, baseline=False, mutable=False, info=None):
         if info is None:
             try:
-                info = path.lstat()
+                info = allocation_lstat(path)
             except FileNotFoundError:
                 return
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
@@ -505,7 +523,7 @@ class AllocationLedger:
             raise OSError('baseline publication outside volatile outputs')
         if len(self._startup_outputs) >= 2:
             raise OSError('baseline publication metadata batch exceeded')
-        self._startup_outputs.append((path, path.lstat()))
+        self._startup_outputs.append((path, allocation_lstat(path)))
 
     @ledger_serialized
     def charge_startup_outputs(self):
@@ -640,7 +658,7 @@ class AllocationLedger:
             raise OSError('unmediated tree watch inside incremental capture')
         if members is not None:
             members.require_effect(path)
-        info = path.lstat() if path.exists() else None
+        info = allocation_lstat(path) if path.exists() else None
         self._queue(('watch', path, domain, info, tree))
 
     @ledger_serialized
@@ -668,7 +686,7 @@ class AllocationLedger:
             budget()
             member = stack.pop()
             try:
-                info = member.lstat()
+                info = allocation_lstat(member)
             except FileNotFoundError:
                 continue
             self._queue(('record', member, domain, info, False))
@@ -787,7 +805,7 @@ class AllocationLedger:
             config=json.loads(self.get('config'))
             for root,anchor in config['anchors'].items():
                 budget('roots')
-                info=self.safe(root).stat()
+                info=allocation_lstat(self.safe(root))
                 if [info.st_dev,info.st_ino] != anchor:
                     raise OSError('allocation ownership root replaced')
                 self._record(Path(root),self.roots[root],info=info)
@@ -1354,7 +1372,7 @@ class AllocationLedger:
             path=stack.pop()
             if path in seen: continue
             seen.add(path)
-            try: info=path.lstat()
+            try: info=allocation_lstat(path)
             except FileNotFoundError: continue
             self._record(path,self.domain(path),info=info)
             chain.update(json.dumps([str(path),info.st_dev,info.st_ino,birth(info),allocation(info)],

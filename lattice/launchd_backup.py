@@ -26,6 +26,7 @@ import uuid
 
 from .canonical import canonical_bytes, strict_json_loads
 from .durability import sync_file, sync_directory
+from .file_birth import lstat as allocation_lstat
 
 ROUTE = 'launchd-foreground-v1'
 CONTRACT = 'LatticeLaunchdDispatch/1.0'
@@ -76,7 +77,7 @@ def endpoint_allocations(address):
         raise OSError('unexpected ownership endpoint member')
     rows = []
     for path, mode in ((address.parent, stat.S_IFDIR), (address, stat.S_IFSOCK)):
-        info = path.lstat()
+        info = allocation_lstat(path)
         if stat.S_IFMT(info.st_mode) != mode:
             raise OSError('ownership endpoint type differs')
         rows.append(dict(path=str(path), physical=[info.st_dev, info.st_ino, mode],

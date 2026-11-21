@@ -14,13 +14,14 @@ from types import SimpleNamespace
 
 from .allocation_coverage import CoverageChanged, Registration, WriterCoverage, family
 from .allocation_inventory import Inventory, PAGE, digest, encoded
+from .file_birth import lstat as allocation_lstat
 
 
 def _snapshot(paths):
     rows=[]
     for path in paths:
         try:
-            info=path.lstat()
+            info=allocation_lstat(path)
         except FileNotFoundError:
             continue
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
@@ -233,7 +234,7 @@ class Entry:
                         if path==str(self.control) or Path(path).is_relative_to(self.home):
                             continue
                         try:
-                            info=Path(path).lstat()
+                            info=allocation_lstat(Path(path))
                         except FileNotFoundError:
                             self.dirty=tuple((*self.dirty,Path(path)))
                             continue
@@ -362,7 +363,7 @@ class Entry:
         for (name,) in rows:
             self.check()
             try:
-                info=Path(name).lstat()
+                info=allocation_lstat(Path(name))
             except FileNotFoundError:
                 ledger.db.execute('INSERT OR IGNORE INTO inventory_absent VALUES(?)',(name,))
             else:
@@ -410,7 +411,7 @@ class Entry:
                 if (target.is_relative_to(self.coverage.home) or any(target.is_relative_to(p) for p in self.current_scopes)
                         or not (target.is_relative_to(self.repository) or target.is_relative_to(self.control))):
                     continue
-                self.check(); info=target.lstat()
+                self.check(); info=allocation_lstat(target)
                 from .backup_allocation import birth
                 if ((info.st_dev,info.st_ino,birth(info))!=(dev,ino,born)
                         or stat.S_ISREG(info.st_mode) and allocation(info)!=base):

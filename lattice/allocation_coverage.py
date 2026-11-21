@@ -15,6 +15,7 @@ import time
 import uuid
 
 from .durability import sync_directory
+from .file_birth import birth, lstat as allocation_lstat
 
 
 SCHEMA = 1
@@ -55,16 +56,16 @@ def _path(value):
 
 
 def _anchor(path):
-    info = path.lstat()
+    info = allocation_lstat(path)
     if not stat.S_ISDIR(info.st_mode):
         raise OSError('coverage root must be an existing directory')
     return [info.st_dev, info.st_ino]
 
 
 def _member(path):
-    info = path.lstat()
+    info = allocation_lstat(path)
     return (info.st_dev, info.st_ino,
-            str(getattr(info, 'st_birthtime_ns', getattr(info, 'st_birthtime', 'unknown'))))
+            birth(info))
 
 
 def family(home):
@@ -95,7 +96,7 @@ class WriterCoverage:
         for path in family(self.home):
             _path(path)
             try:
-                info = path.lstat()
+                info = allocation_lstat(path)
             except FileNotFoundError:
                 continue
             if not (stat.S_ISREG(info.st_mode) or

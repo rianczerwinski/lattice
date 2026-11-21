@@ -17,6 +17,7 @@ import time
 
 from .finalization_tail import Tail, read, completed, SLOT
 from .backup_allocation import allocation, birth
+from .file_birth import lstat as allocation_lstat, fstat as allocation_fstat
 from .durability import sync_file
 from .native_settlement import source, bounded_read, digest
 from .snapshot_index import SnapshotCancelled, SnapshotResourceRefusal
@@ -63,7 +64,7 @@ def cancellation_flag(home,attempt_id,body,*,write=None):
     expected=body['cancel_identity']
     fd=os.open(path,(os.O_RDWR if write is not None else os.O_RDONLY)|os.O_NOFOLLOW)
     try:
-        info=os.fstat(fd)
+        info=allocation_fstat(fd)
         if ([info.st_dev,info.st_ino,birth(info)]!=expected['identity']
                 or not stat.S_ISREG(info.st_mode) or info.st_size!=4096
                 or allocation(info)>expected['charge']):
@@ -175,7 +176,7 @@ class Retirement:
                 flag=self.attempt/'payload-retirement-cancel.bin'
                 if not flag.exists():
                     self.arena.atomic(flag,b'0'*4096,immutable=True)
-                info=flag.lstat()
+                info=allocation_lstat(flag)
                 self.arena.body['cancel_identity']=dict(identity=[info.st_dev,info.st_ino,birth(info)],charge=allocation(info))
                 self.arena.save()
             if resume and cancellation_flag(self.home,self.attempt_id,self.arena.body):
@@ -213,7 +214,7 @@ class Retirement:
         # remain governed by the frozen predecessor; no recursive history walk.
         arena.measure([self.catalog,Path(str(self.catalog)+'-journal'),Path(str(self.catalog)+'-wal'),Path(str(self.catalog)+'-shm')])
         for path in (self.home,self.attempt,Path(self.request['backend']['control'])):
-            info = path.lstat()
+            info = allocation_lstat(path)
             if not stat.S_ISDIR(info.st_mode) or path.resolve()!=path:
                 raise OSError('payload retirement control directory redirected')
             key = json.dumps([info.st_dev,info.st_ino,birth(info)],separators=(',',':'))

@@ -19,6 +19,7 @@ import stat
 import time
 
 from .backup_allocation import allocation, birth
+from .file_birth import lstat as allocation_lstat, fstat as allocation_fstat
 from .durability import sync_file, sync_directory
 from .native_settlement import canonical, digest, source
 from .snapshot_index import SnapshotResourceRefusal
@@ -283,7 +284,7 @@ class Tail:
                 continue
             seen.add(path)
             try:
-                info = path.lstat()
+                info = allocation_lstat(path)
             except FileNotFoundError:
                 continue
             if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
@@ -389,7 +390,7 @@ class Tail:
                 overlaps[key] = row[0] if row else 0
             arena = self.body['arena_identity']
             arena_row = db.execute('SELECT amount FROM growth WHERE dev=? AND ino=? AND birth=?',
-                (*arena,birth(os.fstat(self.fd)))).fetchone()
+                (*arena,birth(allocation_fstat(self.fd)))).fetchone()
             self.body.update(ledger_growth_binding=binding,ledger_growth_floor=total,
                 ledger_overlap=overlaps,ledger_arena_overlap=arena_row[0] if arena_row else 0,
                 ledger_identity=identity,
@@ -427,7 +428,7 @@ class Tail:
         # SQLite is closed; PERSIST retains its last journal for this stat walk.
         self.ledger_home=Path(ledger_home)
         self.measure([self.home,self.ledger_home])
-        info=self.home.parent.stat()
+        info=allocation_lstat(self.home.parent)
         key=json.dumps([info.st_dev,info.st_ino,birth(info)],separators=(',',':'))
         row=self.body['members'].setdefault(key,dict(amount=0,base=0,domain='control'))
         row['amount']=max(row['amount'],allocation(info))

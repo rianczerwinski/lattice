@@ -1,4 +1,6 @@
 """Small independently planted union oracles for nonzero bases and arena overlap."""
+from lattice.file_birth import fstat as allocation_fstat
+
 from contextlib import closing
 import json
 import os
@@ -34,7 +36,7 @@ def test_finalizer_union_preserves_nonzero_bases_and_arena_overlap(tmp_path,aren
         rows=[('control',99,0,'planted',4096),('control',99,1,'planted',2000),
               ('native-repository',99,9,'payload',8192)]
         if arena_delta:
-            rows.append(('control',*tail.body['arena_identity'],birth(os.fstat(tail.fd)),arena_delta))
+            rows.append(('control',*tail.body['arena_identity'],birth(allocation_fstat(tail.fd)),arena_delta))
         with closing(sqlite3.connect(path)) as db:
             db.executescript('CREATE TABLE state(k TEXT PRIMARY KEY,v TEXT); CREATE TABLE totals(domain TEXT PRIMARY KEY,base INTEGER,growth INTEGER); CREATE TABLE growth(domain TEXT,dev INTEGER,ino INTEGER,birth TEXT,amount INTEGER,PRIMARY KEY(dev,ino,birth));')
             db.executemany('INSERT INTO state VALUES(?,?)',[

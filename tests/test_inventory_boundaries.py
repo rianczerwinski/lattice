@@ -1,4 +1,6 @@
 """R29 regressions. OS closure evidence is substituted, never minted here."""
+from lattice.file_birth import lstat as allocation_lstat
+
 from contextlib import closing
 import hashlib
 import json
@@ -141,11 +143,11 @@ def install_pin(a):
             source=digest(canonical(document['allocation_accounting']['sources'])),coverage_epoch=wc._get('epoch'))
         inv=Inventory(wc,binding,overhead=lambda:None)
         n=inv.begin((a.repo,a.control),barrier_authority=lambda rows:True)
-        info=a.payload.stat();identity=(info.st_dev,info.st_ino,birth(info))
+        info=allocation_lstat(a.payload);identity=(info.st_dev,info.st_ino,birth(info))
         with closing(sqlite3.connect(a.ledger_home/'ledger.sqlite3')) as db:
             base=db.execute('SELECT base FROM files WHERE path=?',(str(a.payload),)).fetchone()[0]
         closed=a.control/'certified-history';closed.mkdir()
-        c=closed.stat()
+        c=allocation_lstat(closed)
         inv.page(n,[(a.payload,('control',*identity,base,'file','[]',0,0)),
             (closed,('control',c.st_dev,c.st_ino,birth(c),allocation(c),'directory','[]',0,0))],cursor='',key='original')
         inv.publish(n,complete=True)
