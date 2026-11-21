@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install a verified, rollback-capable Lattice runtime and launchd service."""
+"""Install a verified Lattice runtime with native publication and recovery."""
 
 from __future__ import annotations
 
@@ -54,6 +54,8 @@ SNAPSHOT_MAINTENANCE_LOCK = "snapshot-maintenance.lock"
 MAINTENANCE_RECORD = "maintenance.json"
 MAINTENANCE_RECORD_CONTRACT = "LatticeMaintenanceRecord/1.0"
 SERVICE_ONLY_MAINTENANCE_CONTRACT = "LatticeMaintenanceRecord/2.0"
+LINUX_DEPLOYMENT = None
+LINUX_DEPLOYMENT_PATH = None
 MAINTENANCE_WRITER_WAIT_SECONDS = 600
 # Admission (`upgrade_quiescence`) tolerates lock contention from a booting
 # service for a bounded time; active durable work is refused immediately.
@@ -86,6 +88,7 @@ class PublicationState:
     backup_loaded: bool
     publication_mode: str = 'paired'
     preserved_backup: dict | None = None
+    linux: dict | None = None
 
 
 def run(arguments: list[str], *, cwd: Path = SOURCE_ROOT, env: dict[str, str] | None = None, capture: bool = False, pass_fds: tuple[int, ...] = (), timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
@@ -1821,6 +1824,9 @@ def _job_loaded(label: str) -> bool:
 
 
 def capture_publication_state(*, publication_mode='paired') -> PublicationState:
+    if publication_mode == 'linux-service-only':
+        from ops.installer_linux import capture
+        return capture(sys.modules[__name__])
     from ops import installer_backup_preservation as preservation
     preservation.mode(publication_mode)
     saved = preservation.capture(sys.modules[__name__]) if publication_mode != 'paired' else None
@@ -1840,16 +1846,25 @@ def capture_publication_state(*, publication_mode='paired') -> PublicationState:
 
 
 def verify_preserved_backup(prior):
+    if prior.publication_mode == 'linux-service-only':
+        from ops.installer_linux import verify
+        return verify(sys.modules[__name__], prior)
     from ops.installer_backup_preservation import verify
     verify(sys.modules[__name__], prior)
 
 
 def recapture_publication_state(prior):
+    if prior.publication_mode == 'linux-service-only':
+        from ops.installer_linux import capture
+        return capture(sys.modules[__name__], previous=prior)
     return (capture_publication_state() if prior.publication_mode == 'paired'
             else capture_publication_state(publication_mode=prior.publication_mode))
 
 
 def stop_publication_jobs(prior):
+    if prior.publication_mode == 'linux-service-only':
+        from ops.installer_linux import stop
+        return stop(sys.modules[__name__], prior)
     verify_preserved_backup(prior)
     unload_job(SERVICE_LABEL)
     if prior.publication_mode == 'paired':
@@ -1892,6 +1907,9 @@ def unload_job(label: str) -> None:
 def restore_publication_state(state: PublicationState) -> None:
     """Restore every published selector and supervised job to its exact prior state."""
 
+    if state.publication_mode == 'linux-service-only':
+        from ops.installer_linux import restore
+        return restore(sys.modules[__name__], state)
     verify_preserved_backup(state)
     service_path = LAUNCH_AGENTS / f"{SERVICE_LABEL}.plist"
     backup_path = LAUNCH_AGENTS / f"{BACKUP_LABEL}.plist"
@@ -1935,7 +1953,7 @@ def _decode_file_state(value: dict | None) -> FileState | None:
 
 
 def encode_publication_state(state: PublicationState) -> dict:
-    return {
+    result = {
         "current_target": None if state.current_target is None else str(state.current_target),
         "previous_target": None if state.previous_target is None else str(state.previous_target),
         "shim": _encode_file_state(state.shim),
@@ -1946,14 +1964,28 @@ def encode_publication_state(state: PublicationState) -> dict:
         "publication_mode": state.publication_mode,
         "preserved_backup": state.preserved_backup,
     }
+    if state.linux is not None:
+        result['linux'] = state.linux
+    return result
 
 
 def decode_publication_state(value: dict) -> PublicationState:
     from ops.installer_backup_preservation import mode
-    selected = mode(value.get('publication_mode', 'paired'))
+    selected = value.get('publication_mode', 'paired')
+    if selected == 'linux-service-only':
+        from ops.installer_linux import validate_state
+        validate_state(value.get('linux'))
+        if (value.get('preserved_backup') is not None or value.get('service_plist') is not None
+                or value.get('backup_plist') is not None or value.get('backup_loaded')
+                or value.get('current_target') is not None):
+            raise MaintenanceRecoveryRefused('Linux source predecessor cannot masquerade as a managed or launchd installation')
+    else:
+        mode(selected)
+        if value.get('linux') is not None:
+            raise MaintenanceRecoveryRefused('launchd publication cannot carry Linux controls')
     if selected == 'paired' and value.get('preserved_backup') is not None:
         raise MaintenanceRecoveryRefused('paired recovery cannot carry a preserved backup binding')
-    if selected != 'paired' and not value.get('preserved_backup'):
+    if selected == 'service-only-preserve-backup' and not value.get('preserved_backup'):
         raise MaintenanceRecoveryRefused('service-only recovery lacks its exact backup binding')
     return PublicationState(
         current_target=None if value["current_target"] is None else Path(value["current_target"]),
@@ -1965,6 +1997,7 @@ def decode_publication_state(value: dict) -> PublicationState:
         backup_loaded=bool(value["backup_loaded"]),
         publication_mode=selected,
         preserved_backup=value.get("preserved_backup"),
+        linux=value.get('linux'),
     )
 
 
@@ -2014,14 +2047,20 @@ def validate_maintenance_record(record):
     if not isinstance(record, dict):
         raise MaintenanceRecoveryRefused('unrecognized maintenance record')
     contract = record.get('contract_version')
-    if contract not in (MAINTENANCE_RECORD_CONTRACT, SERVICE_ONLY_MAINTENANCE_CONTRACT):
+    from ops import installer_linux as linux
+    if contract not in (MAINTENANCE_RECORD_CONTRACT, SERVICE_ONLY_MAINTENANCE_CONTRACT, linux.CONTRACT):
         raise MaintenanceRecoveryRefused('unrecognized maintenance contract; inspect retained recovery entrypoint')
     selected = record.get('publication_mode', 'paired')
     prior = decode_publication_state(record['prior'])
-    expected = 'paired' if contract == MAINTENANCE_RECORD_CONTRACT else 'service-only-preserve-backup'
+    expected = {MAINTENANCE_RECORD_CONTRACT: 'paired', SERVICE_ONLY_MAINTENANCE_CONTRACT: 'service-only-preserve-backup', linux.CONTRACT: linux.MODE}[contract]
     if selected != expected or prior.publication_mode != expected:
         raise MaintenanceRecoveryRefused('maintenance contract/publication mode differs from prior')
-    if expected != 'paired':
+    if expected == linux.MODE:
+        if record.get('recovery_entrypoint') != linux.recovery_entrypoint(sys.modules[__name__]):
+            raise MaintenanceRecoveryRefused('Linux recovery entrypoint changed; reconstruct retained source and configuration')
+        if record.get('linux_candidate_unit') is not None:
+            _decode_file_state(record['linux_candidate_unit'])
+    elif expected != 'paired':
         entry = record.get('recovery_entrypoint')
         validate_recovery_entrypoint(entry)
     elif record.get('recovery_entrypoint') is not None:
@@ -2047,9 +2086,10 @@ def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: P
     may have changed the database), launching (candidate jobs bootstrapped and
     may admit new work). Written before the action each phase names.
     """
+    from ops import installer_linux as linux
     record = {
         "contract_version": (MAINTENANCE_RECORD_CONTRACT if prior.publication_mode == 'paired'
-                             else SERVICE_ONLY_MAINTENANCE_CONTRACT),
+                             else linux.CONTRACT if prior.publication_mode == linux.MODE else SERVICE_ONLY_MAINTENANCE_CONTRACT),
         "pid": os.getpid(),
         "started_at": time.strftime("%Y%m%dT%H%M%S"),
         "phase": phase,
@@ -2062,9 +2102,10 @@ def write_maintenance_record(*, phase: str, prior: PublicationState, snapshot: P
     retained = read_maintenance_record()
     if prior.publication_mode != 'paired':
         record['recovery_entrypoint'] = (retained['recovery_entrypoint'] if retained is not None
+                                        else linux.recovery_entrypoint(sys.modules[__name__]) if prior.publication_mode == linux.MODE
                                         else service_only_recovery_entrypoint())
     if retained is not None and retained.get("target") == str(target) and retained.get("prior") == record["prior"]:
-        for key in ("admission", "migration_evidence", "preparation", "local_rollback", "local_rollback_adoption"):
+        for key in ("admission", "migration_evidence", "preparation", "local_rollback", "local_rollback_adoption", "linux_candidate_unit"):
             if key in retained:
                 record[key] = retained[key]
     from lattice.migration_permit import current_preparation_limits, preparation_deadline
@@ -2303,11 +2344,11 @@ def protected_rollback(*, prior: PublicationState, snapshot: Path | None, target
             if record and read_maintenance_record()['phase'] != 'restored':
                 write_maintenance_record(phase="restored", prior=prior, snapshot=snapshot, target=target, target_version=installed_runtime_version(target))
         restore_publication_state(prior)
-        if prior.current_target is not None and prior.service_loaded:
+        if (prior.current_target is not None or prior.linux is not None) and prior.service_loaded:
             if record:
                 finish_prior_publication(prior)
             else:
-                verify_live_service(prior.current_target.name, installed_runtime_version(prior.current_target))
+                verify_prior_service(prior)
         if record:
             clear_maintenance_record()
 
@@ -2402,14 +2443,14 @@ def _recover_maintenance(*, local_preparation_identity=None) -> bool:
             clear_maintenance_record()
             print("Interrupted publication released and healthy; keeping the candidate", flush=True)
             return True
-    if phase in ("stopped", "restored") and prior.service_loaded and prior.current_target is not None and recapture_publication_state(prior) == prior:
+    if phase in ("stopped", "restored") and prior.service_loaded and (prior.current_target is not None or prior.linux is not None) and prior_publication_matches(prior):
         # Loaded controls are not readiness. A held endpoint is the boundary
         # before local identity adoption and owned public release.
         try:
             if record.get('admission') is not None:
                 wait_publication_endpoint(prior.current_target, installed_runtime_version(prior.current_target))
             else:
-                verify_live_service(prior.current_target.name, installed_runtime_version(prior.current_target))
+                verify_prior_service(prior)
         except RuntimeError:
             pass
         else:
@@ -2465,8 +2506,8 @@ def release_unchanged_local_preparation(record, identity):
         # first, while retaining exclusion of candidate migration children.
         if record.get('admission') is not None:
             AdmissionHandover(installer_maintenance_client(), record).transition('release')
-        if prior.service_loaded and prior.current_target is not None:
-            verify_live_service(prior.current_target.name, installed_runtime_version(prior.current_target), timeout_seconds=60)
+        if prior.service_loaded and (prior.current_target is not None or prior.linux is not None):
+            verify_prior_service(prior, timeout_seconds=60)
         clear_maintenance_record()
     print('Failed local preparation released; unchanged prior database and publication retained', flush=True)
 
@@ -2506,7 +2547,9 @@ def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: Public
     # remains publication/recovery input after that dynamic scope is closed.
     publication_limits = current_preparation_limits()
     prior = prior or capture_publication_state()
-    duration = selected_provider_execution_seconds(prior.service_plist, provider_execution_seconds)
+    if prior.publication_mode == 'linux-service-only' and not record:
+        raise MaintenanceRecoveryRefused('Linux publication requires a retained native maintenance record before migration')
+    duration = publication_provider_seconds(prior, provider_execution_seconds)
     verify_preserved_backup(prior)
     started = False
     baseline_heads: dict | None = None
@@ -2530,7 +2573,10 @@ def publish_runtime(target: Path, *, snapshot: Path | None = None, prior: Public
             write_maintenance_record(phase="launching", prior=prior, snapshot=snapshot, target=target, target_version=version, extra={"post_migration_heads": baseline_heads}, preparation_limits=publication_limits)
         install_links(target)
         started = True
-        if prior.publication_mode == 'paired':
+        if prior.publication_mode == 'linux-service-only':
+            from ops.installer_linux import publish
+            publish(sys.modules[__name__], target, prior, duration)
+        elif prior.publication_mode == 'paired':
             install_launchd(target, provider_execution_seconds=duration)
         else:
             install_launchd(target, preserved=prior, provider_execution_seconds=duration)
@@ -2672,6 +2718,32 @@ def selected_provider_execution_seconds(service_plist: FileState | None, request
     if not isinstance(payload, dict) or not isinstance(payload.get('EnvironmentVariables', {}), dict):
         raise ValueError('prior service plist environment must be a dictionary')
     return provider_execution_seconds_argument(payload.get('EnvironmentVariables', {}).get('LATTICE_PROVIDER_EXECUTION_SECONDS', '900'))
+
+
+def publication_provider_seconds(prior, requested=None):
+    if prior.linux is not None:
+        return provider_execution_seconds_argument(requested if requested is not None else prior.linux['provider_execution_seconds'])
+    return selected_provider_execution_seconds(prior.service_plist, requested)
+
+
+def verify_prior_service(prior, **kwargs):
+    if prior.linux is not None:
+        from ops.installer_linux import ready
+        return ready(sys.modules[__name__], prior, **kwargs)
+    return verify_live_service(prior.current_target.name, installed_runtime_version(prior.current_target), **kwargs)
+
+
+def prior_publication_matches(prior):
+    if prior.linux is not None:
+        from ops.systemd_service import Refused
+        try:
+            return recapture_publication_state(prior) == prior
+        except Refused:
+            # A killed replacement can leave an owned pending reload. Native
+            # recovery below validates exact retained bytes before reconciling;
+            # this failed observation is not permission to signal an unknown unit.
+            return False
+    return recapture_publication_state(prior) == prior
 
 
 def plist_payload(label: str, *, backup: bool, runtime_id: str | None = None, target: Path | None = None, provider_execution_seconds: str = "900") -> dict:
@@ -3215,6 +3287,14 @@ def release_publication_admission(target, version):
 
 def finish_prior_publication(prior):
     """Reconcile local restore identity, release, then demand full readiness."""
+    if prior.linux is not None:
+        record = read_maintenance_record()
+        if record.get('admission') is not None:
+            raise MaintenanceRecoveryRefused('source predecessor has no supported managed admission adoption')
+        verify_prior_service(prior)
+        if recapture_publication_state(prior) != prior:
+            raise MaintenanceRecoveryRefused('prior Linux controls changed before recovery completion')
+        return
     target = prior.current_target
     version = installed_runtime_version(target)
     record = read_maintenance_record()
@@ -3252,7 +3332,10 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
     """
     from lattice.migration_permit import current_preparation_limits, preparation_deadline
     from ops.installer_backup_preservation import mode
-    mode(publication_mode)
+    if publication_mode != 'linux-service-only':
+        mode(publication_mode)
+    elif LINUX_DEPLOYMENT is None:
+        raise RuntimeError('Linux publication requires explicit deployment configuration')
     limits = current_preparation_limits()
     preflight_upgrade_schema(rollback_snapshot)
     from ops import installer_local_rollback as local
@@ -3260,7 +3343,7 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
     if publication_mode != 'paired':
         with closing(sqlite3.connect((DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
             schema = db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0]
-        if not restricted or schema != 17:
+        if not restricted or schema != 17 and publication_mode != 'linux-service-only':
             raise RuntimeError('service-only preservation requires the restricted same-schema 17 route')
     retained = read_maintenance_record()
     if retained is not None and retained.get('local_rollback'):
@@ -3365,9 +3448,9 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
     limits = current_preparation_limits()
     prior = (capture_publication_state() if publication_mode == 'paired'
              else capture_publication_state(publication_mode=publication_mode))
-    if publication_mode != 'paired' and (prior.current_target is None or prior.service_plist is None):
+    if publication_mode == 'service-only-preserve-backup' and (prior.current_target is None or prior.service_plist is None):
         raise RuntimeError('service-only delivery requires an existing recoverable service installation')
-    duration = selected_provider_execution_seconds(prior.service_plist, provider_execution_seconds)
+    duration = publication_provider_seconds(prior, provider_execution_seconds)
     retained = read_maintenance_record()
     if retained is not None and retained['phase'] == 'local-preparing':
         if retained['target'] != str(target) or retained['prior'] != encode_publication_state(prior):
@@ -3386,11 +3469,12 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
     try:
         local.status(i,home,'online-preparation',completed=[],remaining=['copy','migration','startup'])
         preflight_candidate_imports(target)
-        scheduled = prepare_scheduled_components(target,scheduled_sources)
         inputs.file(target/'runtime.json')
-        inputs.file(target/'scheduled-backup.json')
-        for name in scheduled['files']:
-            inputs.file(scheduled['home']/name)
+        if prior.linux is None:
+            scheduled = prepare_scheduled_components(target,scheduled_sources)
+            inputs.file(target/'scheduled-backup.json')
+            for name in scheduled['files']:
+                inputs.file(scheduled['home']/name)
         manifest=json.loads((target/'runtime.json').read_bytes())
         inputs.tree(Path(manifest['module_locations']['lattice']).resolve(strict=True).parent)
         if installed_tree_inventories(manifest['module_locations']) != manifest['source_trees']:
@@ -3401,11 +3485,15 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
             # Implementation evidence only: no claim that historical input is current.
             verify_candidate_backup(target,historical_snapshot)
             qualify_candidate_migration(target,historical_snapshot)
-        binding = dict(candidate=exact_sha256(target/'runtime.json'), scheduled=exact_sha256(target/'scheduled-backup.json'),
+        binding = dict(candidate=exact_sha256(target/'runtime.json'), scheduled=None if prior.linux is not None else exact_sha256(target/'scheduled-backup.json'),
             profile_additions=profile_additions, provider_execution_seconds=duration,
             publication_mode=prior.publication_mode, preserved_backup=prior.preserved_backup,
             limits=limits.identity(), source={str(path):exact_sha256(path) for path in
                 (Path(__file__),Path(local.__file__),Path(__file__).with_name('installer_local_adoption.py'),Path(__file__).with_name('installer_backup_preservation.py'),SOURCE_ROOT/'lattice/restricted_upgrade.py',SOURCE_ROOT/'lattice/store.py')})
+        if prior.linux is not None:
+            from ops.installer_linux import recovery_entrypoint
+            binding['linux'] = prior.linux
+            binding['source'].update(recovery_entrypoint(i)['installer_files'])
         binding_path=home/'binding.json'
         if binding_path.exists():
             if json.loads(binding_path.read_bytes()) != binding:
@@ -3656,10 +3744,17 @@ def main() -> None:
     parser.add_argument('--scheduled-storage', type=Path)
     parser.add_argument('--backup-operator-config', type=Path)
     parser.add_argument('--publication-mode', choices=('paired', 'service-only-preserve-backup'), default='paired')
+    parser.add_argument('--linux-deployment', type=Path, help='explicit Linux source/venv service adoption configuration; no backup schedule changes')
     parser.add_argument('--preparation-limits', type=Path, help='JSON object of bounded per-install preparation limits; omitted fields retain defaults')
     parser.add_argument('--provider-execution-seconds', type=provider_execution_seconds_argument,
                         help='finite positive provider duration; otherwise preserve the service plist setting, default 900s')
     args = parser.parse_args()
+    if args.linux_deployment is not None:
+        if args.publication_mode != 'paired' or any((args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config)):
+            parser.error('Linux service adoption cannot change backup publication settings')
+        from ops.installer_linux import configure
+        configure(sys.modules[__name__], args.linux_deployment)
+        args.publication_mode = 'linux-service-only'
     if args.recover and args.provider_execution_seconds is not None:
         parser.error('--provider-execution-seconds selects publication settings and cannot be used with --recover')
     from lattice.migration_permit import PreparationLimits
@@ -3669,7 +3764,7 @@ def main() -> None:
         parser.error(f'invalid --preparation-limits: {error}')
     if not args.recover:
         try:
-            scheduled_sources = selected_scheduled_sources(args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config)
+            scheduled_sources = None if args.linux_deployment else selected_scheduled_sources(args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config)
         except ValueError as error:
             parser.error(str(error))
     with maintenance_lock(), cancellation_scope():
