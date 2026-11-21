@@ -75,6 +75,10 @@ class InquiryGroupStore:
                 raise LatticeConflict('inquiry group changed before admission')
             event = self.store._event(conn, project_id=group['request']['project_id'],
                 event_type='inquiry-group.' + kind, subject_type='inquiry-group', subject_id=group_id, payload=payload)
+            if kind == 'action-result':
+                from .inquiry_failures import settle_failed_controls
+                settle_failed_controls(self.store, conn, subject_type='inquiry-group',
+                    subject_id=group_id, project_id=group['request']['project_id'])
             return receipt(conn, 'inquiry-group:' + group_id, key, request, {'event_id': event})
 
     def create(self, value: InquiryGroupCreate):

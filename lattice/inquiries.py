@@ -97,6 +97,10 @@ class InquiryStore:
                 raise LatticeConflict('unknown inquiry')
             event = self.store._event(conn, project_id=config[0], event_type='inquiry.' + kind,
                 subject_type='inquiry', subject_id=inquiry_id, payload=payload)
+            if kind == 'action-result':
+                from .inquiry_failures import settle_failed_controls
+                settle_failed_controls(self.store, conn, subject_type='inquiry',
+                    subject_id=inquiry_id, project_id=config[0])
             return receipt(conn, 'inquiry:' + inquiry_id, key, request, {'event_id': event})
 
     def create(self, value: InquiryCreate):
