@@ -140,9 +140,9 @@ def native(executable,args,output,**options):
 h.native_io.run=native
 first=h.restore_raw(work,p,target)
 assert oracle.compare(first,work/'inventory.json')['files']==11
-assert h.restore_raw(work,p,target)==first and restores==1
+assert h.restore_raw(work,p,target)==first and restores==1, 'completed native restore repeated'
 ack=work/('readback-'+h.hashlib.sha256(h.os.fsencode(target)).hexdigest()+'.json')
 ack.unlink()  # Synthetic lost acknowledgement; retained native result survives.
-assert h.restore_raw(work,p,target)==first and restores==1
+assert h.restore_raw(work,p,target)==first and restores==1, 'completed native restore repeated'
 assert ack.exists()
 """,source,work,tmp_path/'raw')
