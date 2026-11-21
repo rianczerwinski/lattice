@@ -1,6 +1,6 @@
 {
   "surface_schema_version": 2,
-  "surface_id": "surface:7db61f8d-57c1-42e6-8347-368a0ecae8db",
+  "surface_id": "surface:6c146850-5c7c-45cb-8e3d-111b48270f3f",
   "generated_object": {
     "contract_version": 1,
     "role": "canonical",
@@ -9,8 +9,8 @@
       "name": "surface",
       "version": 2
     },
-    "artifact_id": "artifact:7db61f8d-57c1-42e6-8347-368a0ecae8db",
-    "generated_at": "20261121T071558",
+    "artifact_id": "artifact:6c146850-5c7c-45cb-8e3d-111b48270f3f",
+    "generated_at": "20261121T072040",
     "producer": {
       "name": "surface-skill",
       "version": "2.1.0"
@@ -19,11 +19,11 @@
     "sources": [
       {
         "ref": "git:workframe",
-        "revision": "fa4b12e01c6daf8943c11fd252a9f9a2d80eca0f",
+        "revision": "30317a5f15bce872b584e0efe0ca28cf68313737",
         "sha256": null
       }
     ],
-    "parent_artifact_id": "artifact:5dd02086-a79b-44af-aca9-1bc16143b8ba"
+    "parent_artifact_id": "artifact:7db61f8d-57c1-42e6-8347-368a0ecae8db"
   },
   "workframe": {
     "name": "Lattice",
@@ -31,13 +31,13 @@
   },
   "operation": "reconcile",
   "generated": {
-    "at": "20261121T071558",
-    "source_revision": "fa4b12e01c6daf8943c11fd252a9f9a2d80eca0f",
+    "at": "20261121T072040",
+    "source_revision": "30317a5f15bce872b584e0efe0ca28cf68313737",
     "compiler": "surface-skill/2.1.0"
   },
   "source_census": {
     "method": "git-ls-tree",
-    "revision": "fa4b12e01c6daf8943c11fd252a9f9a2d80eca0f",
+    "revision": "30317a5f15bce872b584e0efe0ca28cf68313737",
     "excluded_paths": [
       "ONTOLOGY.md",
       "ROADMAP.md",
@@ -73,7 +73,7 @@
       {
         "path": "README.md",
         "mode": "100644",
-        "object_id": "132099b5b4d62aa75f6072f4956862a4d8dad181"
+        "object_id": "e9d4f5713c835780f021aeef1374070ae43b7746"
       },
       {
         "path": "assurance/README.md",
@@ -2508,7 +2508,7 @@
       {
         "path": "lattice/inquiries.py",
         "mode": "100644",
-        "object_id": "b04d42fad40156401802a6938bc471cb3f2b559d"
+        "object_id": "da17b12b4f7c9df8c7d33fb13ddc7e8133e026f9"
       },
       {
         "path": "lattice/inquiry_api.py",
@@ -2526,6 +2526,11 @@
         "object_id": "5cd8438dbc78f40d91ffc6692133824f219e5479"
       },
       {
+        "path": "lattice/inquiry_failures.py",
+        "mode": "100644",
+        "object_id": "cff65d124764c8c4caf6d96e2b0e2ce11eda5aba"
+      },
+      {
         "path": "lattice/inquiry_gateway.py",
         "mode": "100644",
         "object_id": "5fdc41ce7221b02d40644544319c75808812f8a5"
@@ -2538,7 +2543,7 @@
       {
         "path": "lattice/inquiry_groups.py",
         "mode": "100644",
-        "object_id": "be603878fb2b0b478d6cb5ac622fcfcebdd89dad"
+        "object_id": "865de8bead1624da1d62eea27739355fd63f4352"
       },
       {
         "path": "lattice/inquiry_limits.py",
@@ -3296,6 +3301,11 @@
         "object_id": "dd491e422b6684078fb362a0ed358b7259316e1e"
       },
       {
+        "path": "surface-history/20261121T071558.json",
+        "mode": "100644",
+        "object_id": "dd3c98a0dcecbc0e1bf4d9d9ae91835161677867"
+      },
+      {
         "path": "surface-history/README.md",
         "mode": "100644",
         "object_id": "c530e42e32d979b62062b44b6577a0ff3ac5c847"
@@ -3969,6 +3979,11 @@
         "path": "tests/test_inquiry_facts.py",
         "mode": "100644",
         "object_id": "86e5ac4a30b94876deaacdc2586a63d4a3498e95"
+      },
+      {
+        "path": "tests/test_inquiry_failure_ceiling.py",
+        "mode": "100644",
+        "object_id": "1f3609de978af7410910284ef56fda442bd7ff96"
       },
       {
         "path": "tests/test_inquiry_gateway.py",
@@ -5306,7 +5321,7 @@
         "object_id": "9204970b81d8ff7342c44dcd6f718408e275004f"
       }
     ],
-    "entries_sha256": "d6bc6beeaf04413c91944b30186f9411b13baa7b611ff208d58c2aea1eecbec5",
+    "entries_sha256": "5408591c0c9d4ac98d9e55f2a1e47152b280d5d72df447658081ac94ce819cc6",
     "mappings": [
       {
         "path": ".gitignore",
@@ -5356,7 +5371,7 @@
         "disposition": "unresolved",
         "item_ids": [],
         "node_ids": [],
-        "reason": "Changed/new committed input outside the bounded storage/goal semantic review; no implementation inference from churn."
+        "reason": "New or changed committed input outside the bounded Axial-withdrawal review; capability is not inferred from churn."
       },
       {
         "path": "assurance/README.md",
@@ -10407,6 +10422,13 @@
         "reason": "New or changed committed input outside the bounded Axial-withdrawal review; capability is not inferred from churn."
       },
       {
+        "path": "lattice/inquiry_failures.py",
+        "disposition": "unresolved",
+        "item_ids": [],
+        "node_ids": [],
+        "reason": "New or changed committed input outside the bounded Axial-withdrawal review; capability is not inferred from churn."
+      },
+      {
         "path": "lattice/inquiry_gateway.py",
         "disposition": "unresolved",
         "item_ids": [],
@@ -11629,6 +11651,13 @@
         "reason": "Exact immutable parent generation supplies reconciliation lineage, not an additional capability."
       },
       {
+        "path": "surface-history/20261121T071558.json",
+        "disposition": "decoration",
+        "item_ids": [],
+        "node_ids": [],
+        "reason": "Exact immutable parent generation supplies reconciliation lineage, not an additional capability."
+      },
+      {
         "path": "surface-history/README.md",
         "disposition": "decoration",
         "item_ids": [
@@ -12656,6 +12685,13 @@
       },
       {
         "path": "tests/test_inquiry_facts.py",
+        "disposition": "unresolved",
+        "item_ids": [],
+        "node_ids": [],
+        "reason": "New or changed committed input outside the bounded Axial-withdrawal review; capability is not inferred from churn."
+      },
+      {
+        "path": "tests/test_inquiry_failure_ceiling.py",
         "disposition": "unresolved",
         "item_ids": [],
         "node_ids": [],
@@ -15884,7 +15920,7 @@
       "mode_affinity": [
         "is"
       ],
-      "observation": "At committed revision fa4b12e01c6daf8943c11fd252a9f9a2d80eca0f, the native API has no Axial projection route; no installed-runtime withdrawal is inferred."
+      "observation": "At committed revision 30317a5f15bce872b584e0efe0ca28cf68313737, the native API has no Axial projection route; no installed-runtime withdrawal is inferred."
     },
     {
       "id": "source:d901a417-9f62-5b52-a058-5340afb10e84",
@@ -15894,7 +15930,7 @@
       "mode_affinity": [
         "is"
       ],
-      "observation": "At committed revision fa4b12e01c6daf8943c11fd252a9f9a2d80eca0f, the Axial projection method/constants are removed without a schema or history rewrite."
+      "observation": "At committed revision 30317a5f15bce872b584e0efe0ca28cf68313737, the Axial projection method/constants are removed without a schema or history rewrite."
     },
     {
       "id": "source:ffb3dea7-33e4-557f-a5d5-11a3e57aea47",
@@ -15909,7 +15945,7 @@
   ],
   "module_map": {
     "schema_version": 2,
-    "artifact_id": "carve:1b774d84-066a-4825-8be6-2c2b18960f5c",
+    "artifact_id": "carve:957300ff-11d7-4907-8649-a24a22eace85",
     "subject": "Lattice conversational lattice harness",
     "operation": "reconcile",
     "mode": "medium",
@@ -22843,7 +22879,7 @@
       }
     ],
     "lineage": {
-      "parent_artifact_id": "carve:56d74c1a-b200-463e-bfe6-64bc580c39f2",
+      "parent_artifact_id": "carve:1b774d84-066a-4825-8be6-2c2b18960f5c",
       "reconciliation_scope": "local",
       "decision": "Retain native capability ownership. A fresh external-projection subtree would add a wrapper around the remaining Slate seam and scatter workflow/capture ownership. Withdraw the Axial consumer at the integration boundary; unrelated semantic drift remains explicit in the source census.",
       "preserved_node_ids": [
@@ -24160,7 +24196,7 @@
           "mode": "is",
           "state": "partial",
           "summary": "Octopus exact-source import, declarative governed workflows, context modules and live concern-backed Slate slices execute at their retained evidence boundary; complete authenticated German native-role acceptance remains unproven.",
-          "detail": "\nHistorical or source-bounded capability at its cited evidence revision; this claim does not qualify the d0647a2f maintenance candidate or current installed recovery.",
+          "detail": "Historical or source-bounded capability at its cited evidence revision; this claim does not qualify the d0647a2f maintenance candidate or current installed recovery.",
           "source_ids": [
             "source:0123f24e-b8ff-544d-959a-444272f7d0ff",
             "source:2289413e-b3ba-52a0-9325-e7aa9fa452e8"
@@ -24758,7 +24794,7 @@
     }
   ],
   "lineage": {
-    "parent_surface_id": "surface:5dd02086-a79b-44af-aca9-1bc16143b8ba",
+    "parent_surface_id": "surface:7db61f8d-57c1-42e6-8347-368a0ecae8db",
     "preserved_claim_ids": [
       "claim:0b0a8b3b-ff50-4359-99d4-fba95def66be",
       "claim:0d9f006d-6eb3-5ac9-8f22-d726e84e6157",
@@ -24774,6 +24810,7 @@
       "claim:3bee4d2c-3273-4290-9556-b779242eee16",
       "claim:4e4a32b8-33f3-5ec5-8fab-0058882c47c4",
       "claim:5c2fbf3d-dbd9-5281-a305-11e8fe46dbae",
+      "claim:5f9b8e3a-8a9c-5681-970c-3e7427b748ee",
       "claim:63dab2fd-7087-554b-84bd-e87865bb54fb",
       "claim:64a12ab7-2772-41c1-8646-c35b4151e047",
       "claim:6ab626d7-629b-53cb-9355-40f56046cc00",
@@ -24782,6 +24819,7 @@
       "claim:82a6fee2-1039-4d7f-b67a-5977149e4323",
       "claim:9215f823-fc48-5b8c-a298-9985bd1d58fd",
       "claim:92c05c36-dd41-546f-b638-d514e964fa35",
+      "claim:943ec602-760c-5aa2-8980-e666f1dfa504",
       "claim:981fb989-ec3c-5d81-a911-4a83b1ce822c",
       "claim:a2a888dd-2153-5fd8-8758-7657a25c314d",
       "claim:aa9af209-ff83-57cb-ba54-7a5197e2aad9",
@@ -24796,10 +24834,7 @@
       "claim:d5bb0427-2ab8-5939-8aba-59ff22f5a082",
       "claim:ff215dc6-d94e-5eef-a0d6-69b049b7a328"
     ],
-    "added_claim_ids": [
-      "claim:5f9b8e3a-8a9c-5681-970c-3e7427b748ee",
-      "claim:943ec602-760c-5aa2-8980-e666f1dfa504"
-    ],
+    "added_claim_ids": [],
     "retired_claim_ids": [],
     "preserved_source_ids": [
       "source:0021accc-dc24-45ab-af24-45a75eca6650",
@@ -24854,6 +24889,7 @@
       "source:d25b66d0-3b0b-56f8-91c2-9a620208c459",
       "source:d4194b06-d6d4-5800-a97b-01da13e35582",
       "source:d8ccdbad-93a7-58ca-90ef-9064091f3a7c",
+      "source:d901a417-9f62-5b52-a058-5340afb10e84",
       "source:d9045688-5fa2-514f-8e4b-52d24a945d56",
       "source:db815929-5415-5015-80c1-4359c2658c8d",
       "source:dd72345a-4465-593a-ae3f-205240d6f080",
@@ -24869,14 +24905,12 @@
       "source:f333a39f-3890-565c-82cb-93805cfab6c6",
       "source:f4113124-4d83-5994-a16b-35176a1f44ad",
       "source:f4c9e041-d13e-5441-9cce-78394752b7c4",
-      "source:fe486c6a-ebde-53a5-a596-41ae28c5aaf0"
-    ],
-    "added_source_ids": [
-      "source:d901a417-9f62-5b52-a058-5340afb10e84",
       "source:fdd64c3e-471e-5c63-9d92-50d026523111",
+      "source:fe486c6a-ebde-53a5-a596-41ae28c5aaf0",
       "source:fe6a0143-1204-5467-9182-4f6a4579d2f9",
       "source:ffb3dea7-33e4-557f-a5d5-11a3e57aea47"
     ],
+    "added_source_ids": [],
     "retired_source_ids": []
   },
   "surface_residuals": {
@@ -25323,6 +25357,11 @@
       },
       {
         "path": "lattice/inquiry_contracts.py",
+        "reason": "New or changed committed input outside the bounded Axial-withdrawal review; capability is not inferred from churn.",
+        "next_evidence": "Inspect this exact committed entry and its owning capability before advancing its historical claim."
+      },
+      {
+        "path": "lattice/inquiry_failures.py",
         "reason": "New or changed committed input outside the bounded Axial-withdrawal review; capability is not inferred from churn.",
         "next_evidence": "Inspect this exact committed entry and its owning capability before advancing its historical claim."
       },
@@ -26468,6 +26507,11 @@
       },
       {
         "path": "tests/test_inquiry_facts.py",
+        "reason": "New or changed committed input outside the bounded Axial-withdrawal review; capability is not inferred from churn.",
+        "next_evidence": "Inspect this exact committed entry and its owning capability before advancing its historical claim."
+      },
+      {
+        "path": "tests/test_inquiry_failure_ceiling.py",
         "reason": "New or changed committed input outside the bounded Axial-withdrawal review; capability is not inferred from churn.",
         "next_evidence": "Inspect this exact committed entry and its owning capability before advancing its historical claim."
       },

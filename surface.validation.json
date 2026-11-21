@@ -7,16 +7,16 @@
       "name": "surface-validation",
       "version": 2
     },
-    "artifact_id": "artifact:08c9806c-a026-4257-976f-0985a6087c0c",
-    "generated_at": "20261120T231720",
+    "artifact_id": "artifact:4ee36fb5-f21a-4979-ac8c-ce9d28c5dced",
+    "generated_at": "20261120T232104",
     "producer": {
       "name": "surface-validator",
       "version": "2.1.0"
     },
-    "subject": "artifact:7db61f8d-57c1-42e6-8347-368a0ecae8db",
+    "subject": "artifact:6c146850-5c7c-45cb-8e3d-111b48270f3f",
     "binding": {
-      "artifact_id": "artifact:7db61f8d-57c1-42e6-8347-368a0ecae8db",
-      "sha256": "1695694359a1f5921a04216d662df62de5e12aa48f93e9b0eace5fa8bbc8fd3a"
+      "artifact_id": "artifact:6c146850-5c7c-45cb-8e3d-111b48270f3f",
+      "sha256": "df848ff889fa34b743b29d09f6c0ddb03d37764ac9c6cc58225628099e9fcb28"
     },
     "validator": {
       "name": "surface-validator",
@@ -27,14 +27,14 @@
   "receipt_schema_version": 2,
   "validator_version": "2.1.0",
   "surface_schema_version": 2,
-  "surface_id": "surface:7db61f8d-57c1-42e6-8347-368a0ecae8db",
+  "surface_id": "surface:6c146850-5c7c-45cb-8e3d-111b48270f3f",
   "artifact_path": "/Users/rian/AXISVI/axis/chariots/lattice/SURFACE.json",
-  "artifact_sha256": "1695694359a1f5921a04216d662df62de5e12aa48f93e9b0eace5fa8bbc8fd3a",
-  "source_revision": "fa4b12e01c6daf8943c11fd252a9f9a2d80eca0f",
+  "artifact_sha256": "df848ff889fa34b743b29d09f6c0ddb03d37764ac9c6cc58225628099e9fcb28",
+  "source_revision": "30317a5f15bce872b584e0efe0ca28cf68313737",
   "external_census_matched": true,
   "evidence_census_accounted": true,
   "valid": true,
-  "parent_surface_id": "surface:5dd02086-a79b-44af-aca9-1bc16143b8ba",
-  "parent_artifact_path": "/Users/rian/AXISVI/axis/chariots/lattice/surface-history/20261112T110255.json",
-  "parent_artifact_sha256": "ab37e6e84eddad3ffd4e95ff39f70fde96aebb66d7983fa8521db8baf48dbdbc"
+  "parent_surface_id": "surface:7db61f8d-57c1-42e6-8347-368a0ecae8db",
+  "parent_artifact_path": "/Users/rian/AXISVI/axis/chariots/lattice/surface-history/20261121T071558.json",
+  "parent_artifact_sha256": "1695694359a1f5921a04216d662df62de5e12aa48f93e9b0eace5fa8bbc8fd3a"
 }

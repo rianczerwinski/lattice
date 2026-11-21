@@ -1,8 +1,8 @@
 # Lattice — Roadmap
 
-surface-id: surface:7db61f8d-57c1-42e6-8347-368a0ecae8db · source-revision: fa4b12e01c6daf8943c11fd252a9f9a2d80eca0f · generated: 20261121T071558
-view-artifact: artifact:7c01305f-fe38-5afa-810e-8c5f4d6c271c · role: derived-view · parent-artifact: artifact:7db61f8d-57c1-42e6-8347-368a0ecae8db
-source-surface: SURFACE.json · parent-sha256: 1695694359a1f5921a04216d662df62de5e12aa48f93e9b0eace5fa8bbc8fd3a · renderer: surface-renderer/2.1.0
+surface-id: surface:6c146850-5c7c-45cb-8e3d-111b48270f3f · source-revision: 30317a5f15bce872b584e0efe0ca28cf68313737 · generated: 20261121T072040
+view-artifact: artifact:20312633-ea0d-5ada-919e-530c37d1443a · role: derived-view · parent-artifact: artifact:6c146850-5c7c-45cb-8e3d-111b48270f3f
+source-surface: SURFACE.json · parent-sha256: df848ff889fa34b743b29d09f6c0ddb03d37764ac9c6cc58225628099e9fcb28 · renderer: surface-renderer/2.1.0
 
 stages: 6 · claims per stage: 12, 2, 1, 2, 2, 1
 
