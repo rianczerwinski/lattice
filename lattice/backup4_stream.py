@@ -12,16 +12,18 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import tempfile
 
+from . import diagnostics
 from .backup4_catalogue import _exact, _get, open_catalogue
-from .snapshot_index import check_resources
+from .snapshot_index import DEFAULT_LIMITS, SnapshotResourceRefusal, check_resources, checked_path
 
 BLOCK_BYTES = 1024**2
 PUBLICATION_BYTES = 1024**2
 
 
 class _MemberBytes:
-    """Bound compressed consumption before trusting gzip's logical identity."""
+    """Read bounded blocks and prove the original member count and digest."""
     def __init__(self, stream, expected):
         self.stream, self.expected = stream, expected
         self.bytes = 0
@@ -29,7 +31,7 @@ class _MemberBytes:
 
     def read(self, size):
         if type(size) is not int or size < 0:
-            raise OSError('unbounded compressed-member read')
+            raise OSError('unbounded archive member read')
         # Include one excess byte to distinguish exact EOF from an overflow.
         size = min(size, BLOCK_BYTES, self.expected['byte_count'] - self.bytes + 1)
         raw = self.stream.read(size)
@@ -37,14 +39,14 @@ class _MemberBytes:
             raise OSError('binary member reader exceeded requested bound')
         self.bytes += len(raw)
         if self.bytes > self.expected['byte_count']:
-            raise OSError('compressed member exceeds original catalogue size')
+            raise OSError('archive member exceeds original catalogue size')
         self.digest.update(raw)
         check_resources()
         return raw
 
     def complete(self):
         if self.read(1) or self.bytes != self.expected['byte_count'] or self.digest.hexdigest() != self.expected['sha256']:
-            raise OSError('compressed member differs from original catalogue')
+            raise OSError('archive member differs from original catalogue')
 
 
 def decode_database(descriptor, open_member, destination, *, admission, catalogue_path=None):
@@ -111,3 +113,83 @@ def decode_database(descriptor, open_member, destination, *, admission, catalogu
             return {'proof_scope': 'database-image-only', 'path': str(destination),
                     'byte_count': size, 'sha256': digest.hexdigest(), 'compressed': compressed,
                     'planned_peak_bytes': logical['byte_count'] + PUBLICATION_BYTES}
+
+
+def _journal_references(run, prefix, members, limits):
+    """Keep native control references inside the exact staged population."""
+    def member(name, *, document=False):
+        checked_path(name, limits)
+        size = members.get(prefix + name)
+        if size is None:
+            raise OSError('journal control refers to a missing declared member')
+        if document and size > limits.document_bytes:
+            raise SnapshotResourceRefusal('journal control exceeds document limit')
+        return run / name
+
+    start = diagnostics._read_json_object(member('start.json', document=True), limits=limits)
+    for key, default in (('stdout', 'stdout.log'), ('stderr', 'stderr.log'), ('progress', 'progress.jsonl')):
+        member(str(start.get(key, default)))
+    if prefix + 'checkpoint.json' in members:
+        checkpoint = diagnostics._read_json_object(member('checkpoint.json', document=True), limits=limits)
+        request = diagnostics._read_json_object(member(checkpoint.get('request'), document=True), limits=limits)
+        for key in ('prompt', 'provider_prompt', 'system_prompt'):
+            if key == 'prompt' or request.get(key) is not None:
+                member(request.get(key), document=True)
+
+
+def assess_journal(catalogue, journal, open_member, workspace, *, admission, journal_census,
+                   ancestry_checked=False, max_bytes, max_files, limits=DEFAULT_LIMITS):
+    """Assess one declared journal using ordinary Lattice journal semantics.
+
+    The caller keeps a verified `open_catalogue` connection and binds the exact
+    archive and whole namespace. Its journal_census comes from the same pinned
+    recovered SQL as diagnostics; ancestry_checked selects only independently
+    qualified historical membership. This result covers one journal. The
+    caller commits accepted results and checks the complete journal roster.
+    """
+    checked_path(journal, limits)
+    if '/' in journal:
+        raise ValueError('one journal identity required')
+    if type(max_bytes) is not int or max_bytes < 0 or type(max_files) is not int or not 1 <= max_files <= 4096:
+        raise ValueError('finite per-journal byte and file caps required')
+    workspace = _exact(workspace)
+    original = Path(_get(catalogue, 'intent')['binding']['source'])
+    if workspace.is_relative_to(original):
+        raise ValueError('journal workspace intersects the original source')
+    prefix = 'model-runs/' + journal + '/'
+    end = prefix[:-1] + '0'
+    query = 'SELECT path,byte_count,sha256 FROM entry WHERE path>=? AND path<? ORDER BY path'
+    rows = catalogue.execute(query + ' LIMIT ?', (prefix, end, max_files + 1)).fetchall()
+    total = sum(size for _, size, _ in rows)
+    if not rows:
+        raise OSError('journal has no declared members')
+    if len(rows) > max_files or total > max_bytes:
+        raise SnapshotResourceRefusal('journal exceeds declared file or byte cap')
+    # Budget block rounding for each file plus each possible path prefix on
+    # the staging volume. Content writes have the separate exact logical cap.
+    unit = os.statvfs(workspace).f_frsize
+    overhead = unit * (2 + sum(name.count('/') for name, _, _ in rows))
+    with admission(workspace, total + overhead + PUBLICATION_BYTES):
+        with tempfile.TemporaryDirectory(dir=workspace, prefix='journal-') as work:
+            run = Path(work) / journal
+            run.mkdir(mode=0o700)
+            for name, size, sha in rows:
+                local = run / checked_path(name[len(prefix):], limits)
+                local.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd = os.open(local, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'wb') as output, open_member(name) as raw:
+                    member = _MemberBytes(raw, {'byte_count': size, 'sha256': sha})
+                    while block := member.read(BLOCK_BYTES):
+                        output.write(block)
+                    member.complete()
+            historical = journal_census if ancestry_checked else None
+            is_historical = historical is not None and historical.execute(
+                'SELECT 1 FROM diagnostic_journals WHERE id=?', (journal,)
+            ).fetchone() is not None
+            if not is_historical:
+                _journal_references(run, prefix, {name: size for name, size, _ in rows}, limits)
+            result = diagnostics._assess_one_model_run(
+                run, limits=limits, historical_journals=historical, admitted_journals=journal_census,
+            )
+    return {'proof_scope': 'journal-only', 'journal': journal, 'file_count': len(rows),
+            'byte_count': total, 'journal_state': result}

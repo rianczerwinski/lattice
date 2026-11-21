@@ -1,15 +1,21 @@
 """Real gzip streams and late process refusal; no production archive access."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import gzip
 import hashlib
 import io
+import json
 import os
+import sqlite3
 
 import pytest
 
-from lattice.backup4_catalogue import build_catalogue, seal_catalogue
-from lattice.backup4_stream import decode_database
+from lattice import diagnostics
+from lattice.backup4_catalogue import build_catalogue, open_catalogue, seal_catalogue
+from lattice.backup4_stream import assess_journal, decode_database
 from lattice.canonical import canonical_bytes
+from lattice.execution import checkpoint
+from lattice.execution.journal import finish_run_journal
+from test_unadmitted_journal_preservation import fail_before_checkpoint, initialize
 
 
 @contextmanager
@@ -17,16 +23,18 @@ def admitted(*_):
     yield
 
 
-def archive(tmp_path, *, decoded=b'bounded recovered SQL image' * 100, raw=None, logical=None):
+def archive(tmp_path, *, decoded=b'bounded recovered SQL image' * 100, raw=None, logical=None, members=None):
     if raw is None:
         raw = gzip.compress(decoded, mtime=0)
     source = tmp_path / 'backups' / '20261028T031224-abcd'
     source.mkdir(parents=True)
     item = {'path': 'lattice.sqlite3.gz', 'mode': 0o600, 'byte_count': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
-    inventory = canonical_bytes(item) + b'\n'
+    items = [item] + [{'path': name, 'mode': 0o600, 'byte_count': len(value),
+                       'sha256': hashlib.sha256(value).hexdigest()} for name, value in (members or {}).items()]
+    inventory = b''.join(canonical_bytes(row) + b'\n' for row in items)
     (source / 'inventory.jsonl').write_bytes(inventory)
     manifest = {'contract_version': 'LatticeBackup/4.0',
-                'inventory': {'path': 'inventory.jsonl', 'encoding': 'canonical-jsonl-v1', 'sha256': hashlib.sha256(inventory).hexdigest(), 'byte_count': len(inventory), 'item_count': 1},
+                'inventory': {'path': 'inventory.jsonl', 'encoding': 'canonical-jsonl-v1', 'sha256': hashlib.sha256(inventory).hexdigest(), 'byte_count': len(inventory), 'item_count': len(items)},
                 'database': {'path': 'lattice.sqlite3.gz', 'encoding': 'gzip', 'sha256': hashlib.sha256(decoded).hexdigest(), 'byte_count': len(decoded), **(logical or {})}}
     header = canonical_bytes(manifest)
     (source / 'snapshot.json').write_bytes(header)
@@ -112,3 +120,87 @@ def test_existing_output_is_not_overwritten_or_reclassified(tmp_path):
     with pytest.raises(FileExistsError):
         decode_database(descriptor, opener(raw), destination, admission=admitted)
     assert destination.read_bytes() == b'owned earlier result'
+
+
+@pytest.mark.parametrize('fault', [None, 'admitted', 'outside-reference', 'late-exit', 'cap'])
+def test_source_free_journal_preserves_native_admission_and_reader_closure(lattice_env, tmp_path, monkeypatch, fault):
+    env = lattice_env
+    attempt, run = fail_before_checkpoint(env, monkeypatch)
+    if fault == 'admitted':
+        env['store'].record_event(project_id=env['project']['project_id'], event_type='attempt.journal',
+                                  subject_type='attempt', subject_id=attempt['attempt_id'],
+                                  payload={'path': str(run.root), 'journal_id': run.root.name})
+    prefix = f'model-runs/{run.root.name}/'
+    members = {prefix + p.name: p.read_bytes() for p in run.root.iterdir()}
+    if fault == 'outside-reference':
+        name = prefix + 'start.json'
+        value = json.loads(members[name])
+        value['stdout'] = '../outside.log'
+        members[name] = canonical_bytes(value)
+    descriptor, _, _ = archive(tmp_path, members=members)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    read = []
+
+    @contextmanager
+    def member(name):
+        read.append(name)
+        yield io.BytesIO(members[name])
+        if fault == 'late-exit':
+            raise OSError('native journal member failed at exit')
+
+    with closing(sqlite3.connect(':memory:')) as census, env['store']._connect() as db:
+        db.execute('BEGIN')
+        diagnostics._admitted_journals(db, census)
+        run.root.rename(tmp_path / 'original-hidden')
+        with open_catalogue(descriptor) as catalogue:
+            kwargs = dict(admission=admitted, journal_census=census, max_files=32,
+                          max_bytes=0 if fault == 'cap' else 1024**2)
+            if fault is None:
+                result = assess_journal(catalogue, run.root.name, member, workspace, **kwargs)
+                assert result == {'proof_scope': 'journal-only', 'journal': run.root.name,
+                                  'file_count': len(members), 'byte_count': sum(map(len, members.values())),
+                                  'journal_state': 'initializer'}
+                assert sorted(read) == sorted(members)
+            else:
+                reason = {'admitted': 'checkpoint pair is incomplete', 'outside-reference': 'inventory path is invalid',
+                          'late-exit': 'failed at exit', 'cap': 'byte cap'}[fault]
+                with pytest.raises(OSError, match=reason):
+                    assess_journal(catalogue, run.root.name, member, workspace, **kwargs)
+                if fault == 'cap':
+                    assert read == []
+    assert list(workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_source_free_terminal_journal_checks_the_native_continuation_binding(lattice_env, tmp_path, changed):
+    env = lattice_env
+    _, run = initialize(env)
+    checkpoint.bind_request(run, prompt='Retained input.', response_format='json-schema', resume_strategy='codex')
+    finish_run_journal(run, 'interrupted')
+    prefix = f'model-runs/{run.root.name}/'
+    members = {prefix + path.name: path.read_bytes() for path in run.root.iterdir()}
+    if changed:
+        name = prefix + 'continuation.json'
+        value = json.loads(members[name])
+        value['generated_object']['binding']['sha256'] = '0' * 64
+        members[name] = canonical_bytes(value)
+    descriptor, _, _ = archive(tmp_path, members=members)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    run.root.rename(tmp_path / 'original-hidden')
+
+    @contextmanager
+    def member(name):
+        yield io.BytesIO(members[name])
+
+    with closing(sqlite3.connect(':memory:')) as census, env['store']._connect() as db, open_catalogue(descriptor) as catalogue:
+        db.execute('BEGIN')
+        diagnostics._admitted_journals(db, census)
+        kwargs = dict(admission=admitted, journal_census=census, max_bytes=1024**2, max_files=32)
+        if changed:
+            with pytest.raises(OSError, match='continuation is not bound'):
+                assess_journal(catalogue, run.root.name, member, workspace, **kwargs)
+        else:
+            assert assess_journal(catalogue, run.root.name, member, workspace, **kwargs)['journal_state'] == 'terminal'
+    assert list(workspace.iterdir()) == []

@@ -178,6 +178,71 @@ def _unadmitted_initializer(run_root: Path, start: dict[str, Any], streams: tupl
     return all(path.name in allowed and path.is_file() and not path.is_symlink() for path in _run_directories(run_root))
 
 
+def _assess_one_model_run(run_root: Path, *, limits=DEFAULT_LIMITS,
+                          historical_journals=None, admitted_journals=None) -> str:
+    """Interpret one journal after the caller establishes its file membership."""
+    if historical_journals is not None and historical_journals.execute(
+        'SELECT 1 FROM diagnostic_journals WHERE id=?', (run_root.name,)
+    ).fetchone() is not None:
+        # Only declared membership whose admitted CAS ancestry was verified
+        # may retain an incomplete raw diagnostic tail.
+        return 'historical'
+    start = _read_json_object(run_root / "start.json", limits=limits)
+    if start.get("event") != "start" or start.get("invocation_id") != run_root.name:
+        raise OSError(f"model-run start record disagrees with its directory identity: {run_root}")
+    stdout = run_root / str(start.get("stdout", "stdout.log"))
+    stderr = run_root / str(start.get("stderr", "stderr.log"))
+    progress = run_root / str(start.get("progress", "progress.jsonl"))
+    if any(path.is_symlink() or not path.is_file() for path in (stdout, stderr, progress)):
+        raise OSError(f"model-run journal is missing a required raw stream: {run_root}")
+    with progress.open('rb') as lines:
+        line_number = 0
+        while line := lines.readline(limits.document_bytes + 1):
+            line_number += 1
+            if len(line) > limits.document_bytes:
+                raise SnapshotResourceRefusal('model-run progress row exceeds byte limit')
+            check_resources()
+            try:
+                event = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                raise OSError(f"model-run progress journal has invalid JSON at {progress}:{line_number}") from error
+            if not isinstance(event, dict) or event.get("channel") not in {"stdout", "stderr"} and not str(event.get("channel", "")).startswith("sidecar-"):
+                raise OSError(f"model-run progress journal has an invalid event at {progress}:{line_number}")
+    request = run_root / "request.json"
+    checkpoint_path = run_root / "checkpoint.json"
+    if request.exists() or checkpoint_path.exists():
+        if (request.is_file() and not request.is_symlink() and admitted_journals is not None
+            and admitted_journals.execute('SELECT 1 FROM admitted_journals WHERE id=?', (run_root.name,)).fetchone() is None
+            and _unadmitted_initializer(run_root, start, (stdout, stderr, progress), limits=limits)):
+            return 'initializer'
+        if request.is_symlink() or checkpoint_path.is_symlink() or not request.is_file() or not checkpoint_path.is_file():
+            raise OSError(f"model-run checkpoint pair is incomplete: {run_root}")
+        try:
+            # The loader preserves checkpoint identity checks; admit its
+            # input documents before it decodes them.
+            for name in ('request.json', 'checkpoint.json'):
+                read_bounded_document(run_root/name, limits)
+            checkpoint = load_checkpoint(run_root)
+        except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise OSError(f"model-run checkpoint binding failed: {run_root}") from error
+        observed = checkpoint.get("observed")
+        if not isinstance(observed, dict) or observed.get("stdout_bytes") != stdout.stat().st_size or observed.get("stderr_bytes") != stderr.stat().st_size:
+            raise OSError(f"model-run checkpoint stream counts disagree with raw journals: {run_root}")
+        continuation_path = run_root / "continuation.json"
+        continuation = _read_json_object(continuation_path, limits=limits)
+        binding = continuation.get("generated_object", {}).get("binding") if isinstance(continuation.get("generated_object"), dict) else None
+        checkpoint_bytes = (json.dumps(checkpoint, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if not isinstance(binding, dict) or binding.get("artifact_id") != checkpoint.get("generated_object", {}).get("artifact_id") or binding.get("sha256") != hashlib.sha256(checkpoint_bytes).hexdigest():
+            raise OSError(f"model-run continuation is not bound to the current checkpoint: {run_root}")
+    terminal_path = run_root / "terminal.json"
+    if terminal_path.exists():
+        terminal = _read_json_object(terminal_path, limits=limits)
+        if terminal.get("event") != "finish" or terminal.get("invocation_id") != run_root.name or terminal.get("stdout_bytes") != stdout.stat().st_size or terminal.get("stderr_bytes") != stderr.stat().st_size:
+            raise OSError(f"model-run terminal receipt disagrees with raw journals: {run_root}")
+        return 'terminal'
+    return 'ordinary'
+
+
 def _assess_model_runs(runs_root: Path, *, limits=DEFAULT_LIMITS, historical_journals: sqlite3.Connection | None = None,
                        admitted_journals: sqlite3.Connection | None = None) -> dict[str, int]:
     if not runs_root.exists():
@@ -197,69 +262,11 @@ def _assess_model_runs(runs_root: Path, *, limits=DEFAULT_LIMITS, historical_jou
             for relative, kind in index.walk(run_root):
                 if kind == 'file':
                     journal_bytes += (run_root/relative).stat().st_size
-        if historical_journals is not None and historical_journals.execute(
-            'SELECT 1 FROM diagnostic_journals WHERE id=?', (run_root.name,)
-        ).fetchone() is not None:
-            # Only declared membership whose admitted CAS ancestry was verified
-            # may retain an incomplete raw diagnostic tail.
-            historical_count += 1
-            run_count += 1
-            continue
-        start = _read_json_object(run_root / "start.json", limits=limits)
-        if start.get("event") != "start" or start.get("invocation_id") != run_root.name:
-            raise OSError(f"model-run start record disagrees with its directory identity: {run_root}")
-        stdout = run_root / str(start.get("stdout", "stdout.log"))
-        stderr = run_root / str(start.get("stderr", "stderr.log"))
-        progress = run_root / str(start.get("progress", "progress.jsonl"))
-        if any(path.is_symlink() or not path.is_file() for path in (stdout, stderr, progress)):
-            raise OSError(f"model-run journal is missing a required raw stream: {run_root}")
-        with progress.open('rb') as lines:
-            line_number = 0
-            while line := lines.readline(limits.document_bytes + 1):
-                line_number += 1
-                if len(line) > limits.document_bytes:
-                    raise SnapshotResourceRefusal('model-run progress row exceeds byte limit')
-                check_resources()
-                try:
-                    event = json.loads(line)
-                except (json.JSONDecodeError, UnicodeDecodeError) as error:
-                    raise OSError(f"model-run progress journal has invalid JSON at {progress}:{line_number}") from error
-                if not isinstance(event, dict) or event.get("channel") not in {"stdout", "stderr"} and not str(event.get("channel", "")).startswith("sidecar-"):
-                    raise OSError(f"model-run progress journal has an invalid event at {progress}:{line_number}")
-        request = run_root / "request.json"
-        checkpoint_path = run_root / "checkpoint.json"
-        if request.exists() or checkpoint_path.exists():
-            if (request.is_file() and not request.is_symlink() and admitted_journals is not None
-                and admitted_journals.execute('SELECT 1 FROM admitted_journals WHERE id=?', (run_root.name,)).fetchone() is None
-                and _unadmitted_initializer(run_root, start, (stdout, stderr, progress), limits=limits)):
-                initializer_count += 1
-                run_count += 1
-                continue
-            if request.is_symlink() or checkpoint_path.is_symlink() or not request.is_file() or not checkpoint_path.is_file():
-                raise OSError(f"model-run checkpoint pair is incomplete: {run_root}")
-            try:
-                # The loader preserves checkpoint identity checks; admit its
-                # input documents before it decodes them.
-                for name in ('request.json', 'checkpoint.json'):
-                    read_bounded_document(run_root/name, limits)
-                checkpoint = load_checkpoint(run_root)
-            except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-                raise OSError(f"model-run checkpoint binding failed: {run_root}") from error
-            observed = checkpoint.get("observed")
-            if not isinstance(observed, dict) or observed.get("stdout_bytes") != stdout.stat().st_size or observed.get("stderr_bytes") != stderr.stat().st_size:
-                raise OSError(f"model-run checkpoint stream counts disagree with raw journals: {run_root}")
-            continuation_path = run_root / "continuation.json"
-            continuation = _read_json_object(continuation_path, limits=limits)
-            binding = continuation.get("generated_object", {}).get("binding") if isinstance(continuation.get("generated_object"), dict) else None
-            checkpoint_bytes = (json.dumps(checkpoint, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-            if not isinstance(binding, dict) or binding.get("artifact_id") != checkpoint.get("generated_object", {}).get("artifact_id") or binding.get("sha256") != hashlib.sha256(checkpoint_bytes).hexdigest():
-                raise OSError(f"model-run continuation is not bound to the current checkpoint: {run_root}")
-        terminal_path = run_root / "terminal.json"
-        if terminal_path.exists():
-            terminal = _read_json_object(terminal_path, limits=limits)
-            if terminal.get("event") != "finish" or terminal.get("invocation_id") != run_root.name or terminal.get("stdout_bytes") != stdout.stat().st_size or terminal.get("stderr_bytes") != stderr.stat().st_size:
-                raise OSError(f"model-run terminal receipt disagrees with raw journals: {run_root}")
-            terminal_count += 1
+        result = _assess_one_model_run(run_root, limits=limits, historical_journals=historical_journals,
+                                       admitted_journals=admitted_journals)
+        historical_count += result == 'historical'
+        initializer_count += result == 'initializer'
+        terminal_count += result == 'terminal'
         run_count += 1
     return {"run_count": run_count, "terminal_count": terminal_count, "journal_bytes": journal_bytes, "historical_diagnostic_count": historical_count, "unadmitted_initializer_count": initializer_count}
 
