@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,12 +63,19 @@ def retained_and_local(monkeypatch):
     # barrier. The helper's real fallback logic is exercised with local fsync.
     monkeypatch.setattr(snapshot.shutil, 'rmtree', lambda *_a, **_k: None)
     monkeypatch.setattr(durability, 'sync_volume', lambda _p: False)
-    monkeypatch.setattr(durability.fcntl, 'fcntl', lambda *_a: 0)
+    # Intercepted command sentinel: never a native command on the host kernel.
+    monkeypatch.setattr(durability, 'fcntl', SimpleNamespace(F_FULLFSYNC=object(), fcntl=lambda *_a: 0))
+    monkeypatch.setattr(durability, 'os', SimpleNamespace(**vars(os)))
     monkeypatch.setattr(snapshot, '_try_clone_regular', lambda *_a: False)
 
 
-@pytest.mark.parametrize('version,volume,clone', [(1,False,False),(2,True,True),(3,False,True),(4,True,False)])
-def test_exact_restore_groups_barriers_before_publication(tmp_path, monkeypatch, version, volume, clone):
+@pytest.mark.parametrize('platform,version,volume,clone', [
+    ('darwin',1,False,False),('darwin',2,True,True),('darwin',3,False,True),('darwin',4,True,False),
+    ('linux',1,False,False),('linux',2,False,True),('linux',3,False,True),('linux',4,False,False),
+])
+def test_exact_restore_groups_barriers_before_publication(tmp_path, monkeypatch, platform, version, volume, clone):
+    host_platform = sys.platform
+    monkeypatch.setattr(durability, 'sys', SimpleNamespace(platform=platform))
     source, destination = tmp_path/'source', tmp_path/'restored'
     manifest, rows = fixture(source, version)
     original = census(source)
@@ -83,8 +92,16 @@ def test_exact_restore_groups_barriers_before_publication(tmp_path, monkeypatch,
             dst.write_bytes(src.read_bytes())
             return True
         monkeypatch.setattr(snapshot, '_try_clone_regular', clone_copy)
-    fullsync = []
-    monkeypatch.setattr(durability.fcntl, 'fcntl', lambda *_a: fullsync.append('fullsync'))
+    fullsync, flushed = [], []
+    def full_flush(descriptor, command):
+        assert command is durability.fcntl.F_FULLFSYNC
+        fullsync.append('fullsync')
+    monkeypatch.setattr(durability.fcntl, 'fcntl', full_flush)
+    def fsync(descriptor):
+        item = os.fstat(descriptor)
+        flushed.append((item.st_dev, item.st_ino))
+        os.fsync(descriptor)
+    monkeypatch.setattr(durability.os, 'fsync', fsync)
     checkpoint = durability.sync_checkpoint
     def barrier(root, files, directories):
         assert not destination.exists()
@@ -97,9 +114,12 @@ def test_exact_restore_groups_barriers_before_publication(tmp_path, monkeypatch,
             assert hashlib.sha256(path.read_bytes()).hexdigest() == copied[rel]['sha256']
             assert path.stat().st_mode & 0o777 == copied[rel]['mode']
             assert path.parent in directories
-        before = len(fullsync)
+        before, before_flush = len(fullsync), len(flushed)
         checkpoint(root, files, directories)
-        assert len(fullsync) - before == (0 if volume else 1)
+        assert len(fullsync) - before == (1 if platform == 'darwin' and not volume else 0)
+        if not volume:
+            required = {(p.stat().st_dev, p.stat().st_ino) for p in [*files, *directories]}
+            assert required <= set(flushed[before_flush:]), 'checkpoint omitted a file or directory fsync'
         groups.append(paths)
         covered.update(paths)
         events.append(('barrier', paths))
@@ -129,7 +149,9 @@ def test_exact_restore_groups_barriers_before_publication(tmp_path, monkeypatch,
     assert len(groups) == (len(copied) + 2) // 3
     # Compressed verification and decompression retain their own one-file
     # barriers (two total). Per-payload fullsync must not sneak back in.
-    assert len(fullsync) == (0 if volume else len(groups)) + (2 if version >= 3 else 0)
+    expected = (0 if volume else len(groups)) + (2 if version >= 3 else 0)
+    assert len(fullsync) == (expected if platform == 'darwin' else 0)
+    assert sys.platform == host_platform
     assert events[-2][0] == 'publish' and events[-1][0] == 'parent'
     assert census(source) == original
     for rel,row in copied.items():
