@@ -38,7 +38,7 @@ def native(tmp_path, monkeypatch):
     image = home/'lattice.sqlite3'
     with sqlite3.connect(store.config.database) as db, sqlite3.connect(image) as out:
         db.backup(out)
-    prior = SimpleNamespace(current_target=Path('/runtime/prior'), service_loaded=True,
+    prior = SimpleNamespace(current_target=Path('/runtime/prior'), service_loaded=True, linux=None,
                             publication_mode='service-only-preserve-backup')
     prior_wire = dict(preserved_backup={'fixture':'exact'}, publication_mode=prior.publication_mode)
     record = dict(phase='restored', publication_mode=prior.publication_mode, prior=prior_wire,
@@ -178,7 +178,7 @@ def test_launching_recovery_releases_before_readiness(native,monkeypatch):
 
 def test_publication_orders_endpoint_release_full_readiness(monkeypatch):
     calls=[]; record={'phase':'launching','admission':{'fixture':'owner'}}
-    prior=SimpleNamespace(publication_mode='service-only-preserve-backup', service_plist=None)
+    prior=SimpleNamespace(publication_mode='service-only-preserve-backup', service_plist=None, linux=None)
     for name,value in dict(verify_preserved_backup=lambda _:None,installed_runtime_version=lambda _:'x',
             read_maintenance_record=lambda:record,write_maintenance_record=lambda **kw:None,
             install_links=lambda _:calls.append('links'),install_launchd=lambda *a,**kw:calls.append('launch'),
