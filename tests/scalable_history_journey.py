@@ -20,17 +20,44 @@ CODE=ROOT/'ops/historical_custody/scalable/code'
 sys.path.insert(0,str(CODE))
 import history as h
 import verify_history as oracle
-from lattice.config import LatticeConfig
-from lattice.contracts import ProjectCreate
-from lattice.store import LatticeStore,SCHEMA_VERSION
-from lattice.snapshot import create_snapshot
-import lattice.snapshot as snapshot_source
 
 
 def document(path):return oracle.document(path)
 
 
+def acknowledged_cli(home,label,arguments):
+    """Reuse only exact retained native completion; no child dispatch here."""
+    for count,path in enumerate(home.glob('*-request.json')):
+        if count>=1024:raise ValueError('bounded qualification request roster exceeded')
+        request=document(path)
+        if (request.get('unit')!=label or request.get('args')!=arguments
+            or request.get('fixture_request_sha256')!=oracle.digest(home/'request.json')):continue
+        result_path=path.with_name(path.name.replace('-request.json','-result.json'))
+        if not result_path.exists():continue
+        saved=document(result_path);raw=h.checked(saved['output'])
+        if (saved['args']==arguments and saved['exit']==0 and not saved['refusal']
+            and saved.get('output_complete') and raw.parent==home
+            and raw.stat().st_size<=1024**2 and oracle.digest(raw)==saved.get('output_sha256')):
+            return raw.read_text()
+    return None
+
+
+def first_plan(work,source,repo,binary,completed,held):
+    """Continue a registered held original without preparing it again."""
+    if source.exists():return h.prepare(source,work,repo,binary)
+    plan=h.load(work,require_source=False)
+    if 'registered' not in completed or [held.stat().st_dev,held.stat().st_ino]!=plan['source_root']:
+        raise ValueError('missing original source is not this registered synthetic held generation')
+    oracle.original_header(held,plan);oracle.receipt(work,plan)
+    return plan
+
+
 def journey(home,files,large_mib):
+    from lattice.config import LatticeConfig
+    from lattice.contracts import ProjectCreate
+    from lattice.store import LatticeStore,SCHEMA_VERSION
+    from lattice.snapshot import create_snapshot
+    import lattice.snapshot as snapshot_source
     home=h.checked(home);binary=Path(shutil.which('restic')).resolve()
     native_root=Path(snapshot_source.__file__).resolve().parent
     native_code=[h.binding(path) for path in sorted(native_root.rglob('*.py')) if '__pycache__' not in path.parts]
@@ -56,14 +83,21 @@ def journey(home,files,large_mib):
         if name not in state['completed']:state['completed'].append(name)
         update(active=None,latest_checkpoint=name,**values)
     sequence=0
-    def command(label,arguments,expected=0):
+    def command(label,arguments,expected=0,*,reuse=False):
         nonlocal sequence
-        sequence+=1
         update(active=label)
+        if reuse:
+            retained=acknowledged_cli(home,label,arguments)
+            if retained is not None:return retained
+            destination=Path(arguments[arguments.index('--to')+1])
+            if destination.exists():
+                raise ValueError('existing application output lacks exact acknowledged CLI completion; preserve and inspect')
+        sequence+=1
         name=time.strftime('%Y%m%dT%H%M%S')+'-'+str(os.getpid())+'-'+str(sequence)
         h.ev.atomic_json(home/(name+'-request.json'),{'unit':label,'args':arguments,'fixture_request_sha256':oracle.digest(home/'request.json')})
         result,output=h.native_io.run(arguments[0],arguments[1:],home/(name+'.raw'),
             descriptors=h.native.child_lock_fds(),timeout=3600,metadata_bytes=1024**2)
+        result['output_sha256']=oracle.digest(Path(result['output']))
         h.ev.atomic_json(home/(name+'-result.json'),result)
         if result['exit']!=expected or result['refusal']:
             raise AssertionError(label+': '+str(result)+' '+output[-2000:])
@@ -129,7 +163,8 @@ def journey(home,files,large_mib):
                 address=candidates[0] if candidates else create_snapshot(live,reason=reason,source_revision=oracle.digest(home/'request.json'),schema_version=SCHEMA_VERSION,state_digest=None)
                 update(**{label:str(address)})
             sources.append(address);done(label)
-        work=home/'operation-0';p=h.prepare(sources[0],work,repo,binary)
+        work=home/'operation-0'
+        p=first_plan(work,sources[0],repo,binary,state['completed'],home/'held-original-generation')
         update(active='interrupt-resume',operation=str(work),peak_operation_bytes=p['peak_incremental_bytes'],fixture_reservation_bytes=fixture_budget,reserve_bytes=p['reserve_bytes'])
         if 'interrupted-inventory' not in state['completed']:
             script="""import os,sys
@@ -189,7 +224,7 @@ with h.admitted(work,p):h.inventory(work,p)
         restored=home/'application-restore'
         if 'alias-restore' not in state['completed']:
             os.environ['LATTICE_DATA_DIR']=str(live)
-            command('installed-native-restore',[str(Path(sys.executable)),'-B','-m','lattice.cli','restore',str(sources[0]),'--to',str(restored),'--json'])
+            command('installed-native-restore',[str(Path(sys.executable)),'-B','-m','lattice.cli','restore',str(sources[0]),'--to',str(restored),'--json'],reuse=True)
             with sqlite3.connect((restored/'lattice.sqlite3').as_uri()+'?mode=ro&immutable=1',uri=True) as db:
                 assert db.execute('SELECT title,purpose FROM projects').fetchall()==[('C retained synthetic truth','independent historical recovery oracle')]
             count=0
