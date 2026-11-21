@@ -6,6 +6,7 @@ row at a time; caches are fixed and SQLite temporary work spills to files.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -20,6 +21,14 @@ from typing import Any, Iterator
 
 class SnapshotResourceRefusal(OSError):
     """Required snapshot input exceeds an explicit processing budget."""
+
+    def __init__(self, message, *, resource_observation=None):
+        self.resource_observation = resource_observation
+        if resource_observation is not None:
+            # Some callers persist only the exception string after their scope
+            # has closed. Retain this sample rather than measuring after cleanup.
+            message += '; resource_observation=' + json.dumps(resource_observation, sort_keys=True)
+        super().__init__(message)
 
 
 class SnapshotCancelled(InterruptedError):
@@ -74,6 +83,7 @@ class JobResources:
         self.observed_start = None
         self.known_bytes = self.known_allocated_bytes = self.anonymous_bytes = self.anonymous_allocated_bytes = 0
         self.peak_bytes = self.samples = self.refused = self.cancelled = 0
+        self.charged_bytes = None
         self.opened = self.closed = 0
         self.anonymous_error = None
         self.anonymous_allocations = {}
@@ -211,6 +221,7 @@ class JobResources:
         self.samples += 1
         self.last_sample = time.monotonic()
         charge = self.retained_work_bytes + max(logical, allocated) + max(anon, anon_allocated)
+        self.charged_bytes = charge
         self.peak_bytes = max(self.peak_bytes, charge)
         from .backup_allocation import current
         observer = current()
@@ -238,7 +249,8 @@ class JobResources:
         if force or time.monotonic() - self.last_sample >= 0.05:
             if self.sample() > self.max_spool_bytes:
                 self.refused += 1
-                raise SnapshotResourceRefusal('online capture known/anonymous spool disk budget exceeded')
+                raise SnapshotResourceRefusal('online capture known/anonymous spool disk budget exceeded',
+                                              resource_observation=self.metrics())
 
     def progress(self):
         try:
@@ -251,7 +263,8 @@ class JobResources:
             return 1
 
     def metrics(self):
-        return {'known_file_bytes': self.known_bytes, 'known_allocated_bytes': self.known_allocated_bytes,
+        return {'charged_bytes': self.charged_bytes, 'max_spool_bytes': self.max_spool_bytes,
+                'known_file_bytes': self.known_bytes, 'known_allocated_bytes': self.known_allocated_bytes,
                 'retained_work_file_bytes': self.retained_work_bytes,
                 'anonymous_file_bytes': self.anonymous_bytes, 'anonymous_allocated_bytes': self.anonymous_allocated_bytes,
                 'anonymous_observation_error': self.anonymous_error,

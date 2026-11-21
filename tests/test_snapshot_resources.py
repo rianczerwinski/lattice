@@ -58,6 +58,72 @@ def clean_descriptor_process(check):
 
 @pytest.mark.oracle
 @clean_descriptor_process
+def test_spool_refusal_retains_measurement_after_cleanup_and_later_sampling(tmp_path):
+    import tempfile
+
+    resources = job(tmp_path, max_spool_bytes=1)
+    known = tmp_path / 'known'
+    known.write_bytes(b'k' * 8192)
+    resources.register(known)
+    resources.retained_work_bytes = 41
+    with tempfile.TemporaryFile() as anonymous:
+        anonymous.write(b'a' * 32768)
+        anonymous.flush()
+        known_stat, anonymous_stat = known.stat(), os.fstat(anonymous.fileno())
+        assert anonymous_stat.st_nlink == 0
+        expected = (41 + max(known_stat.st_size, known_stat.st_blocks * 512)
+                    + max(anonymous_stat.st_size, anonymous_stat.st_blocks * 512))
+        with pytest.raises(SnapshotResourceRefusal) as refusal:
+            resources.poll(force=True)
+        original = refusal.value.resource_observation
+        assert original['charged_bytes'] == expected
+        assert original['max_spool_bytes'] == 1
+        assert original['known_file_bytes'] == known_stat.st_size
+        assert original['known_allocated_bytes'] == known_stat.st_blocks * 512
+        assert original['anonymous_file_bytes'] == anonymous_stat.st_size
+        assert original['anonymous_allocated_bytes'] == anonymous_stat.st_blocks * 512
+        assert original['retained_work_file_bytes'] == 41
+        assert original['refused'] == 1 and original['samples'] == 1
+        assert original['anonymous_observation_error'] is None
+        assert 'process-wide' in original['anonymous_basis']
+        assert original['hard_total_job_cap'] is False
+        encoded = str(refusal.value).split('; resource_observation=', 1)[1]
+        assert json.loads(encoded) == original
+    known.unlink()
+    resources.unregister([known])
+    resources.retained_work_bytes = 0
+    resources.max_spool_bytes = 1024 * 1024
+    resources.poll(force=True)
+    assert resources.metrics()['charged_bytes'] == 0
+    assert original['charged_bytes'] == expected
+    assert json.loads(encoded) == original
+
+
+@pytest.mark.contract
+@clean_descriptor_process
+def test_preparation_refusal_keeps_sample_in_wrapped_error(tmp_path):
+    import tempfile
+    from lattice.migration_permit import PreparationDeferred, PreparationLimits, preparation_scope
+
+    with tempfile.TemporaryFile() as anonymous:
+        anonymous.write(b'a' * 8192)
+        anonymous.flush()
+        actual = os.fstat(anonymous.fileno())
+        expected = max(actual.st_size, actual.st_blocks * 512)
+        with pytest.raises(PreparationDeferred) as refusal:
+            with preparation_scope(PreparationLimits(spool_bytes=1)):
+                pytest.fail('resource refusal must precede preparation work')
+    original = refusal.value.__cause__
+    assert isinstance(original, SnapshotResourceRefusal)
+    assert original.resource_observation['charged_bytes'] == expected
+    assert original.resource_observation['max_spool_bytes'] == 1
+    assert str(refusal.value) == str(original)
+    retained = json.loads(str(refusal.value).split('; resource_observation=', 1)[1])
+    assert retained == original.resource_observation
+
+
+@pytest.mark.oracle
+@clean_descriptor_process
 def test_nested_spools_share_budget_and_refuse_real_growth(tmp_path):
     resources = job(tmp_path, max_spool_bytes=220 * 1024)
     with resources.activate(), SnapshotIndex() as outer, SnapshotIndex() as inner:
