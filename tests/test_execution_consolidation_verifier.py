@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -134,7 +135,7 @@ def test_independent_verifier_reconciles_external_execution_from_base_records(la
 @pytest.mark.parametrize("unsupported_version", [16, 18])
 def test_independent_verifier_rejects_unsupported_schema_boundaries(lattice_env, unsupported_version) -> None:
     database = lattice_env['config'].database
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute('DROP TRIGGER schema_migrations_no_delete')
         connection.execute('DELETE FROM schema_migrations WHERE version=17')
         if unsupported_version == 18:
@@ -233,7 +234,7 @@ def test_negative_control_successful_legacy_invocation_cannot_claim_an_unqualifi
 @pytest.mark.regression
 def test_negative_control_verifier_rejects_changed_runtime_receipt_blob(lattice_env) -> None:
     invocation_id = _completed_external(lattice_env)
-    with sqlite3.connect(lattice_env["config"].database) as connection:
+    with closing(sqlite3.connect(lattice_env["config"].database)) as connection, connection:
         receipt = json.loads(connection.execute("SELECT runtime_receipt_json FROM attempts WHERE invocation_id=?", (invocation_id,)).fetchone()[0])
     digest = receipt["files"]["terminal.json"]["sha256"]
     path = lattice_env["config"].blobs / digest[:2] / digest
@@ -592,7 +593,7 @@ def test_negative_control_consumer_canary_cannot_point_at_a_different_invocation
     report = lattice_env["config"].data_root / "acceptance" / "consumer.json"
     report.parent.mkdir(parents=True)
     report.write_bytes(b"consumer receipt")
-    with sqlite3.connect(lattice_env["config"].database) as connection:
+    with closing(sqlite3.connect(lattice_env["config"].database)) as connection, connection:
         manifest_sha256 = connection.execute("SELECT manifest_sha256 FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()[0]
     value = {
         "generated_object": generated_object(kind="lattice-qualification-receipt", schema_name="lattice-qualification-receipt", subject="fixture", role="snapshot", sources=[{"ref": "fixture:qualification", "revision": "one", "sha256": None}]),
@@ -616,7 +617,7 @@ def test_octopus_consumer_canary_is_reconstructed_from_base_records(lattice_env)
     sentinel = "OCTOPUS-LATTICE-CANARY-fixture"
     route = ProviderRoute(provider="anthropic", model="sonnet", harness="claude", effort="high", execution_profile="compiled-fresh")
     invocation_id = _completed_external(lattice_env, route=route, response=sentinel)
-    with sqlite3.connect(lattice_env["config"].database) as connection:
+    with closing(sqlite3.connect(lattice_env["config"].database)) as connection, connection:
         connection.row_factory = sqlite3.Row
         invocation = connection.execute("SELECT manifest_sha256,route_json FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
         attempt = connection.execute("SELECT attempt_id,output_sha256,runtime_receipt_json FROM attempts WHERE invocation_id=?", (invocation_id,)).fetchone()
@@ -656,7 +657,7 @@ def test_octopus_consumer_canary_is_reconstructed_from_base_records(lattice_env)
 def test_negative_control_octopus_consumer_canary_rejects_nonexact_sentinel(lattice_env) -> None:
     route = ProviderRoute(provider="anthropic", model="sonnet", harness="claude", effort="high", execution_profile="compiled-fresh")
     invocation_id = _completed_external(lattice_env, route=route, response="sentinel with extra bytes")
-    with sqlite3.connect(lattice_env["config"].database) as connection:
+    with closing(sqlite3.connect(lattice_env["config"].database)) as connection, connection:
         connection.row_factory = sqlite3.Row
         invocation = connection.execute("SELECT manifest_sha256 FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
         attempt = connection.execute("SELECT attempt_id,output_sha256,runtime_receipt_json FROM attempts WHERE invocation_id=?", (invocation_id,)).fetchone()
@@ -737,7 +738,7 @@ def _anthropic_canary(lattice_env, *, profile: str, parent_id: str | None, works
     }
     response = f"Synthetic evidence containing {marker}."
     store.finish_successful_attempt(attempt["attempt_id"], response=response, artifacts=[{"name": "result.txt", "media_type": "text/plain", "content": response}], journal_path="fixture:journal", runtime_receipt=receipt)
-    with sqlite3.connect(lattice_env["config"].database) as connection:
+    with closing(sqlite3.connect(lattice_env["config"].database)) as connection, connection:
         connection.row_factory = sqlite3.Row
         invocation = connection.execute("SELECT manifest_sha256,route_json FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone()
         stored = connection.execute("SELECT output_sha256,runtime_receipt_json FROM attempts WHERE invocation_id=? AND state='succeeded'", (invocation_id,)).fetchone()
@@ -829,8 +830,10 @@ def test_an_admission_refused_fork_reservation_is_retained_unsealed_and_blocks_d
     with pytest.raises(Exception, match="no longer the provider session head"):
         _anthropic_canary(lattice_env, profile="native-continuation:fork", parent_id=agent["invocation_id"], workspace=workspace, session_id=FORK_SESSION, operation_key=stale_key)
 
-    with sqlite3.connect(lattice_env["config"].database) as connection:
+    with closing(sqlite3.connect(lattice_env["config"].database)) as connection, connection:
         residue = connection.execute("SELECT state,invocation_id FROM external_operations WHERE external_project_key=? AND operation_key=?", (QUALIFICATION_PROJECT_KEY, stale_key)).fetchone()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
     assert residue == ("reserved", None)
     with pytest.raises(verifier.ConsolidationVerificationError, match=re.escape(f"{QUALIFICATION_PROJECT_KEY}:{stale_key} is not bound to exactly one invocation")):
         verifier.verify_database(lattice_env["config"].data_root)
@@ -850,7 +853,7 @@ def test_negative_control_fork_from_the_stale_workspace_head_is_refused_as_wrong
     stale_fork = _anthropic_canary(lattice_env, profile="native-continuation:fork", parent_id=agent["invocation_id"], workspace=workspace, session_id=FORK_SESSION, operation_key="qualification:fixture:anthropic:native-continuation:fork:a1")
     resume = _anthropic_canary(lattice_env, profile="native-continuation:resume", parent_id=agent["invocation_id"], workspace=workspace, session_id=WORKSPACE_SESSION, operation_key="qualification:fixture:anthropic:native-continuation:resume:a1")
     portable = _anthropic_canary(lattice_env, profile="portable-fallback", parent_id=agent["invocation_id"], workspace=workspace, session_id=None, operation_key="qualification:fixture:anthropic:portable-fallback:a1")
-    with sqlite3.connect(lattice_env["config"].database) as connection:
+    with closing(sqlite3.connect(lattice_env["config"].database)) as connection, connection:
         parents = connection.execute("SELECT d.parents_json FROM invocations i JOIN drafts d USING(draft_id) WHERE i.invocation_id=?", (stale_fork["invocation_id"],)).fetchone()[0]
     assert json.loads(parents) == [agent["invocation_id"]]
 
