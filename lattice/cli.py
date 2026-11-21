@@ -507,7 +507,7 @@ def command_restore(args: argparse.Namespace) -> int:
             from .historical_restore import restore_online
             manifest = restore_online(snapshot, destination, header, limits=inventory_limits)
         else:
-            manifest = restore_snapshot(snapshot, destination)
+            manifest = restore_snapshot(snapshot, destination, limits=inventory_limits, materialize_inventory=False)
         if online:
             from .snapshot_verification import ValidationLimits, document, verify_historical_restore
             # Detachment deliberately changes admitted rows. Validate its receipt in
@@ -518,7 +518,7 @@ def command_restore(args: argparse.Namespace) -> int:
                     pointer=document(destination / "acceptance/historical-restore.json", limits), limits=limits)
             result = {"state_digest": None, "validation": report}
         else:
-            report = assess_data_root(destination)
+            report = assess_data_root(destination, limits=inventory_limits)
             if manifest.get("state_digest") is not None and report["state_digest"] != manifest["state_digest"]:
                 raise OSError("restored Lattice state does not match its snapshot")
             result = {"state_digest": report["state_digest"]}
