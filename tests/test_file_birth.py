@@ -238,3 +238,27 @@ def test_failed_path_observation_closes_its_descriptor(tmp_path, monkeypatch, ha
     with pytest.raises(OSError) as error:
         os.fstat(seen[0])
     assert error.value.errno == errno.EBADF
+
+
+@pytest.mark.skipif(__import__('sys').platform != 'linux', reason='requires the actual Linux file-handle interface')
+def test_native_linux_generation_lifecycle(tmp_path):
+    """Real kernel/FS handles; no stub, provider, service or existing payload."""
+    path, alias = tmp_path / 'native', tmp_path / 'alias'
+    path.write_bytes(b'a' * 8192)
+    first = metadata.lstat(path)
+    original_key = (first.st_dev, first.st_ino, metadata.birth(first))
+    assert original_key[2].startswith('linux-handle:')
+    os.link(path, alias)
+    assert metadata.birth(metadata.lstat(alias)) == original_key[2]
+    with path.open('rb') as stream:
+        path.unlink()
+        alias.unlink()
+        unlinked = metadata.fstat(stream.fileno())
+        assert unlinked.st_nlink == 0
+        assert (unlinked.st_dev, unlinked.st_ino, metadata.birth(unlinked)) == original_key
+    path.write_bytes(b'b' * 4096)
+    second = metadata.lstat(path)
+    assert (second.st_dev, second.st_ino, metadata.birth(second)) != original_key
+    renamed = tmp_path / 'renamed'
+    path.rename(renamed)
+    assert metadata.birth(metadata.lstat(renamed)) == metadata.birth(second)
