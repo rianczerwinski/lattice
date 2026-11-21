@@ -70,17 +70,34 @@ def test_temporary_restore_is_exact_isolated_and_scoped(lattice_env, tmp_path, m
 @pytest.mark.oracle
 def test_normal_restore_still_requires_durable_copies(lattice_env, tmp_path, monkeypatch):
     saved, state = retained_snapshot(lattice_env, tmp_path)
-    copy = snapshots._copy_regular
-    calls = []
+    from types import SimpleNamespace
 
-    def observe(source, destination, *, durable=True):
-        calls.append(durable)
-        copy(source, destination, durable=durable)
+    copy = snapshots._copy_regular
+    checkpoint = snapshots._sync_checkpoint
+    replace = snapshots.os.replace
+    destination = tmp_path / "permanent-restore"
+    calls, synchronized, publications = [], set(), []
+
+    def observe(source, target, *, durable=True):
+        copy(source, target, durable=durable)
+        calls.append(target)
+
+    def barrier(root, files, directories):
+        assert not destination.exists()
+        checkpoint(root, files, directories)
+        synchronized.update(files)
+
+    def publish(staging, target):
+        if target == destination:
+            assert calls and set(calls) <= synchronized, "restore published payload without grouped durability"
+            publications.append(target)
+        return replace(staging, target)
 
     monkeypatch.setattr(snapshots, "_copy_regular", observe)
-    destination = tmp_path / "permanent-restore"
+    monkeypatch.setattr(snapshots, "_sync_checkpoint", barrier)
+    monkeypatch.setattr(snapshots, "os", SimpleNamespace(**{**vars(snapshots.os), "replace": publish}))
     snapshots.restore_snapshot(saved, destination)
-    assert calls and all(calls)
+    assert publications == [destination]
     assert assess_data_root(destination)["state_digest"] == state["state_digest"]
 
 
