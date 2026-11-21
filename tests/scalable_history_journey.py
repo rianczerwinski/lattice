@@ -140,9 +140,9 @@ def scan(self,**options):
     callback=options.get('on_checkpoint')
     def stop(value):
         if callback:callback(value)
-        if value.get('phase')=='inventory' and value.get('committed_files',0)>=3:os._exit(37)
+        if value.get('phase')=='inventory' and value.get('committed_files',0)>=h.catalogue.CHECKPOINT_FILES:os._exit(37)
     options['on_checkpoint']=stop
-    h.catalogue.CHECKPOINT_FILES=3
+    h.catalogue.CHECKPOINT_FILES=min(128,max(3,p['file_count']//4))
     return original(self,**options)
 h.catalogue.Catalogue.scan=scan
 with h.admitted(work,p):h.inventory(work,p)
