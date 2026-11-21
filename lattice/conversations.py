@@ -175,6 +175,9 @@ class ConversationStore:
 
     def send(self, conversation_id: str, value: ConversationSend) -> dict:
         request = value.model_dump(mode='json')
+        # Preserve neutral request identities across an additive schema upgrade.
+        if request['context_selection'] is None:
+            request.pop('context_selection')
         with self.store.transaction() as conn:
             old = replay(conn, conversation_id, value.idempotency_key, {'action':'send', **request})
             if old is not None:
@@ -184,7 +187,18 @@ class ConversationStore:
                 raise LatticeConflict('conversation already has an unfinished round; steer or continue it')
             if len(set(value.context_block_ids)) != len(value.context_block_ids):
                 raise LatticeConflict('context block identities must be unique')
-            for block in value.context_block_ids:
+            selected_blocks = (value.context_selection.context_block_ids or []) if value.context_selection else []
+            if value.context_selection:
+                selection = value.context_selection
+                if len(set(selection.omitted_round_ids)) != len(selection.omitted_round_ids):
+                    raise LatticeConflict('context selection contains duplicate identities')
+                completed = {row[0] for row in conn.execute(
+                    "SELECT round_id FROM conversation_rounds WHERE conversation_id=? AND state='completed'", (conversation_id,))}
+                if set(selection.omitted_round_ids) - completed:
+                    raise LatticeConflict('context selection names unavailable completed rounds')
+                if len(set(selected_blocks)) != len(selected_blocks):
+                    raise LatticeConflict('context selection contains duplicate block identities')
+            for block in set(value.context_block_ids) | set(selected_blocks):
                 self.store._object_revision(conn, conversation['project_id'], 'context-block', block)
             round_id = insert_round(conn, conversation, request)
             bump(self.store, conn, conversation, 'request-admitted', {'round_id':round_id})

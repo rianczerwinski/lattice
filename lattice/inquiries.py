@@ -31,7 +31,7 @@ exposed tools; after is an event cursor, offset/characters page decoded text; fo
 observations with content facts pages normalized provider records and their raw source references, with index status,
 context (content selects manifest or prompt; after is an execution-bound event cursor; offset/characters page text),
 checkpoint (content records current understanding, evidence, disagreements and next action),
-send (content is the next respondent question), steer (content amends its
+send (content is the next respondent question; context_selection optionally selects retained history), steer (content amends its
 pending request), continue (resume the retained failed request; optionally change effort or explicitly select
 retained context), interrupt, wait, finish (actual result and evidence references), or escalate (the precise issue
 requiring the supervising lieutenant). Give a brief rationale about the next action, not private reasoning.
@@ -55,6 +55,9 @@ event cursor, offset/characters page text. Follow cursor/next_offset to read mor
 with evidence, disagreements, open questions and next action. Do not repeat completed research. Steer a failed
 request before continuing when it needs a smaller result; use the same retained request. Target 1,500-word working
 replies and split larger findings into linked rounds. A formatting error or timeout is routine execution trouble.
+On send or continue, context_selection can omit completed round IDs with an explicit reason and reselect blocks
+already bound to this respondent's manifests. Sources remain retained; selection uses portable reconstruction.
+Preserve current owner constraints, useful findings and disagreements when choosing the carried context.
 After sending or continuing a respondent request, save your checkpoint if useful and yield with a short prose reply.
 Waiting releases execution: do not poll the respondent repeatedly in one model turn. The service wakes you when its
 state changes. If you cannot usefully act until then, call wait and yield. Give actual substantive results and
@@ -380,6 +383,19 @@ class InquiryStore:
             'text_view': 'JSON pages of normalized provider facts; raw sources remain separately referenced',
             'counts': {'events_read': len(items), 'text_characters': characters - remaining}}
 
+    def validate_context_selection(self, inquiry_id, selection):
+        """An asker may reselect its evidence, not acquire other project data."""
+        if selection is None or selection.context_block_ids is None:
+            return
+        cid = self.get(inquiry_id)['respondent_conversation_id']
+        with self.store._connect() as conn:
+            allowed = {row[0] for row in conn.execute("""SELECT DISTINCT json_extract(s.value,'$.block_id')
+                FROM conversation_rounds r JOIN conversation_executions x USING(round_id)
+                JOIN invocations i USING(invocation_id), json_each(i.manifest_json,'$.segments') s
+                WHERE r.conversation_id=?""", (cid,))}
+        if set(selection.context_block_ids) - allowed:
+            raise LatticeConflict('context selection names blocks outside this respondent history')
+
     def context(self, inquiry_id, *, kind='manifest', after=0, limit=3, offset=0, characters=12000):
         """Page retained execution context for this respondent, never arbitrary IDs."""
         if kind not in ('manifest', 'prompt'):
@@ -696,6 +712,8 @@ class InquiryOperator:
         key = decision['key'] + ':action'
         cid = inquiry['respondent_conversation_id']
         try:
+            if action.operation in ('send', 'continue'):
+                self.inquiries.validate_context_selection(iid, action.context_selection)
             if action.operation not in ('read', 'observations', 'context', 'diagnostics', 'wait'):
                 events = self.inquiries.events(iid)
                 direction = max((e['seq'] for e in events if e['event_type'] == 'inquiry.direction'), default=0)
@@ -744,7 +762,8 @@ class InquiryOperator:
             elif action.operation in ('send', 'steer', 'interrupt'):
                 args = {'expected_revision': decision['respondent_revision'], 'idempotency_key': key}
                 if action.operation == 'send':
-                    result = self.conversations.send(cid, ConversationSend(**args, prompt=action.content, output_contract=OutputContractV2(mode='markdown')))
+                    result = self.conversations.send(cid, ConversationSend(**args, prompt=action.content,
+                        context_selection=action.context_selection, output_contract=OutputContractV2(mode='markdown')))
                     self.supervisor.kick_conversations()
                 elif action.operation == 'steer':
                     result = self.conversations.steer(cid, ConversationSteer(**args, content=action.content))

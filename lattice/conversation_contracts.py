@@ -22,10 +22,20 @@ class ConversationMutation(StrictModel):
     idempotency_key: str = Field(min_length=8, max_length=300)
 
 
+class RecoveryContextSelection(StrictModel):
+    """Explicit exclusions preserve retained records and newly completed work."""
+    omitted_round_ids: list[str] = Field(default_factory=list, max_length=10000)
+    omitted_observation_ids: list[str] = Field(default_factory=list, max_length=10000)
+    omitted_artifact_ids: list[str] = Field(default_factory=list, max_length=10000)
+    context_block_ids: list[str] | None = Field(default=None, max_length=1000)
+    reason: str = Field(min_length=1, max_length=8000)
+
+
 class ConversationSend(ConversationMutation):
     prompt: str = Field(min_length=1, max_length=1_000_000)
     context_block_ids: list[str] = Field(default_factory=list, max_length=1000)
     output_contract: OutputContractV2 = Field(default_factory=OutputContractV2)
+    context_selection: RecoveryContextSelection | None = None
 
 
 class ConversationSteer(ConversationMutation):
@@ -38,15 +48,6 @@ class EffectDisposition(StrictModel):
     tool_id: str | None
     disposition: Literal['confirmed_applied', 'confirmed_not_applied', 'do_not_repeat']
     evidence: str = Field(min_length=1, max_length=8000)
-
-
-class RecoveryContextSelection(StrictModel):
-    """Explicit exclusions preserve retained records and newly completed work."""
-    omitted_round_ids: list[str] = Field(default_factory=list, max_length=10000)
-    omitted_observation_ids: list[str] = Field(default_factory=list, max_length=10000)
-    omitted_artifact_ids: list[str] = Field(default_factory=list, max_length=10000)
-    context_block_ids: list[str] | None = Field(default=None, max_length=1000)
-    reason: str = Field(min_length=1, max_length=8000)
 
 
 class ConversationContinue(ConversationMutation):

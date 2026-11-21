@@ -246,7 +246,11 @@ class ConversationService:
             raise LatticeConflict('select a fresh executable route; native ancestry is bound by recovery eligibility')
         route_changed = selected_route != default_route
         carried_selection = invocations[-1]['_conversation_recovery'].get('context_selection') if invocations else None
-        selection = context_selection if context_selection is not None else carried_selection
+        pending_round = next((r for r in rounds if target and r['round_id'] == target['round_id']), None)
+        # A new question owns its selection before dispatch. Later recoveries
+        # carry their sealed choice rather than reverting to the original send.
+        admitted_selection = pending_round['request'].get('context_selection') if pending_round and not pending_round['executions'] else None
+        selection = context_selection if context_selection is not None else admitted_selection if admitted_selection is not None else carried_selection
         omissions = []
         omitted_effect_sources = {}
         available_context = {'rounds':[{'round_id':r['round_id'],'ordinal':r['ordinal'],'request_sha256':r['request_sha256'],'response_sha256':r['response_sha256']} for r in completed],
@@ -356,7 +360,7 @@ class ConversationService:
                     'route':selected_route, 'route_changed':route_changed, 'history':history, 'raw_recovery':raw_recovery,
                     **({'input_projections':input_projections} if input_projections else {}),
                     'context_selection':selection,'omissions':omissions,'available_context':available_context,
-                    'context_selection_explicit':context_selection is not None,
+                    'context_selection_explicit':context_selection is not None or admitted_selection is not None,
                     'prior_steering':next((r['operator_steering'] for r in rounds if target and r['round_id']==target['round_id']),[]),
                     'steering':[{'steering_id':s['steering_id'],'content':s['content'],'ordinal':s['ordinal']} for s in steering] if include_steering else [],
                     'include_steering':include_steering,'effect_dispositions':dispositions,'sources':sources,'blockers':blockers,
