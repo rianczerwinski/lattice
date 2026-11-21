@@ -50,12 +50,12 @@ def token(info):
 
 
 @contextmanager
-def regular_stream(path):
+def regular_stream(path, *, unaliased=True):
     path = exact(path)
     before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+    if not stat.S_ISREG(before.st_mode) or (unaliased and before.st_nlink != 1):
         raise ValueError('unaliased regular file required: ' + str(path))
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
         if token(os.fstat(stream.fileno())) != token(before):
             raise ValueError('file changed before reading: ' + str(path))
@@ -64,14 +64,14 @@ def regular_stream(path):
             raise ValueError('file changed while reading: ' + str(path))
 
 
-def digest(path):
+def digest(path, *, unaliased=True):
     """Hash bounded blocks while refusing a changed or redirected file."""
     path = exact(path)
     before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+    if not stat.S_ISREG(before.st_mode) or (unaliased and before.st_nlink != 1):
         raise ValueError('unaliased regular file required: ' + str(path))
     result = hashlib.sha256()
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
         if token(os.fstat(stream.fileno())) != token(before):
             raise ValueError('file changed before hashing: ' + str(path))
@@ -271,7 +271,7 @@ class Catalogue:
             if list(token(exact(self.source/path).lstat())) != json.loads(saved):
                 raise ValueError('frozen source changed since checkpoint: '+path)
 
-    def scan(self, *, on_checkpoint=None):
+    def scan(self, *, on_checkpoint=None, on_activity=None):
         self.import_declarations(on_checkpoint=on_checkpoint)
         self._unchanged()
         if self.get('complete', False):
@@ -300,6 +300,10 @@ class Catalogue:
                         declared = self.db.execute('SELECT bytes,sha256,mode FROM declaration WHERE path=?', (key,)).fetchone()
                         if declared is None:
                             raise ValueError('undeclared historical payload: '+key)
+                        if (info.st_size, stat.S_IMODE(info.st_mode)) != (declared[0], declared[2]):
+                            raise ValueError('source size/mode disagrees with original inventory: '+key)
+                        if on_activity:
+                            on_activity({'phase': 'hashing', 'path': key, 'byte_count': info.st_size})
                         sha = digest(path)
                         if declared != (info.st_size, sha, stat.S_IMODE(info.st_mode)):
                             raise ValueError('source disagrees with original inventory: '+key)

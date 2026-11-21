@@ -237,3 +237,26 @@ def test_admitted_portable_generation_is_unchanged():
     root=Path(__file__).resolve().parents[1]
     for name,expected in PORTABLE_DIGESTS.items():
         assert sha(root/name)==expected, name
+
+
+@pytest.mark.contract
+def test_oversized_payload_refuses_before_hash_read(tmp_path,monkeypatch):
+    source,_=fixture(tmp_path)
+    target=source/'blobs/file-000000'
+    with target.open('ab') as stream:stream.truncate(2*1024**2)
+    original=c.digest
+    def no_read(path):
+        if Path(path)==target:raise AssertionError('oversized payload was read')
+        return original(path)
+    monkeypatch.setattr(c,'digest',no_read)
+    with pytest.raises(ValueError,match='size/mode'):
+        with c.Catalogue(tmp_path/'catalogue',source,'a'*64) as index:index.scan()
+
+
+@pytest.mark.contract
+def test_bound_dependency_can_be_hardlinked_without_weakening_payload_policy(tmp_path):
+    source=tmp_path/'binary';source.write_bytes(b'known dependency bytes')
+    import os
+    os.link(source,tmp_path/'other-name')
+    with pytest.raises(ValueError,match='unaliased'):c.digest(source)
+    assert c.digest(source,unaliased=False)==sha(source)
