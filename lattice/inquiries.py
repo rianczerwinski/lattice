@@ -217,7 +217,7 @@ class InquiryStore:
                 phase = self._pending_phase(operator['pending'], 'asker')
             elif respondent['pending']:
                 phase = self._pending_phase(respondent['pending'], 'respondent')
-            elif last and last.get('result', {}).get('waiting'):
+            elif self._wait_revision(events) == respondent['revision']:
                 phase = 'waiting'
             else:
                 phase = 'operator_ready'
@@ -225,6 +225,39 @@ class InquiryStore:
             'event_cursor': events[-1]['seq'], 'last_event': last, 'working_checkpoint': checkpoint,
             'recent_execution_warnings': [{'seq': e['seq'], **e['payload']} for e in events
                 if e['event_type'] == 'inquiry.execution-limit-warning'][-5:]}
+
+    @staticmethod
+    def _wait_revision(events):
+        """Project the current wait predicate, not the last bookkeeping event."""
+        delivered = next((e for e in reversed(events) if e['event_type'] == 'inquiry.operator-request'), None)
+        if delivered is None:
+            return None
+        current = [e for e in events if e['seq'] > delivered['seq']]
+        if any(e['event_type'] in ('inquiry.direction', 'inquiry.execution-limit-warning') for e in current):
+            return None
+        request = delivered['payload']
+        if request.get('transport') == 'native-tools':
+            controls = [e['payload'] for e in current if e['event_type'] == 'inquiry.gateway-intent'
+                and e['payload']['request']['action'] is not None
+                and e['payload']['request']['action']['operation'] not in
+                    {'read', 'observations', 'context', 'diagnostics', 'checkpoint'}]
+            if not controls:
+                return None
+            control = controls[-1]
+            action = control['request']['action']
+            observed = control['request'].get('expected_respondent_revision') or request['respondent_revision']
+        else:
+            control = next((e['payload'] for e in reversed(current) if e['event_type'] == 'inquiry.decision'
+                and e['payload']['key'] == request['key']), None)
+            if control is None:
+                return None
+            action = control['action']
+            observed = control['respondent_revision']
+        result = next((e['payload']['result'] for e in reversed(current) if e['event_type'] == 'inquiry.action-result'
+            and e['payload']['key'] == control['key']), None)
+        # Legacy receipts sampled a newer head; the retained decision/intent
+        # is authoritative for what the actor had actually observed.
+        return observed if action['operation'] == 'wait' and result is not None and result.get('ok', True) else None
 
     def _pending_phase(self, pending, role):
         if pending['state'] == 'needs_attention':
