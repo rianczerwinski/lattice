@@ -81,6 +81,41 @@ class InquiryGroupStore:
                     subject_id=group_id, project_id=group['request']['project_id'])
             return receipt(conn, 'inquiry-group:' + group_id, key, request, {'event_id': event})
 
+    def _released(self, conn, group_id):
+        """A stopped group may still cancel its members until stop acknowledgment."""
+        latest = conn.execute("""SELECT event_type,payload_json FROM events
+            WHERE subject_type='inquiry-group' AND subject_id=?
+            AND event_type IN ('inquiry-group.control','inquiry-group.settled')
+            ORDER BY seq DESC LIMIT 1""", (group_id,)).fetchone()
+        if latest is None:
+            return False
+        payload = json.loads(latest['payload_json'])
+        state = (payload['state'] if latest['event_type'] == 'inquiry-group.settled' else
+            {'pause': 'paused', 'resume': 'active', 'stop': 'stopped'}[payload['action']])
+        return state == 'completed' or (state == 'stopped' and conn.execute("""SELECT 1 FROM events
+            WHERE subject_type='inquiry-group' AND subject_id=?
+            AND event_type='inquiry-group.stop-ack' LIMIT 1""",
+            (group_id,)).fetchone() is not None)
+
+    def _assert_available(self, conn, conversation_id, *, group_id=None, parent_conversation_id=None):
+        for row in conn.execute("""SELECT subject_id,event_type,payload_json FROM events
+                WHERE event_type IN ('inquiry-group.created','inquiry-group.member-created',
+                    'inquiry-group.operator-bound')"""):
+            payload = json.loads(row['payload_json'])
+            if row['event_type'] == 'inquiry-group.operator-bound':
+                if payload['operator_conversation_id'] == conversation_id:
+                    raise LatticeConflict('another lieutenant cannot be controlled as a participant')
+                reserved = payload['operator_conversation_id'] == parent_conversation_id
+            elif row['event_type'] == 'inquiry-group.created':
+                reserved = any(m['respondent_conversation_id'] == conversation_id
+                    for m in payload['request']['members'])
+            else:
+                reserved = payload['respondent_conversation_id'] == conversation_id
+            if reserved and row['subject_id'] != group_id and not self._released(conn, row['subject_id']):
+                if row['event_type'] == 'inquiry-group.operator-bound':
+                    raise LatticeConflict('another inquiry group owns this child conversation')
+                raise LatticeConflict('participant is already supervised by another group')
+
     def create(self, value: InquiryGroupCreate):
         gid = 'inquiry_group_' + sha256_bytes(canonical_bytes([value.project_id, value.idempotency_key]))[:32]
         existing = self.events(gid)
@@ -106,17 +141,14 @@ class InquiryGroupStore:
                 raise LatticeConflict('group idempotency key was reused with different bytes')
             if self.get(gid)['operator_conversation_id']:
                 return self.get(gid)
-        existing_inquiries = self.inquiries.list(value.project_id)
-        parents = set()
         for member in value.members:
-            owner = next((i for i in existing_inquiries if member.respondent_conversation_id in
-                (i['respondent_conversation_id'], i['operator_conversation_id'])), None)
-            if owner and member.inquiry_id != owner['inquiry_id']:
-                raise LatticeConflict('participant is already controlled; attach its existing inquiry explicitly')
             target = self.conversations.get(member.respondent_conversation_id, limit=1)
-            parents.add(target['parent_conversation_id'])
             if target['project_id'] != value.project_id or target['owning_task_ref'] != value.owning_task_ref:
                 raise LatticeConflict('participant is outside the declared project/owning task')
+            with self.store._connect() as conn:
+                self.inquiries._assert_assignment_available(conn, member.respondent_conversation_id,
+                    allowed_inquiry_id=member.inquiry_id, supervising_group_id=gid,
+                    parent_conversation_id=target['parent_conversation_id'])
             if member.inquiry_id:
                 inquiry = self.inquiries.get(member.inquiry_id)
                 if inquiry['respondent_conversation_id'] != member.respondent_conversation_id:
@@ -128,19 +160,11 @@ class InquiryGroupStore:
             # resumable configuration, never an unowned billed operator.
             previous = conn.execute("SELECT payload_json FROM events WHERE event_type='inquiry-group.created' AND subject_id=?", (gid,)).fetchone()
             if previous is None:
-                respondents = {m.respondent_conversation_id for m in value.members}
-                for row in conn.execute("SELECT payload_json FROM events WHERE event_type='inquiry-group.created'"):
-                    other = json.loads(row[0])
-                    if respondents & {m['respondent_conversation_id'] for m in other['request']['members']}:
-                        raise LatticeConflict('participant is already supervised by another group')
-                for row in conn.execute("SELECT payload_json FROM events WHERE event_type='inquiry-group.member-created'"):
-                    if json.loads(row[0])['respondent_conversation_id'] in respondents:
-                        raise LatticeConflict('participant is already supervised by another group')
-                for row in conn.execute("SELECT payload_json FROM events WHERE event_type='inquiry-group.operator-bound'"):
-                    if json.loads(row[0])['operator_conversation_id'] in respondents:
-                        raise LatticeConflict('another lieutenant cannot be controlled as a participant')
-                    if json.loads(row[0])['operator_conversation_id'] in parents:
-                        raise LatticeConflict('another inquiry group owns this child conversation')
+                for member in value.members:
+                    target = self.conversations.get(member.respondent_conversation_id, limit=1)
+                    self.inquiries._assert_assignment_available(conn, member.respondent_conversation_id,
+                        allowed_inquiry_id=member.inquiry_id, supervising_group_id=gid,
+                        parent_conversation_id=target['parent_conversation_id'])
                 self.store._event(conn, project_id=value.project_id, event_type='inquiry-group.created',
                     subject_type='inquiry-group', subject_id=gid, payload={'request': request})
             elif json.loads(previous[0])['request'] != request:
@@ -339,7 +363,8 @@ class InquiryGroupOperator:
                 owning_task_ref=request['owning_task_ref'], authorization=request['authorization'],
                 assignment=member['assignment'] + ('\n\nLieutenant direction:\n' + action.content if action.content else ''),
                 respondent_conversation_id=member['respondent_conversation_id'],
-                operator_route=member['operator_route'], idempotency_key=group_id + ':member:' + member['key']))
+                operator_route=member['operator_route'], idempotency_key=group_id + ':member:' + member['key']),
+                supervising_group_id=group_id)
             self.groups.append(group_id, 'member-linked', {'member': member['key'], 'inquiry_id': inquiry['inquiry_id']},
                 group_id + ':link:' + member['key'])
             self.supervisor.inquiries.kick()
@@ -548,6 +573,9 @@ class InquiryGroupOperator:
 
 
 def group_for_inquiry(store, inquiry_id):
+    inquiry = InquiryStore(store).get(inquiry_id)
+    if inquiry.get('supervising_group_id'):
+        return InquiryGroupStore(store).get(inquiry['supervising_group_id'])
     for group in InquiryGroupStore(store).list():
         if any(m['inquiry_id'] == inquiry_id for m in group['members']):
             return group

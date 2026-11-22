@@ -103,7 +103,39 @@ class InquiryStore:
                     subject_id=inquiry_id, project_id=config[0])
             return receipt(conn, 'inquiry:' + inquiry_id, key, request, {'event_id': event})
 
-    def create(self, value: InquiryCreate):
+    def _assert_assignment_available(self, conn, conversation_id, *, role='respondent',
+            allowed_inquiry_id=None, supervising_group_id=None, parent_conversation_id=None):
+        """Release completed assignments, never historical native actor identities.
+
+        Call again under the writer transaction: provisioning an operator is a
+        fallible boundary during which another assignment can acquire control.
+        """
+        for row in conn.execute("""SELECT subject_id,payload_json FROM events
+                WHERE event_type='inquiry.created' AND
+                (json_extract(payload_json,'$.operator_conversation_id')=? OR
+                 json_extract(payload_json,'$.respondent_conversation_id')=?)""",
+                (conversation_id, conversation_id)):
+            previous = json.loads(row['payload_json'])
+            if role != 'respondent' or previous['operator_conversation_id'] == conversation_id:
+                raise LatticeConflict('operator conversation is already controlled by an inquiry')
+            if row['subject_id'] == allowed_inquiry_id:
+                continue
+            latest = conn.execute("""SELECT event_type,payload_json FROM events
+                WHERE subject_type='inquiry' AND subject_id=?
+                AND event_type IN ('inquiry.control','inquiry.settled') ORDER BY seq DESC LIMIT 1""",
+                (row['subject_id'],)).fetchone()
+            state = 'active'
+            if latest:
+                payload = json.loads(latest['payload_json'])
+                state = (payload['state'] if latest['event_type'] == 'inquiry.settled' else
+                    {'pause': 'paused', 'resume': 'active', 'stop': 'stopped'}[payload['action']])
+            if state not in ('completed', 'stopped'):
+                raise LatticeConflict('conversation is already controlled by an inquiry; attach its existing inquiry explicitly')
+        from .inquiry_groups import InquiryGroupStore
+        InquiryGroupStore(self.store)._assert_available(conn, conversation_id,
+            group_id=supervising_group_id, parent_conversation_id=parent_conversation_id)
+
+    def create(self, value: InquiryCreate, *, supervising_group_id=None):
         inquiry_id = 'inquiry_' + sha256_bytes(canonical_bytes([value.project_id, value.idempotency_key]))[:32]
         events = self.events(inquiry_id)
         # Defaults apply to new work. A lost acknowledgment must replay the
@@ -129,6 +161,10 @@ class InquiryStore:
         target = self.conversations.get(value.respondent_conversation_id, limit=1)
         if target['project_id'] != value.project_id or target['owning_task_ref'] != value.owning_task_ref:
             raise LatticeConflict('respondent is outside the declared project/owning task')
+        with self.store._connect() as conn:
+            self._assert_assignment_available(conn, value.respondent_conversation_id,
+                supervising_group_id=supervising_group_id,
+                parent_conversation_id=target['parent_conversation_id'])
         operator_id = value.operator_conversation_id
         role_binding = {}
         if operator_id:
@@ -150,13 +186,15 @@ class InquiryStore:
             raise LatticeConflict('operator and respondent must be different conversations')
         payload = {'request': request, 'operator_conversation_id': operator_id, **role_binding,
             'respondent_conversation_id': value.respondent_conversation_id}
+        if supervising_group_id is not None:
+            payload['supervising_group_id'] = supervising_group_id
         with self.store.transaction() as conn:
             # Recheck membership under the same single-writer boundary as admission.
-            for cid in (operator_id, value.respondent_conversation_id):
-                for row in conn.execute("SELECT payload_json FROM events WHERE event_type='inquiry.created'"):
-                    existing = json.loads(row[0])
-                    if cid in (existing['operator_conversation_id'], existing['respondent_conversation_id']):
-                        raise LatticeConflict('conversation is already controlled by an inquiry')
+            self._assert_assignment_available(conn, operator_id, role='operator',
+                supervising_group_id=supervising_group_id)
+            self._assert_assignment_available(conn, value.respondent_conversation_id,
+                supervising_group_id=supervising_group_id,
+                parent_conversation_id=target['parent_conversation_id'])
             self.store._event(conn, project_id=value.project_id, event_type='inquiry.created',
                 subject_type='inquiry', subject_id=inquiry_id, payload=payload)
         return self.get(inquiry_id)

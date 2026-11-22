@@ -79,6 +79,8 @@ Portable history references a `result.md` export when it exactly matches an incl
 
 The default Codex asker uses native prose and five scoped MCP tools: assignment, conversation reading, observation reading, diagnostics and actions. The executor binds an expiring operator session to one inquiry, asker round and active attempt, then revokes it when execution ends. The gateway admits operations before effects and reuses their receipts after lost acknowledgments; its credential cannot access the general operator API. Shell, web, workspace access and ambient integrations are disabled. Existing explicitly pinned structured-action routes remain supported.
 
+After an assignment completes or stops, a new explicit assignment can reuse its respondent conversation and retained answers. The earlier assignment and report remain closed; the new assignment has a distinct controller conversation. Unfinished assignments keep exclusive control, and a stopped group retains its reservation until cancellation is acknowledged. Controller conversations remain bound to their original assignments. This behavior requires a runtime containing assignment succession; source qualification alone does not activate it.
+
 Its official-SDK stdio adapter exposes assignment, conversation, observation, diagnostic and action tools using only the executor-supplied scoped credential. Gateway failures return their actual cause to the asker. The adapter accepts a loopback service endpoint and never reads the general owner token.
 
 ```bash
