@@ -271,7 +271,7 @@ def _assess_model_runs(runs_root: Path, *, limits=DEFAULT_LIMITS, historical_jou
     return {"run_count": run_count, "terminal_count": terminal_count, "journal_bytes": journal_bytes, "historical_diagnostic_count": historical_count, "unadmitted_initializer_count": initializer_count}
 
 
-def _historical_journals(connection: sqlite3.Connection, data_root: Path, journals: sqlite3.Connection, *, limits=DEFAULT_LIMITS) -> bool:
+def _historical_journals(connection: sqlite3.Connection, data_root: Path, journals: sqlite3.Connection, *, limits=DEFAULT_LIMITS, cas=None) -> bool:
     """Validate admitted ancestry on this read snapshot, allowing later work.
 
     HistoricalReceipts checks the publication frontier against retained CAS and
@@ -291,14 +291,14 @@ def _historical_journals(connection: sqlite3.Connection, data_root: Path, journa
         row_bytes=limits.row_bytes, path_bytes=limits.path_bytes, path_depth=limits.path_depth,
         spool_bytes=job.max_spool_bytes if job is not None else verifier.ValidationLimits().spool_bytes)
     with tempfile.TemporaryDirectory(prefix='lattice-diagnostic-history-', dir=job.directory if job is not None else None) as temporary, closing(verifier.validation_spool(Path(temporary)/'history.sqlite3', limits)) as spool:
-        history = verifier.HistoricalReceipts(connection, data_root, spool, temporary, limits).validate()
+        history = verifier.HistoricalReceipts(connection, data_root, spool, temporary, limits, cas=cas).validate()
     try:
         raw = verifier.document(pointer, limits)
     except FileNotFoundError as error:
         raise OSError('historical receipt pointer missing') from error
     if canonical_bytes(history['latest_receipt']) != raw:
         raise OSError('historical receipt pointer missing/rebound')
-    body = verifier.receipt_body(data_root, history['latest_receipt'], limits)
+    body = verifier.receipt_body(data_root, history['latest_receipt'], limits, cas=cas)
     for event in verifier.bounded_rows(connection, 'events', limits, 'WHERE seq<=? AND event_type=? ORDER BY seq', (body['through_seq'], 'attempt.journal')):
         membership = json.loads(event['payload_json'])
         if membership.get('evidence_contract') != 'lattice-provider-evidence/1':

@@ -936,3 +936,61 @@ def test_inherited_source_clock_checks_and_findings(clock_capture, tmp_path, kin
         clock = findings['latest_source_clock']
         assert clock['seal_clock_status'] == ('legacy-unknown' if kind == 'legacy' else 'epoch-utc-consistent')
         assert clock['sealed_epoch'] == (None if kind == 'legacy' else 1700000000.875)
+
+
+@pytest.mark.oracle
+@pytest.mark.parametrize('fault', [None, 'unobserved', 'rebound-content'])
+def test_historical_ancestry_from_observed_bytes_and_scoped_borrows(restore_chain, tmp_path, fault):
+    from contextlib import contextmanager
+    from tempfile import TemporaryDirectory
+
+    from lattice.snapshot_verification import ObservedRecoveryCAS
+
+    root = restore_chain['two']
+    baseline = check_restored(root)
+    pointer = (root/'acceptance/historical-restore.json').read_bytes()
+    current_receipt = json.loads(pointer)['content_ref'].removeprefix('lattice:blob/')
+    archived = tmp_path/'fixture-archive-contents'
+    (root/'blobs').rename(archived)
+    observed = {}
+    for path in archived.glob('*/*'):
+        raw = path.read_bytes()
+        observed[path.name] = (h(raw), len(raw))
+    if fault == 'unobserved':
+        observed.pop(current_receipt)
+
+    active = set()
+    requested = set()
+
+    @contextmanager
+    def borrow(sha):
+        requested.add(sha)
+        with TemporaryDirectory(dir=tmp_path, prefix='cas-lease-') as home:
+            member = Path(home)/'borrowed'
+            raw = (archived/sha[:2]/sha).read_bytes()
+            if fault == 'rebound-content' and sha == current_receipt:
+                body = json.loads(raw)
+                body['proof_limit'] = 'different explanatory text'
+                raw = canonical_bytes(body)
+            member.write_bytes(raw)
+            active.add(member)
+            try:
+                yield member
+            finally:
+                active.remove(member)
+
+    cas = ObservedRecoveryCAS(observed.get, borrow)
+    with closing(sqlite3.connect((root/'lattice.sqlite3').as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
+        db.execute('BEGIN')
+        if fault is None:
+            result = independent.verify_historical_restore(db, root/'blobs', pointer=pointer, cas=cas)
+            assert result == baseline
+            assert result['receipt_count'] == 2
+            assert set(observed) - requested  # Opaque objects need no individual download.
+        else:
+            error = {'unobserved': 'missing from completed byte evidence',
+                     'rebound-content': 'borrowed historical receipt CAS bytes differ'}[fault]
+            with pytest.raises(independent.SnapshotValidationError, match=error):
+                independent.verify_historical_restore(db, root/'blobs', pointer=pointer, cas=cas)
+    assert not active
+    assert not (root/'blobs').exists()

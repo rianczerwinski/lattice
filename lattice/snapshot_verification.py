@@ -13,7 +13,8 @@ No constructor certification or historical filesystem alias is consulted.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -370,7 +371,7 @@ def collect_refs(value):
             yield from collect_refs(child)
 
 
-def required_objects(sealed, spool, root, limits, *, membership=True):
+def required_objects(sealed, spool, root, limits, *, membership=True, cas=None):
     spool.execute('CREATE TABLE refs(digest TEXT PRIMARY KEY,structured INTEGER,native INTEGER)')
     def add(value, structured=0, native=0):
         if not isinstance(value, str) or not SHA.fullmatch(value):
@@ -382,7 +383,7 @@ def required_objects(sealed, spool, root, limits, *, membership=True):
     # Typed receipt bodies supply finite dependencies; arbitrary JSON blobs do
     # not become recursive metadata merely because they contain a CAS string.
     for reference in receipt_references(sealed, limits):
-        body = receipt_body(root, reference, limits)
+        body = receipt_body(root, reference, limits, cas=cas)
         add(reference['content_ref'][13:])
         for source in body['sources'].values():
             add(source['content_ref'][13:])
@@ -411,7 +412,7 @@ def required_objects(sealed, spool, root, limits, *, membership=True):
                     if row[column] is not None:
                         collect(strict_json_loads(row[column]))
     for ref, structured, native in spool.execute('SELECT digest,structured,native FROM refs WHERE structured=1 OR native=1 ORDER BY digest'):
-        raw = document(root / 'blobs' / ref[:2] / ref, limits)
+        raw = _read_cas_object(root, ref, limits, cas=cas)
         if digest(raw) != ref:
             fail('structured required CAS identity differs')
         value = strict_json_loads(raw)
@@ -429,11 +430,10 @@ def required_objects(sealed, spool, root, limits, *, membership=True):
                     if isinstance(leaf, str):
                         collect(leaf)
     for ref, in spool.execute('SELECT digest FROM refs ORDER BY digest'):
-        path = root / 'blobs' / ref[:2] / ref
         if membership:
             present = spool.execute('SELECT sha FROM files WHERE path=?', ('blobs/' + ref[:2] + '/' + ref,)).fetchone() == (ref,)
         else:
-            present = file_identity(path)[0] == ref
+            present = _cas_identity(root, ref, cas=cas)[0] == ref
         if not present:
             fail('required CAS missing/corrupt: ' + ref)
     if membership and (spool.execute('SELECT digest FROM refs EXCEPT SELECT digest FROM recovery').fetchone() or spool.execute('SELECT digest FROM recovery EXCEPT SELECT digest FROM refs').fetchone()):
@@ -441,10 +441,11 @@ def required_objects(sealed, spool, root, limits, *, membership=True):
 
 
 class Admissions:
-    def __init__(self, sealed, spool, root, limits, manifest, contracts, *, source_path=None, check_projections=True):
+    def __init__(self, sealed, spool, root, limits, manifest, contracts, *, source_path=None, check_projections=True, cas=None):
         self.db, self.spool, self.root, self.limits = sealed, spool, root, limits
         self.rows = iter(stream_rows(root, 'admissions.jsonl', manifest['streams']['admissions.jsonl'], limits, source_path=source_path))
         self.check_projections = check_projections
+        self.cas_source = cas
         self.ceiling = sealed.execute('SELECT coalesce(max(seq),0) FROM events').fetchone()[0]
         self.contracts = contracts
         self.count = 0
@@ -465,7 +466,7 @@ class Admissions:
             fail('admission CAS reference/size invalid')
         if receipt.get('sha256', ref[13:]) != ref[13:] or (key == 'ref' and receipt.get('sha256') != ref[13:]):
             fail('admission CAS address differs')
-        raw = document(self.root / 'blobs' / ref[13:15] / ref[13:], self.limits)
+        raw = _read_cas_object(self.root, ref[13:], self.limits, cas=self.cas_source)
         if len(raw) != size or digest(raw) != ref[13:]:
             fail('admission CAS bytes differ')
         return raw
@@ -660,28 +661,87 @@ def receipt_references(db, limits):
         yield {**publication, 'event_seq': event['seq']}
 
 
-def cas_path(root, descriptor):
+@dataclass(frozen=True)
+class ObservedRecoveryCAS:
+    """Two different inputs to native semantics over one immutable archive.
+
+    observed_identity(digest) returns (SHA-256, byte count) from the caller's
+    completed batched byte audit. borrow(digest) opens a context with one
+    actual local file for structured interpretation or ancestral SQLite.
+    The caller owns archive binding, validation of completed unit evidence
+    and local capacity. Neither callback is a substitute for the other.
+    """
+    observed_identity: Callable[[str], tuple[str, int] | None]
+    borrow: Callable[[str], AbstractContextManager[Path]]
+
+
+def _cas_identity(root, sha, *, cas=None):
+    if cas is None:
+        return file_identity(root / 'blobs' / sha[:2] / sha)
+    identity = cas.observed_identity(sha)
+    if (not isinstance(identity, tuple) or len(identity) != 2 or identity[0] != sha
+            or type(identity[1]) is not int or identity[1] < 0):
+        fail('required CAS missing from completed byte evidence: ' + sha)
+    return identity
+
+
+@contextmanager
+def _borrow_cas(root, sha, *, cas=None):
+    if cas is None:
+        yield root / 'blobs' / sha[:2] / sha
+    else:
+        with cas.borrow(sha) as path:
+            path = Path(path)
+            if not path.is_absolute() or path.resolve() != path:
+                fail('borrowed historical CAS path redirected')
+            yield path
+
+
+def _read_cas_object(root, sha, limits, *, cas=None):
+    if cas is not None and _cas_identity(root, sha, cas=cas)[1] > limits.document_bytes:
+        fail('document resource limit exceeded')
+    with _borrow_cas(root, sha, cas=cas) as path:
+        return document(path, limits)
+
+
+def _cas_descriptor(descriptor):
     ref, size = descriptor.get('content_ref'), descriptor.get('byte_count')
     if not isinstance(ref, str) or not ref.startswith('lattice:blob/') or not SHA.fullmatch(ref[13:]) or type(size) is not int or size < 0:
         fail('historical receipt CAS descriptor malformed')
-    path = root / 'blobs' / ref[13:15] / ref[13:]
-    if (root/'blobs').is_symlink() or path.parent.is_symlink():
+    return ref[13:], size
+
+
+def _check_receipt_member(root, descriptor, *, cas=None):
+    sha, size = _cas_descriptor(descriptor)
+    if cas is None and ((root/'blobs').is_symlink() or (root/'blobs'/sha[:2]).is_symlink()):
         fail('historical receipt CAS directory redirected')
-    if file_identity(path) != (ref[13:], size):
+    if _cas_identity(root, sha, cas=cas) != (sha, size):
         fail('historical receipt CAS bytes differ')
-    return path
+    return sha, size
 
 
-def cas_document(root, descriptor, limits):
-    raw = document(cas_path(root, descriptor), limits)
+@contextmanager
+def _receipt_member(root, descriptor, *, cas=None):
+    sha, size = _check_receipt_member(root, descriptor, cas=cas)
+    with _borrow_cas(root, sha, cas=cas) as path:
+        if cas is not None and (path.stat().st_size != size or file_identity(path) != (sha, size)):
+            fail('borrowed historical receipt CAS bytes differ')
+        yield path
+
+
+def cas_document(root, descriptor, limits, *, cas=None):
+    if _cas_descriptor(descriptor)[1] > limits.document_bytes:
+        fail('document resource limit exceeded')
+    with _receipt_member(root, descriptor, cas=cas) as path:
+        raw = document(path, limits)
     value = strict_json_loads(raw)
     if not isinstance(value, dict) or canonical_bytes(value) != raw:
         fail('historical receipt canonical document differs')
     return value
 
 
-def receipt_body(root, reference, limits):
-    body = cas_document(root, reference, limits)
+def receipt_body(root, reference, limits, *, cas=None):
+    body = cas_document(root, reference, limits, cas=cas)
     envelope = body.get('generated_object', {})
     validate_generated_object_envelope(envelope)
     if (set(body) != {'contract_version','generated_object','snapshot_artifact_id','sources','through_seq','policy','aliases','proof_limit'}
@@ -700,7 +760,7 @@ def receipt_body(root, reference, limits):
             fail('historical receipt source descriptor differs')
         if 'item_count' in source and (type(source['item_count']) is not int or source['item_count'] < 0):
             fail('historical receipt source count differs')
-        cas_path(root, source)
+        _check_receipt_member(root, source, cas=cas)
     expected = [{'ref':sources[n]['content_ref'],'revision':None,'sha256':sources[n]['content_ref'][13:]} for n in RESTORE_SOURCES]
     if envelope['sources'] != expected:
         fail('historical receipt generated source order/binding differs')
@@ -710,17 +770,18 @@ def receipt_body(root, reference, limits):
     return body
 
 
-def receipt_stream(root, source, name, limits, manifest=None):
+def receipt_stream(root, source, name, limits, manifest=None, *, cas=None):
     descriptor = {'path':name,'encoding':'canonical-jsonl-v1','sha256':source['content_ref'][13:],
                   'byte_count':source['byte_count'],'item_count':source['item_count']}
     if manifest is not None and manifest['streams'].get(name) != descriptor:
         fail('historical receipt manifest stream binding differs')
-    return stream_rows(root, name, descriptor, limits, source_path=cas_path(root, source))
+    with _receipt_member(root, source, cas=cas) as path:
+        yield from stream_rows(root, name, descriptor, limits, source_path=path)
 
 
-def receipt_manifest(root, body, limits):
+def receipt_manifest(root, body, limits, *, cas=None):
     sources = body['sources']
-    manifest = cas_document(root, sources['manifest'], limits)
+    manifest = cas_document(root, sources['manifest'], limits, cas=cas)
     envelope = manifest['generated_object']
     validate_generated_object_envelope(envelope)
     if (manifest.get('contract_version') != 'LatticeBackup/5.0' or manifest.get('schema_version') not in SUPPORTED_SCHEMAS
@@ -802,10 +863,11 @@ def _detached_row(source, table, row, observed, timestamp):
 
 class HistoricalReceipts:
     """Disk-backed, finite ledger-ordered ancestry; no recursive Python walk."""
-    def __init__(self, current, root, spool, temporary, limits):
+    def __init__(self, current, root, spool, temporary, limits, *, cas=None):
         self.current, self.root, self.spool, self.temporary, self.limits = current, root, spool, Path(temporary), limits
         spool.execute('CREATE TABLE receipts(id TEXT PRIMARY KEY,reference BLOB,event_seq INTEGER UNIQUE,done INTEGER DEFAULT 0)')
         self.latest = None
+        self.cas = cas
 
     def register(self, db, *, ceiling=None):
         last = None
@@ -884,14 +946,17 @@ class HistoricalReceipts:
         count, binding, latest_body = 0, hashlib.sha256(), None
         while item := self.spool.execute('SELECT id,reference FROM receipts WHERE done=0 ORDER BY event_seq LIMIT 1').fetchone():
             reference = strict_json_loads(item[1])
-            body = receipt_body(self.root,reference,self.limits)
-            manifest = receipt_manifest(self.root,body,self.limits)
+            body = receipt_body(self.root, reference, self.limits, cas=self.cas)
+            manifest = receipt_manifest(self.root, body, self.limits, cas=self.cas)
             sources = body['sources']
             # A source SQLite image is immutable only after byte admission from
             # the exact receipt descriptor; live destinations use caller-owned
             # read transactions instead.
-            database = cas_path(self.root,sources['database'])
-            with closing(job_connect(database.as_uri()+'?mode=ro&immutable=1',uri=True)) as source, closing(validation_spool(self.temporary/'receipt.sqlite3',self.limits)) as local:
+            with (
+                _receipt_member(self.root, sources['database'], cas=self.cas) as database,
+                closing(job_connect(database.as_uri()+'?mode=ro&immutable=1', uri=True)) as source,
+                closing(validation_spool(self.temporary/'receipt.sqlite3', self.limits)) as local,
+            ):
                 for name in ('latest','seen','refs'):
                     local.execute('DROP TABLE IF EXISTS ' + name)
                 source.execute('PRAGMA cache_size=-2048')
@@ -901,22 +966,27 @@ class HistoricalReceipts:
                 if body['through_seq'] != ceiling or reference['event_seq'] != ceiling + 1:
                     fail('historical finite event cursor/publication differs')
                 self.register(source,ceiling=reference['event_seq'])
-                equal_rows(receipt_references(source,self.limits),receipt_stream(self.root,sources['ancestors'],'ancestors.jsonl',self.limits), 'historical ancestor order/membership differs')
-                required_objects(source,local,self.root,self.limits,membership=False)
-                admissions = Admissions(source,local,self.root,self.limits,manifest,contracts,source_path=cas_path(self.root,sources['admissions']),check_projections=False)
+                with closing(receipt_stream(self.root, sources['ancestors'], 'ancestors.jsonl', self.limits, cas=self.cas)) as ancestors:
+                    equal_rows(receipt_references(source, self.limits), ancestors, 'historical ancestor order/membership differs')
+                required_objects(source, local, self.root, self.limits, membership=False, cas=self.cas)
                 # Stream descriptor and original CAS source must bind the same
                 # bytes before the independently interpreted rows are consumed.
                 for name in ('admissions','executions'):
                     descriptor = manifest['streams'][name+'.jsonl']
                     if (descriptor['sha256'],descriptor['byte_count'],descriptor['item_count']) != (sources[name]['content_ref'][13:],sources[name]['byte_count'],sources[name]['item_count']):
                         fail('historical receipt manifest stream binding differs')
-                admissions.validate()
+                with _receipt_member(self.root, sources['admissions'], cas=self.cas) as member:
+                    admissions = Admissions(source, local, self.root, self.limits, manifest, contracts,
+                                            source_path=member, check_projections=False, cas=self.cas)
+                    with closing(admissions.rows):
+                        admissions.validate()
                 local.execute('DROP TABLE IF EXISTS execution_members')
                 local.execute('CREATE TABLE execution_members(tbl TEXT,id TEXT,state TEXT,PRIMARY KEY(tbl,id))')
-                for row in receipt_stream(self.root,sources['executions'],'executions.jsonl',self.limits,manifest):
-                    if set(row) != {'table','id','state','disposition'} or row['disposition'] != 'historical-detached':
-                        fail('historical execution source disposition differs')
-                    local.execute('INSERT INTO execution_members VALUES(?,?,?)',(row['table'],row['id'],row['state']))
+                with closing(receipt_stream(self.root, sources['executions'], 'executions.jsonl', self.limits, manifest, cas=self.cas)) as executions:
+                    for row in executions:
+                        if set(row) != {'table','id','state','disposition'} or row['disposition'] != 'historical-detached':
+                            fail('historical execution source disposition differs')
+                        local.execute('INSERT INTO execution_members VALUES(?,?,?)',(row['table'],row['id'],row['state']))
                 expected_count = 0
                 for table,key in EXECUTION_KEYS.items():
                     for row in bounded_rows(source,table,self.limits):
@@ -938,7 +1008,8 @@ class HistoricalReceipts:
 
 
 def verify_historical_restore(connection: sqlite3.Connection, blobs_root: Path, *, pointer: bytes,
-                              limits: ValidationLimits = ValidationLimits(), spool_directory: Path | None = None) -> dict:
+                              limits: ValidationLimits = ValidationLimits(), spool_directory: Path | None = None,
+                              cas: ObservedRecoveryCAS | None = None) -> dict:
     """Validate a supplied, pinned destination generation and its CAS receipts.
 
     Caller owns a consistent read transaction (BEGIN before calling, then
@@ -947,6 +1018,8 @@ def verify_historical_restore(connection: sqlite3.Connection, blobs_root: Path, 
     alias or provider home is opened. This strict publication check accepts the
     receipt's detached generation, not a later explicit continuation generation.
     It does not validate supervisor/Store hook assembly or writable triggers.
+    When supplied, cas provides independently observed archived identities and
+    scoped actual files instead of a materialized local blobs tree.
     """
     if not connection.in_transaction:
         fail('historical restore requires a caller-pinned read transaction')
@@ -962,8 +1035,8 @@ def verify_historical_restore(connection: sqlite3.Connection, blobs_root: Path, 
         with recovery_temporary_directory(prefix='lattice-independent-restore-',dir=spool_directory) as temporary, closing(validation_spool(Path(temporary)/'spool.sqlite3',limits)) as spool:
             version = supported_schema(connection)
             contracts,counts = schema_and_ledger(connection,spool,{'schema_version':version},limits)
-            required_objects(connection,spool,root,limits,membership=False)
-            result = HistoricalReceipts(connection,root,spool,temporary,limits).validate()
+            required_objects(connection,spool,root,limits,membership=False,cas=cas)
+            result = HistoricalReceipts(connection,root,spool,temporary,limits,cas=cas).validate()
             if result['latest_receipt'] is None or result['latest_receipt'] != value:
                 fail('historical receipt pointer missing/rebound ledger authority')
             # The last admitted event must be this publication; a subsequent
