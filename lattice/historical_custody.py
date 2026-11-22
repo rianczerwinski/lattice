@@ -6,6 +6,7 @@ snapshot; they neither confer retirement permission nor change legacy clocks.
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
 import importlib.util
 import re
 import hashlib
@@ -14,6 +15,13 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+
+from .canonical import strict_json_loads, validate_generated_object_envelope
+
+CUSTODY_ADDRESS_V2 = "LatticeHistoricalAddress/2.0"
+CUSTODY_ALIAS_SCHEMA = "lattice-historical-address"
+MAX_ARCHIVE_HEADER = 1024 * 1024
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def _exact(path):
@@ -39,6 +47,103 @@ def _document(path):
 def alias_path(backups, address):
     address = Path(address).expanduser().absolute()
     return Path(backups).absolute().parent / 'acceptance' / 'historical-custody' / 'addresses' / (hashlib.sha256(os.fsencode(address)).hexdigest() + '.json')
+
+
+
+@dataclass(frozen=True)
+class ArchiveAddress:
+    """A retained original address, selected receipt and reader code identity."""
+
+    original_address: Path
+    receipt_ref: Path
+    receipt_sha256: str
+    reader_sha256: str
+    snapshot_sha256: str
+
+
+def read_archive_address(backups, address) -> ArchiveAddress | None:
+    """Read the additive custody alias without loading an archive backend."""
+    backups, address = _exact(backups), _exact(address)
+    if address.parent != backups:
+        raise OSError('archive address is outside its original backups directory')
+    path = _exact(alias_path(backups, address))
+    if not path.exists():
+        return None
+    value = _document(path)
+    if not isinstance(value, dict):
+        raise OSError('historical address binding is malformed')
+    if value.get('contract_version') == 'LatticeHistoricalAddress/1.0':
+        return None  # Frozen aliases remain owned by read_alias/restore_scope.
+    if set(value) != {'contract_version', 'original_address', 'receipt_ref', 'receipt_sha256',
+                      'reader_sha256', 'snapshot_sha256', 'generated_object'}:
+        raise OSError('historical archive address fields differ')
+    if value['contract_version'] != CUSTODY_ADDRESS_V2 or value['original_address'] != str(address):
+        raise OSError('historical archive address binding differs')
+    for name in ('receipt_sha256', 'reader_sha256', 'snapshot_sha256'):
+        if not isinstance(value[name], str) or not SHA256.fullmatch(value[name]):
+            raise OSError('historical archive address SHA-256 differs: ' + name)
+    ref = value['receipt_ref']
+    if not isinstance(ref, str) or not ref or '\x00' in ref:
+        raise OSError('historical archive receipt reference is malformed')
+    receipt = Path(ref)
+    if not receipt.is_absolute() or str(receipt) != ref or _exact(receipt) != receipt:
+        raise OSError('historical archive receipt requires its exact local address')
+    if not re.fullmatch(r'[0-9a-f]{64}\.json', receipt.name):
+        raise OSError('historical archive receipt requires its canonical JSON address')
+
+    envelope = value['generated_object']
+    validate_generated_object_envelope(envelope)
+    sources = [
+        {'ref': 'custody:receipt/' + receipt.stem, 'revision': None, 'sha256': value['receipt_sha256']},
+        {'ref': 'custody:archive-reader', 'revision': None, 'sha256': value['reader_sha256']},
+        {'ref': 'lattice:original-snapshot/' + address.name, 'revision': None, 'sha256': value['snapshot_sha256']},
+    ]
+    if (envelope['kind'] != CUSTODY_ALIAS_SCHEMA or envelope['role'] != 'canonical'
+            or envelope['schema'] != {'name': CUSTODY_ALIAS_SCHEMA, 'version': 2}
+            or envelope['subject'] != str(address) or envelope['sources'] != sources):
+        raise OSError('historical archive address envelope binding differs')
+    return ArchiveAddress(address, receipt, value['receipt_sha256'], value['reader_sha256'], value['snapshot_sha256'])
+
+
+@contextmanager
+def archive_address_scope(backups, address, *, open_archive, reader_sha256, authorized_scope, lease_fds=()):
+    """Open the configured D reader and independently bind the original header.
+
+    The caller supplies an installed, verified reader closure and operation
+    authority. The alias selects a receipt but cannot select code, credentials,
+    a repository or inherited reservation. The yielded session remains owned
+    by custody and must run the caller's recovery inside this context.
+    """
+    address = _exact(address)
+    if address.exists():
+        raise OSError('the original local generation still owns this address')
+    selected = read_archive_address(backups, address)
+    if selected is None:
+        raise OSError('historical address has no typed custody receipt')
+    if reader_sha256 != selected.reader_sha256:
+        raise OSError('historical archive reader closure differs')
+    with open_archive(selected.receipt_ref, selected.receipt_sha256,
+                      authorized_scope=authorized_scope, lease_fds=lease_fds) as archive:
+        # Bind actual original bytes before giving any application code access.
+        # The caller's native authorized_scope and lease remain unchanged.
+        raw = bytearray()
+        with archive.open_member('snapshot.json') as stream:
+            while True:
+                bound = min(65536, MAX_ARCHIVE_HEADER + 1 - len(raw))
+                block = stream.read(bound)
+                if not isinstance(block, bytes) or len(block) > bound:
+                    raise OSError('historical archive returned an invalid binary header stream')
+                if not block:
+                    break
+                raw.extend(block)
+                if len(raw) > MAX_ARCHIVE_HEADER:
+                    raise OSError('historical archive snapshot header exceeds its read limit')
+        if hashlib.sha256(raw).hexdigest() != selected.snapshot_sha256:
+            raise OSError('historical archive original snapshot bytes differ')
+        header = strict_json_loads(bytes(raw))
+        if not isinstance(header, dict) or header.get('contract_version') != 'LatticeBackup/4.0':
+            raise OSError('typed custody archive must contain the original Backup/4 header')
+        yield archive, header
 
 
 def read_alias(backups, address):
