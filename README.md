@@ -22,7 +22,7 @@ lattice open
 lattice doctor
 ```
 
-The installed runtime is `0.3.1-6197f51c1a59-2d7eb2f7fe9d`, with conversation and durable-run readiness independently observed, maintenance released, and the cumulative-work CLI available. Corpus-dependent reservations still require successful Octopus coverage; command availability does not establish that coverage. The scheduled backup retains its configured Backup/5 backend while incremental repository integration and production resource calibration continue. Source validation does not qualify installed behavior.
+The installed service runtime is `0.3.1-6197f51c1a59-2d7eb2f7fe9d`, with conversation and durable-run readiness independently observed, maintenance released, and the cumulative-work CLI available. Corpus-dependent reservations still require successful Octopus coverage. The scheduled backup has its own pinned runtime, `0.3.1-451126869dbd-cc1fe26c960d`, and uses its existing directory-backup configuration. Its latest recorded attempt exceeded the disk-estimation deadline. The source supports an incremental repository backend, which still requires full-size resource and recovery qualification before scheduler activation.
 
 Submit an ordinary model call as a one-node graph through the same boundary used by compound workflows:
 
