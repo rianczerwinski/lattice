@@ -63,7 +63,7 @@ export function groupState(group: InquiryGroup): string {
     completed: 'Completed', needs_attention: 'Needs assistance' }[group.state] ?? group.state);
 }
 
-export function controlIntent(previous: GroupControlIntent | undefined, group: InquiryGroup,
+export function controlIntent(previous: GroupControlIntent | undefined, group: Pick<InquiryGroup, 'revision'>,
   action: GroupControlAction, key: () => string = () => crypto.randomUUID()): GroupControlIntent {
   // A changed read projection cannot turn a lost acknowledgement into another
   // operation. The original admitted request keeps its revision and identity.
@@ -72,7 +72,7 @@ export function controlIntent(previous: GroupControlIntent | undefined, group: I
   };
 }
 
-export function controlStateObserved(group: InquiryGroup, intent: GroupControlIntent): boolean {
+export function controlStateObserved(group: Pick<InquiryGroup, 'state'>, intent: GroupControlIntent): boolean {
   return group.state === ({ pause: 'paused', resume: 'active', stop: 'stopped' }[intent.action]);
 }
 

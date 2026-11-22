@@ -653,7 +653,7 @@ test('durable child: context follows its execution, rejects stale results and su
 test('delegated inquiry: failed reads stay distinct from empty state and controls follow terminal state', async ({ page }) => {
   await installDeterministicLattice(page);
   let unavailable = true;
-  const lane = { inquiry_id: 'inquiry_planted', state: 'active', phase: 'respondent_running',
+  const lane = { inquiry_id: 'inquiry_planted', state: 'active', phase: 'respondent_running', event_cursor: 41,
     operator_conversation_id: 'conversation_asker', respondent_conversation_id: 'conversation_respondent',
     request: { assignment: 'Obtain a counterexample before revising the proposal.', owning_task_ref: 'task:planted-inquiry' },
     report: '<img src=x onerror=alert(1)>Retained evidence.', last_event: null };
@@ -662,6 +662,7 @@ test('delegated inquiry: failed reads stay distinct from empty state and control
     if (route.request().method() === 'GET') return unavailable ? json(route, { detail: 'planted inquiry outage' }, 503) : json(route, { items: [lane] });
     const request = route.request().postDataJSON();
     actions.push(request.action);
+    lane.event_cursor++;
     lane.state = { pause: 'paused', resume: 'active', stop: 'stopped' }[request.action as 'pause' | 'resume' | 'stop'];
     lane.phase = lane.state === 'active' ? 'respondent_running' : lane.state;
     return json(route, lane);
@@ -730,6 +731,51 @@ test('delegated inquiry: drafts and lost creation acknowledgement retain the exa
   await expect.poll(() => sent.length).toBe(2);
   expect(sent[1]).toEqual(sent[0]);
   expect(sent[0].owning_task_ref).toBe('task:inquiry-creation');
+});
+
+test('delegated inquiry: lost control acknowledgment cannot overwrite a later human resume', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const lane = { inquiry_id: 'inquiry_retained_control', state: 'active', phase: 'respondent_running', event_cursor: 41,
+    operator_conversation_id: 'conversation_asker', respondent_conversation_id: 'conversation_respondent',
+    request: { assignment: 'Keep the accepted request distinct from later direction.', owning_task_ref: 'task:retained-control' },
+    report: null, last_event: null };
+  const requests: Array<Record<string, unknown>> = [];
+  const admitted = new Set<string>();
+  let effects = 0;
+  await page.route('**/api/v1/inquiries**', async route => {
+    if (route.request().method() === 'GET') return json(route, { items: [lane] });
+    const request = route.request().postDataJSON(); requests.push(request);
+    const key = String(request.idempotency_key);
+    if (!admitted.has(key)) {
+      admitted.add(key); effects++; lane.event_cursor++;
+      lane.state = 'paused'; lane.phase = 'paused';
+    }
+    if (requests.length === 1) {
+      // A different human acts after admission but before this browser learns
+      // its result. Replaying the old receipt must not apply another pause.
+      lane.state = 'active'; lane.phase = 'respondent_running'; lane.event_cursor++;
+      return route.abort('connectionreset');
+    }
+    return json(route, lane);
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Retained standalone control');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  await surface.getByRole('button', { name: 'Pause asker', exact: true }).click();
+  await expect(surface.getByRole('alert')).toContainText(/Could not (confirm pause|pause this inquiry)/);
+  await surface.getByRole('button', { name: 'Refresh inquiries' }).click();
+  await expect(surface.getByRole('alert')).toContainText(/Could not (confirm pause|pause this inquiry)/);
+  await page.reload();
+  await surface.getByRole('button', { name: 'Retry pause request', exact: true }).click();
+  await expect(surface.getByRole('alert')).toContainText('original pause request was handled');
+  expect(requests).toHaveLength(2); expect(requests[1]).toEqual(requests[0]);
+  expect(requests[0].expected_event_cursor).toBe(41); expect(effects).toBe(1);
+  await expect(surface.getByRole('button', { name: 'Pause asker', exact: true })).toBeVisible();
+  await surface.getByRole('button', { name: 'Pause asker', exact: true }).click();
+  await expect(surface.getByRole('button', { name: 'Resume asker', exact: true })).toBeVisible();
+  expect(requests).toHaveLength(3); expect(requests[2].idempotency_key).not.toBe(requests[0].idempotency_key);
+  expect(requests[2].expected_event_cursor).toBe(43); expect(effects).toBe(2);
 });
 
 function supervisionFixture(id = 'group_planted'): InquiryGroup {

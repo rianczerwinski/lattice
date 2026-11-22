@@ -7,8 +7,8 @@
 
   export let projectId: string;
   export let selectedConversationId: string | null = null;
-  type Inquiry = { inquiry_id: string; state: string; phase: string; operator_conversation_id: string; respondent_conversation_id: string; report: string | null; request: { assignment: string; owning_task_ref: string }; last_event: { kind: string; action?: { rationale: string } } | null };
-  type Saved = { assignment: string; authorization: string; pending: Record<string, unknown> | null; groupControls?: Record<string, GroupControlIntent> };
+  type Inquiry = { inquiry_id: string; state: string; phase: string; event_cursor: number; operator_conversation_id: string; respondent_conversation_id: string; report: string | null; request: { assignment: string; owning_task_ref: string }; last_event: { kind: string; action?: { rationale: string } } | null };
+  type Saved = { assignment: string; authorization: string; pending: Record<string, unknown> | null; groupControls?: Record<string, GroupControlIntent>; inquiryControls?: Record<string, GroupControlIntent> };
   const storageKey = `lattice.inquiries.v1:${projectId}`;
   let items: Inquiry[] = [];
   let groups: InquiryGroup[] = [];
@@ -16,6 +16,8 @@
   let groupControlErrors: Record<string, string> = {};
   let groupBusy = new Set<string>();
   let groupControls: Record<string, GroupControlIntent> = {};
+  let inquiryControls: Record<string, GroupControlIntent> = {};
+  let inquiryControlErrors: Record<string, string> = {};
   let loading = true;
   let error = '';
   let liveError = '';
@@ -36,7 +38,7 @@
 
   function save(): boolean {
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ assignment, authorization, pending, groupControls } satisfies Saved));
+      localStorage.setItem(storageKey, JSON.stringify({ assignment, authorization, pending, groupControls, inquiryControls } satisfies Saved));
       persistenceError = '';
       return true;
     } catch (cause: unknown) {
@@ -58,6 +60,12 @@
         if (destroyed) return;
         if (inquiries.status === 'fulfilled' && Array.isArray(inquiries.value.items)) {
           items = inquiries.value.items; error = '';
+          let reconciled = false;
+          for (const item of items) {
+            const intent = inquiryControls[item.inquiry_id];
+            if (intent && controlStateObserved(item, intent)) { delete inquiryControls[item.inquiry_id]; reconciled = true; }
+          }
+          if (reconciled) { inquiryControls = { ...inquiryControls }; save(); }
         } else error = `Inquiries unavailable: ${inquiries.status === 'rejected' ? failure(inquiries.reason) : 'response has no item list'}`;
         if (supervision.status === 'fulfilled') {
           groups = supervision.value; groupError = '';
@@ -75,11 +83,23 @@
 
   async function control(item: Inquiry, action: 'pause' | 'resume' | 'stop') {
     busy = item.inquiry_id;
+    delete inquiryControlErrors[item.inquiry_id]; inquiryControlErrors = { ...inquiryControlErrors };
+    const intent = controlIntent(inquiryControls[item.inquiry_id], { revision: item.event_cursor }, action);
+    inquiryControls = { ...inquiryControls, [item.inquiry_id]: intent };
+    // As with group controls, an explicit stop remains available when browser
+    // storage is unavailable. The server's receipt remains authoritative.
+    save();
     try {
-      await post(`/api/v1/inquiries/${encodeURIComponent(item.inquiry_id)}/control`, { action, idempotency_key: crypto.randomUUID() });
-      await refresh();
-    } catch (cause: unknown) { error = `Could not ${action} this inquiry: ${failure(cause)}`; }
-    finally { busy = ''; }
+      const result = await post<Inquiry>(`/api/v1/inquiries/${encodeURIComponent(item.inquiry_id)}/control`, intent);
+      delete inquiryControls[item.inquiry_id]; inquiryControls = { ...inquiryControls }; save();
+      if (!controlStateObserved(result, intent)) inquiryControlErrors = { ...inquiryControlErrors,
+        [item.inquiry_id]: `The original ${action} request was handled; the asker is now ${label(result.phase)}. Review its current state before a new control.` };
+    } catch (cause: unknown) {
+      if (cause instanceof ApiError && [400, 409, 422].includes(cause.status)) {
+        delete inquiryControls[item.inquiry_id]; inquiryControls = { ...inquiryControls }; save();
+      }
+      inquiryControlErrors = { ...inquiryControlErrors, [item.inquiry_id]: `Could not confirm ${action}: ${failure(cause)}` };
+    } finally { await refresh(); busy = ''; }
   }
 
   async function controlGroup(group: InquiryGroup, action: GroupControlAction) {
@@ -135,6 +155,11 @@
               !Object.values(saved.groupControls).every(validControl)) throw new Error('Unsupported saved supervision controls');
           groupControls = saved.groupControls;
         }
+        if (saved.inquiryControls !== undefined) {
+          if (!saved.inquiryControls || typeof saved.inquiryControls !== 'object' || Array.isArray(saved.inquiryControls) ||
+              !Object.values(saved.inquiryControls).every(validControl)) throw new Error('Unsupported saved asker controls');
+          inquiryControls = saved.inquiryControls;
+        }
       }
     } catch (cause: unknown) { persistenceError = `Saved inquiry draft unavailable: ${failure(cause)}`; }
     void refresh();
@@ -189,10 +214,11 @@
       <p class="assignment">{item.request.assignment}</p>
       <nav aria-label="Inquiry conversations"><a href={link(item.respondent_conversation_id)}>Respondent conversation</a><a href={link(item.operator_conversation_id)}>Asker conversation</a></nav>
       {#if item.last_event?.action?.rationale}<p>{item.last_event.action.rationale}</p>{/if}
+      {#if inquiryControlErrors[item.inquiry_id]}<p role="alert" class="surface-failure">{inquiryControlErrors[item.inquiry_id]}</p>{/if}
       <div class="actions">
-        {#if item.state === 'active'}<button disabled={Boolean(busy)} on:click={() => control(item, 'pause')}>Pause asker</button>{/if}
-        {#if item.state === 'paused' || item.state === 'needs_attention'}<button disabled={Boolean(busy)} on:click={() => control(item, 'resume')}>Resume asker</button>{/if}
-        {#if !['completed', 'stopped'].includes(item.state)}<button disabled={Boolean(busy)} on:click={() => control(item, 'stop')}>Stop inquiry</button>{/if}
+        {#if item.state === 'active'}<button disabled={Boolean(busy)} on:click={() => control(item, 'pause')}>{inquiryControls[item.inquiry_id]?.action === 'pause' ? 'Retry pause request' : 'Pause asker'}</button>{/if}
+        {#if item.state === 'paused' || item.state === 'needs_attention'}<button disabled={Boolean(busy)} on:click={() => control(item, 'resume')}>{inquiryControls[item.inquiry_id]?.action === 'resume' ? 'Retry resume request' : 'Resume asker'}</button>{/if}
+        {#if !['completed', 'stopped'].includes(item.state)}<button disabled={Boolean(busy)} on:click={() => control(item, 'stop')}>{inquiryControls[item.inquiry_id]?.action === 'stop' ? 'Retry stop request' : 'Stop inquiry'}</button>{/if}
       </div>
       {#if item.report}<details open={item.state === 'needs_attention'}><summary>{item.state === 'completed' ? 'Result' : 'Latest report'}</summary><div class="markdown">{@html renderMarkdown(item.report)}</div></details>{/if}
     </article>
