@@ -337,6 +337,64 @@ def test_staged_journal_uses_native_semantics_in_place(lattice_env, tmp_path, mo
     assert not list(working.iterdir())
 
 
+@pytest.mark.parametrize('fault', [None, 'receipt', 'plans', 'late-close'])
+def test_archive_journal_batch_preserves_exact_ordinal_and_waits_for_closure(tmp_path, fault):
+    stage = tmp_path / 'private-batch'
+    members = {}
+    for journal in ('alpha', 'alpha-extra'):
+        prefix = f'model-runs/{journal}/'
+        for name in ('start.json', 'stdout.log', 'stderr.log', 'progress.jsonl'):
+            path = stage / prefix / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = canonical_bytes({'event': 'start', 'invocation_id': journal}) if name == 'start.json' else b''
+            path.write_bytes(data)
+            members[prefix + name] = data
+    descriptor, _, _ = archive(tmp_path, members=members)
+    calls = []
+    with open_catalogue(descriptor) as catalogue:
+        plans = list(backup4_stream.archive_journal_plans(catalogue, max_bytes=1024**2, max_files=32))
+        assert [(plan['ordinal'], plan['journal']) for plan in plans] == [(0, 'alpha-extra'), (1, 'alpha')]
+        session = SimpleNamespace(active=True, members=catalogue, snapshot='1' * 64,
+                                  scope=SimpleNamespace(repository_id='2' * 64),
+                                  receipt_digest='3' * 64, manifest_digest='4' * 64)
+        proof = {'contract': 'CustodyBackup4JournalBatch/1', 'snapshot': session.snapshot,
+                 'repositoryId': session.scope.repository_id, 'receiptSha256': session.receipt_digest,
+                 'manifestSha256': session.manifest_digest, 'plans': plans,
+                 'fileCount': len(members), 'logicalBytes': sum(map(len, members.values())),
+                 'selectorSha256': '5' * 64, 'nativeOutputSha256': '6' * 64}
+        if fault == 'receipt':
+            proof['receiptSha256'] = '0' * 64
+        elif fault == 'plans':
+            proof['plans'] = list(reversed(plans))
+
+        @contextmanager
+        def reader(opened, requested, *, byte_limit):
+            assert opened is session and requested == plans and byte_limit == 1024**2
+            calls.append('staged')
+            try:
+                yield SimpleNamespace(root=stage, proof=proof)
+            finally:
+                calls.append('closed')
+            if fault == 'late-close':
+                raise OSError('native custody scope refused late settlement')
+
+        def run():
+            return backup4_stream.assess_archive_journal_batch(
+                session, iter(plans), read_journal_batch=reader, journal_census=None, byte_limit=1024**2,
+                max_bytes=1024**2, max_files=32,
+            )
+
+        if fault is None:
+            result = run()
+            assert result['custody'] == proof
+            assert [(r['ordinal'], r['journal'], r['journal_state']) for r in result['journals']] == [
+                (0, 'alpha-extra', 'ordinary'), (1, 'alpha', 'ordinary')]
+        else:
+            with pytest.raises(OSError, match='late settlement' if fault == 'late-close' else 'differs from the requested'):
+                run()
+        assert calls == ['staged', 'closed']
+
+
 @pytest.mark.parametrize('changed', [False, True])
 def test_source_free_terminal_journal_checks_the_native_continuation_binding(lattice_env, tmp_path, changed):
     env = lattice_env

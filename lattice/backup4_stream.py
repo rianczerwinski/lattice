@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import gzip
 import hashlib
-from itertools import groupby
+from itertools import groupby, islice
 import os
 from pathlib import Path
 import sqlite3
@@ -521,6 +521,54 @@ def _archive_journal_plans(catalogue, limits, *, max_bytes, max_files):
                'members_sha256': digest.hexdigest()}
 
 
+def archive_journal_plans(catalogue, *, max_bytes, max_files, limits=DEFAULT_LIMITS):
+    """Enumerate the canonical contiguous journal plans used by native custody."""
+    if type(max_bytes) is not int or max_bytes < 0 or type(max_files) is not int or not 1 <= max_files <= 4096:
+        raise ValueError('finite per-journal byte and file caps required')
+    plans = _archive_journal_plans(catalogue, limits, max_bytes=max_bytes, max_files=max_files)
+    for ordinal, plan in enumerate(plans):
+        yield {'ordinal': ordinal, **plan}
+
+
+def assess_archive_journal_batch(
+    session, journal_plans, *, read_journal_batch, journal_census, byte_limit,
+    max_bytes, max_files, ancestry_checked=False, limits=DEFAULT_LIMITS,
+):
+    """Return provisional native verdicts only after the verified batch closes.
+
+    The operator selects a contiguous range from archive_journal_plans and
+    supplies the pinned application admission and ancestry census. The custody
+    context proves selection and bytes and rechecks the private stage on exit.
+    This unit does not admit a whole-archive proof or a final journal checkpoint.
+    """
+    catalogue = session.members
+    if not session.active or catalogue is None:
+        raise OSError('journal assessment requires the exact open archive and catalogue')
+    # CustodyBackup4JournalBatch/1 admits at most 128 journal plans.
+    plans = [dict(plan) for plan in islice(journal_plans, 129)]
+    if not 1 <= len(plans) <= 128:
+        raise ValueError('journal assessment needs a bounded custody batch')
+    with read_journal_batch(session, plans, byte_limit=byte_limit) as batch:
+        proof = batch.proof
+        binding = {**_archive_receipt_binding(session), 'contract': 'CustodyBackup4JournalBatch/1',
+                   'fileCount': sum(plan['file_count'] for plan in plans),
+                   'logicalBytes': sum(plan['byte_count'] for plan in plans)}
+        if (not isinstance(proof, dict) or any(proof.get(key) != value for key, value in binding.items())
+                or canonical_bytes(proof.get('plans')) != canonical_bytes(plans)
+                or not _digest(proof.get('selectorSha256')) or not _digest(proof.get('nativeOutputSha256'))):
+            raise OSError('staged journal proof differs from the requested archive batch')
+        verdicts = []
+        for plan in plans:
+            report = assess_staged_journal(
+                catalogue, plan['journal'], batch.root, journal_census=journal_census,
+                ancestry_checked=ancestry_checked, max_bytes=max_bytes, max_files=max_files, limits=limits,
+            )
+            if (report['file_count'], report['byte_count']) != (plan['file_count'], plan['byte_count']):
+                raise OSError('staged journal result differs from its exact plan')
+            verdicts.append({'ordinal': plan['ordinal'], **report})
+    return {'custody': proof, 'journals': verdicts}
+
+
 def iter_archive_journals(
     connection, catalogue, open_member, cas, workspace, *, admission, archive_input_sha256,
     verifier_sha256, max_bytes, max_files, admitted_prefix=(), admit_journal=None, limits=DEFAULT_LIMITS,
@@ -552,10 +600,9 @@ def iter_archive_journals(
     pending = object()
     prior = next(committed, pending)
     with archive_journal_census(connection, catalogue, open_member, cas, workspace, limits=limits) as (census, historical):
-        plans = _archive_journal_plans(catalogue, limits, max_bytes=max_bytes, max_files=max_files)
-        for ordinal, plan in enumerate(plans):
-            base = {'contract_version': 'LatticeArchiveJournalCheck/1.0',
-                    'input_sha256': input_sha256, 'ordinal': ordinal, **plan}
+        plans = archive_journal_plans(catalogue, max_bytes=max_bytes, max_files=max_files, limits=limits)
+        for plan in plans:
+            base = {'contract_version': 'LatticeArchiveJournalCheck/1.0', 'input_sha256': input_sha256, **plan}
             if prior is not pending:
                 if (not isinstance(prior, dict) or set(prior) != set(base) | {'journal_state'}
                         or prior['journal_state'] not in ('ordinary', 'initializer', 'terminal', 'historical')
