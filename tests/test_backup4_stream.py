@@ -15,8 +15,8 @@ from lattice.backup4_catalogue import build_catalogue, open_catalogue, seal_cata
 from lattice.backup4_stream import (
     archive_cas_scope, archive_journal_census, assess_archive_application, assess_journal,
     assess_required_blobs,
-    decode_database, iter_archive_journals,
-    verified_database,
+    decode_catalogued_database, decode_database, iter_archive_journals,
+    materialize_archive_catalogue, verified_database,
 )
 from lattice.canonical import canonical_bytes
 from lattice.execution import checkpoint
@@ -60,6 +60,84 @@ def opener(raw, *, late_error=False):
         if late_error:
             raise OSError('native dump final status failed')
     return open_member
+
+
+def test_archive_catalogue_materialization_feeds_one_verified_decoder_scope(tmp_path, monkeypatch):
+    descriptor, raw, expected = archive(tmp_path)
+    source = Path(descriptor['catalogue']['path'])
+    member = source.read_bytes()
+    source.rename(tmp_path / 'held-original-catalogue')
+    (tmp_path / 'backups').rename(tmp_path / 'held-original-snapshot')
+    target = tmp_path / 'archive-catalogue.sqlite'
+    decoded = tmp_path / 'archive-image.sqlite'
+
+    class Archive:
+        @contextmanager
+        def open_catalogue_bytes(self):
+            yield io.BytesIO(member)
+
+    session = Archive()
+    session.descriptor = descriptor
+    admitted_sizes = []
+
+    @contextmanager
+    def admit(path, size):
+        assert path == tmp_path
+        admitted_sizes.append(size)
+        yield
+
+    proof = materialize_archive_catalogue(session, target, admission=admit)
+    assert proof['proof_scope'] == 'catalogue-image-only'
+    assert proof['sha256'] == hashlib.sha256(member).hexdigest()
+    assert target.read_bytes() == member and target.stat().st_mode & 0o777 == 0o600
+    assert not target.with_name(target.name + '.partial').exists()
+    with open_catalogue(descriptor, catalogue_path=target) as catalogue:
+        def reject_duplicate(*args, **kwargs):
+            pytest.fail('an already verified custody catalogue was reopened during decoding')
+        monkeypatch.setattr(backup4_stream, 'open_catalogue', reject_duplicate)
+        result = decode_catalogued_database(catalogue, opener(raw), decoded, admission=admit)
+    assert result['proof_scope'] == 'database-image-only'
+    assert decoded.read_bytes() == expected
+    assert admitted_sizes == [len(member) + (1024**2), len(expected) + (1024**2)]
+
+
+@pytest.mark.parametrize('fault', ['capacity', 'late-exit', 'changed-bytes', 'occupied'])
+def test_catalogue_never_publishes_rejected_input(tmp_path, fault):
+    descriptor, _, _ = archive(tmp_path)
+    member = Path(descriptor['catalogue']['path']).read_bytes()
+    destination = tmp_path / 'archive-catalogue.sqlite'
+    opened = []
+    if fault == 'occupied':
+        destination.write_bytes(b'previous result')
+
+    class Archive:
+        @contextmanager
+        def open_catalogue_bytes(self):
+            opened.append(True)
+            delivered = bytes([member[0] ^ 1]) + member[1:] if fault == 'changed-bytes' else member
+            yield io.BytesIO(delivered)
+            if fault == 'late-exit':
+                raise OSError('archive catalogue native close refused')
+
+    @contextmanager
+    def admit(*args):
+        if fault == 'capacity':
+            raise OSError('archive catalogue space unavailable')
+        yield
+
+    session = Archive()
+    session.descriptor = descriptor
+    with pytest.raises(OSError):
+        materialize_archive_catalogue(session, destination, admission=admit)
+    if fault == 'occupied':
+        assert destination.read_bytes() == b'previous result'
+    else:
+        assert not destination.exists()
+    assert bool(opened) == (fault in {'late-exit', 'changed-bytes'})
+    partial = destination.with_name(destination.name + '.partial')
+    assert partial.exists() == bool(opened)
+    if partial.exists():
+        assert partial.stat().st_size <= len(member)
 
 
 def test_stream_decode_needs_no_original_or_compressed_local_copy(tmp_path):

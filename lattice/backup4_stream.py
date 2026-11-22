@@ -18,7 +18,9 @@ import stat
 import tempfile
 
 from . import diagnostics
-from .backup4_catalogue import _digest, _exact, _get, _regular, _token, open_catalogue
+from .backup4_catalogue import (
+    CONTRACT, MAX_DATABASE_BYTES, _digest, _exact, _get, _regular, _token, open_catalogue,
+)
 from .canonical import canonical_bytes, strict_json_loads
 from .snapshot_index import (
     DEFAULT_LIMITS, SnapshotIndex, SnapshotResourceRefusal, check_resources, checked_path,
@@ -56,71 +58,103 @@ class _MemberBytes:
             raise OSError('archive member differs from original catalogue')
 
 
-def decode_database(descriptor, open_member, destination, *, admission, catalogue_path=None):
-    """Recover one logical image without storing a compressed second copy.
-
-    ``open_member(name)`` is D's context-managed binary reader. Its successful
-    exit (including native final status) is REQUIRED before publication. The
-    caller binds its exact immutable archive context separately; this result
-    proves only the original compressed and decoded image identities.
-
-    ``admission(path, planned_bytes)`` holds the existing native volume lease.
-    No fallback bypasses it. Only one B-sized partial image is written. A failed
-    partial remains for diagnosis; an existing destination/partial is refused,
-    never overwritten or silently counted as completed. The owning durable job
-    records the successful returned unit before starting application assessment.
-    """
-    destination = _exact(destination)
+@contextmanager
+def _private_archive_output(destination):
     partial = destination.with_name(destination.name + '.partial')
-    with open_catalogue(descriptor, catalogue_path=catalogue_path) as db:
-        binding = _get(db, 'intent')['binding']
-        logical = binding['database']
-        if destination.is_relative_to(Path(binding['source']).absolute()):
-            raise ValueError('recovery output must stay outside original source')
-        row = db.execute('SELECT byte_count,sha256 FROM entry WHERE path=?', (logical['path'],)).fetchone()
-        if row is None:
-            raise OSError('original compressed database member missing')
-        compressed = {'byte_count': row[0], 'sha256': row[1]}
-        with admission(destination.parent, logical['byte_count'] + PUBLICATION_BYTES):
-            if destination.exists() or destination.is_symlink():
-                raise FileExistsError('recovered image destination already exists')
-            # Open our exact partial privately and exclusively, even with a
-            # permissive caller umask. Source/archive bytes are never modified.
-            fd = os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-            digest, size = hashlib.sha256(), 0
-            with os.fdopen(fd, 'wb') as output:
-                with open_member(logical['path']) as raw:
-                    member = _MemberBytes(raw, compressed)
-                    with gzip.GzipFile(fileobj=member, mode='rb') as decoded:
-                        while block := decoded.read(min(BLOCK_BYTES, logical['byte_count'] - size + 1)):
-                            check_resources()
-                            size += len(block)
-                            if size > logical['byte_count']:
-                                raise OSError('decoded database exceeds original logical size')
-                            digest.update(block)
-                            output.write(block)
-                    member.complete()
-                    if size != logical['byte_count'] or digest.hexdigest() != logical['sha256']:
-                        raise OSError('decoded database differs from original logical identity')
-                # A reader may refuse only on context exit after stdout EOF.
-                # Do not publish until that final native result is accepted.
-                output.flush()
-                os.fsync(output.fileno())
-            if not stat.S_ISREG(partial.lstat().st_mode) or partial.lstat().st_nlink != 1:
-                raise OSError('recovered image partial ownership differs')
-            # link is an exclusive same-volume publication, never replacement.
-            # This links only our new private partial, NEVER original history.
-            os.link(partial, destination, follow_symlinks=False)
-            partial.unlink()
-            directory = os.open(destination.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-            return {'proof_scope': 'database-image-only', 'path': str(destination),
-                    'byte_count': size, 'sha256': digest.hexdigest(), 'compressed': compressed,
-                    'planned_peak_bytes': logical['byte_count'] + PUBLICATION_BYTES}
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError('recovered image destination already exists')
+    fd = os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as output:
+        yield output
+        output.flush()
+        os.fsync(output.fileno())
+    saved = partial.lstat()
+    if not stat.S_ISREG(saved.st_mode) or saved.st_nlink != 1:
+        raise OSError('recovered image partial ownership differs')
+    # Only the new private partial is linked. Never replace an existing result.
+    os.link(partial, destination, follow_symlinks=False)
+    partial.unlink()
+    directory = os.open(destination.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
+
+def _recovery_destination(destination, original):
+    destination = _exact(destination)
+    if destination.is_relative_to(Path(original).absolute()):
+        raise ValueError('recovery output must stay outside original source')
+    return destination
+
+
+def materialize_archive_catalogue(archive, destination, *, admission):
+    """Stage the exact catalogue from an already bound custody archive session.
+
+    The owning operation accounts for the copy and admits reusable state.
+    This result proves member bytes. The archive's catalogue_scope must still
+    open and validate original declarations before interpreting any payload.
+    """
+    descriptor = archive.descriptor
+    if descriptor.get('contract_version') != CONTRACT or descriptor.get('proof_scope') != 'original-declarations-only':
+        raise ValueError('unsupported archive catalogue descriptor')
+    expected = descriptor['catalogue']
+    destination = _recovery_destination(destination, descriptor['intent']['binding']['source'])
+    if destination == Path(expected['path']):
+        raise ValueError('archive catalogue destination must differ from the original catalogue')
+    size, sha = expected['byte_count'], expected['sha256']
+    if type(size) is not int or not 1 <= size <= MAX_DATABASE_BYTES or not _digest(sha):
+        raise OSError('archive catalogue requires a bounded byte identity')
+    with admission(destination.parent, size + PUBLICATION_BYTES):
+        with _private_archive_output(destination) as output:
+            with archive.open_catalogue_bytes() as raw:
+                member = _MemberBytes(raw, expected)
+                while block := member.read(BLOCK_BYTES):
+                    output.write(block)
+                member.complete()
+    return {'proof_scope': 'catalogue-image-only', 'path': str(destination),
+            'byte_count': size, 'sha256': sha, 'planned_peak_bytes': size + PUBLICATION_BYTES}
+
+
+def decode_database(descriptor, open_member, destination, *, admission, catalogue_path=None):
+    """Open the descriptor's exact catalogue and recover one logical image."""
+    with open_catalogue(descriptor, catalogue_path=catalogue_path) as catalogue:
+        return decode_catalogued_database(catalogue, open_member, destination, admission=admission)
+
+
+def decode_catalogued_database(catalogue, open_member, destination, *, admission):
+    """Decode one gzip image using an already independently verified catalogue.
+
+    Use this while custody's catalogue_scope is active. A second catalogue
+    validation is unnecessary. Commit the result only after the member's late
+    native exit has succeeded. Existing outputs and partials are refused.
+    """
+    binding = _get(catalogue, 'intent')['binding']
+    destination = _recovery_destination(destination, binding['source'])
+    logical = binding['database']
+    row = catalogue.execute('SELECT byte_count,sha256 FROM entry WHERE path=?', (logical['path'],)).fetchone()
+    if row is None:
+        raise OSError('original compressed database member missing')
+    compressed = {'byte_count': row[0], 'sha256': row[1]}
+    digest, size = hashlib.sha256(), 0
+    with admission(destination.parent, logical['byte_count'] + PUBLICATION_BYTES):
+        with _private_archive_output(destination) as output:
+            with open_member(logical['path']) as raw:
+                member = _MemberBytes(raw, compressed)
+                with gzip.GzipFile(fileobj=member, mode='rb') as decoded:
+                    while block := decoded.read(min(BLOCK_BYTES, logical['byte_count'] - size + 1)):
+                        check_resources()
+                        size += len(block)
+                        if size > logical['byte_count']:
+                            raise OSError('decoded database exceeds original logical size')
+                        digest.update(block)
+                        output.write(block)
+                member.complete()
+                if size != logical['byte_count'] or digest.hexdigest() != logical['sha256']:
+                    raise OSError('decoded database differs from original logical identity')
+    return {'proof_scope': 'database-image-only', 'path': str(destination),
+            'byte_count': size, 'sha256': digest.hexdigest(), 'compressed': compressed,
+            'planned_peak_bytes': logical['byte_count'] + PUBLICATION_BYTES}
 
 
 @contextmanager
