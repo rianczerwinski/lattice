@@ -11,7 +11,10 @@ import pytest
 
 from lattice import diagnostics
 from lattice.backup4_catalogue import build_catalogue, open_catalogue, seal_catalogue
-from lattice.backup4_stream import archive_journal_census, assess_journal, assess_required_blobs, decode_database, verified_database
+from lattice.backup4_stream import (
+    archive_journal_census, assess_journal, assess_required_blobs, decode_database, iter_archive_journals,
+    verified_database,
+)
 from lattice.canonical import canonical_bytes
 from lattice.execution import checkpoint
 from lattice.execution.journal import finish_run_journal
@@ -301,3 +304,75 @@ def test_native_required_blobs_are_compared_to_both_inventory_and_readback(latti
             message = 'completed archive byte evidence' if fault == 'unobserved' else 'absent from the original inventory'
             with pytest.raises(OSError, match=message):
                 assess_required_blobs(db, catalogue, cas, tmp_path)
+
+
+def test_archive_journal_interruption_resumes_an_exact_admitted_prefix(lattice_env, tmp_path, monkeypatch):
+    from lattice.snapshot_verification import ObservedRecoveryCAS
+
+    root = lattice_env['config'].data_root
+    journals = [fail_before_checkpoint(lattice_env, monkeypatch)[1] for _ in range(2)]
+    members = {path.relative_to(root).as_posix(): path.read_bytes()
+               for journal in journals for path in journal.root.iterdir()}
+    frozen = tmp_path / 'frozen.sqlite'
+    with lattice_env['store']._connect() as source, closing(sqlite3.connect(frozen)) as target:
+        source.backup(target)
+    descriptor, compressed, _ = archive(tmp_path, decoded=frozen.read_bytes(), members=members)
+    recovered = tmp_path / 'recovered.sqlite'
+    decode_database(descriptor, opener(compressed), recovered, admission=admitted)
+    root.rename(tmp_path / 'source-unavailable')
+    requested = []
+
+    @contextmanager
+    def member(name):
+        requested.append(name)
+        yield io.BytesIO(members[name])
+
+    cas = ObservedRecoveryCAS(lambda _: None, lambda _: pytest.fail('fixture has no ancestral CAS'))
+
+    @contextmanager
+    def run(**changes):
+        options = dict(admission=admitted, archive_input_sha256='1' * 64, verifier_sha256='2' * 64,
+                       max_bytes=1024**2, max_files=32)
+        options.update(changes)
+        with open_catalogue(descriptor) as catalogue, verified_database(catalogue, recovered) as (db, _):
+            with closing(iter_archive_journals(db, catalogue, member, cas, tmp_path, **options)) as outcomes:
+                yield outcomes
+
+    with run() as interrupted:
+        first = next(interrupted)
+    assert first['journal_state'] == 'initializer'
+    assert first['ordinal'] == 0
+    assert len(requested) == first['file_count']
+    assert all(name.startswith('model-runs/' + first['journal'] + '/') for name in requested)
+
+    requested.clear()
+    with run(admitted_prefix=[first]) as resumed:
+        outcomes = list(resumed)
+    assert outcomes[0] == first
+    assert [outcome['ordinal'] for outcome in outcomes] == [0, 1]
+    assert {outcome['journal'] for outcome in outcomes} == {journal.root.name for journal in journals}
+    assert all(name.startswith('model-runs/' + outcomes[1]['journal'] + '/') for name in requested)
+    assert len(requested) == outcomes[1]['file_count']
+
+    requested.clear()
+    for changes in (dict(archive_input_sha256='f' * 64, admitted_prefix=[first]),
+                    dict(admitted_prefix=[outcomes[1]]),
+                    dict(admitted_prefix=[{**first, 'ordinal': False}])):
+        with pytest.raises(OSError, match='prefix differs'):
+            with run(**changes) as results:
+                next(results)
+        assert not requested
+    with pytest.raises(OSError, match='prefix exceeds'):
+        with run(admitted_prefix=[*outcomes, first]) as results:
+            list(results)
+    assert not requested
+
+
+@pytest.mark.parametrize('name', ['model-runs', 'model-runs/one'])
+def test_journal_plan_refuses_a_namespace_file_in_place_of_a_directory(tmp_path, name):
+    from lattice.backup4_stream import _archive_journal_plans
+    from lattice.snapshot_index import DEFAULT_LIMITS
+
+    descriptor, _, _ = archive(tmp_path, members={name: b'not a journal directory'})
+    with open_catalogue(descriptor) as catalogue, pytest.raises(OSError, match='directory|inside a journal'):
+        list(_archive_journal_plans(catalogue, DEFAULT_LIMITS, max_bytes=1024**2, max_files=10))

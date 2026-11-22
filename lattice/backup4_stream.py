@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import gzip
 import hashlib
+from itertools import groupby
 import os
 from pathlib import Path
 import sqlite3
@@ -17,8 +18,8 @@ import stat
 import tempfile
 
 from . import diagnostics
-from .backup4_catalogue import _exact, _get, _regular, open_catalogue
-from .canonical import strict_json_loads
+from .backup4_catalogue import _digest, _exact, _get, _regular, open_catalogue
+from .canonical import canonical_bytes, strict_json_loads
 from .snapshot_index import DEFAULT_LIMITS, SnapshotIndex, SnapshotResourceRefusal, check_resources, checked_path, job_connect
 
 BLOCK_BYTES = 1024**2
@@ -321,3 +322,88 @@ def archive_journal_census(connection, catalogue, open_member, cas, workspace, *
         )
         diagnostics._admitted_journals(connection, index.connection)
         yield index.connection, historical
+
+
+def _archive_journal_plans(catalogue, limits, *, max_bytes, max_files):
+    """Stable, finite file groups from the already verified original catalogue."""
+    if catalogue.execute("SELECT 1 FROM entry WHERE path='model-runs'").fetchone():
+        raise OSError('original model-runs must be a directory')
+    rows = catalogue.execute(
+        "SELECT path,sha256,byte_count,mode FROM entry "
+        "WHERE path>='model-runs/' AND path<'model-runs0' ORDER BY path COLLATE BINARY"
+    )
+
+    def identity(row):
+        parts = checked_path(row[0], limits).split('/', 2)
+        if len(parts) != 3:
+            raise OSError('original model-runs files must be inside a journal')
+        return parts[1]
+
+    for name, members in groupby(rows, key=identity):
+        digest = hashlib.sha256()
+        count = size = 0
+        for path, sha, byte_count, mode in members:
+            check_resources()
+            digest.update(canonical_bytes([path, sha, byte_count, mode]) + b'\n')
+            count += 1
+            size += byte_count
+            if count > max_files or size > max_bytes:
+                raise SnapshotResourceRefusal('journal exceeds declared file or byte cap')
+        yield {'journal': name, 'file_count': count, 'byte_count': size,
+               'members_sha256': digest.hexdigest()}
+
+
+def iter_archive_journals(
+    connection, catalogue, open_member, cas, workspace, *, admission, archive_input_sha256,
+    verifier_sha256, max_bytes, max_files, admitted_prefix=(), limits=DEFAULT_LIMITS,
+):
+    """Yield archive-bound journal outcomes in verified catalogue order.
+
+    The installed caller supplies the exact archive/namespace evidence digest,
+    verifier closure and a previously admitted prefix from its existing durable
+    operation. Each yielded record covers one checked journal. A caller may
+    admit it as a resume unit only after the separate native member reader has
+    successfully closed. Whole namespace and recovery are separate outcomes.
+    """
+    if not _digest(archive_input_sha256) or not _digest(verifier_sha256):
+        raise ValueError('exact archive and verifier binding digests required')
+    if type(max_bytes) is not int or max_bytes < 0 or type(max_files) is not int or not 1 <= max_files <= 4096:
+        raise ValueError('finite per-journal byte and file caps required')
+    binding = _get(catalogue, 'intent')['binding']
+    input_sha256 = hashlib.sha256(canonical_bytes({
+        'archive': archive_input_sha256,
+        'verifier': verifier_sha256,
+        'snapshot': binding['controls']['snapshot.json']['sha256'],
+        'inventory': binding['inventory']['sha256'],
+        'database': binding['database']['sha256'],
+        'max_bytes': max_bytes,
+        'max_files': max_files,
+        'limits': {key: getattr(limits, key) for key in ('document_bytes', 'path_bytes', 'path_depth', 'row_bytes')},
+    })).hexdigest()
+    committed = iter(admitted_prefix)
+    pending = object()
+    prior = next(committed, pending)
+    with archive_journal_census(connection, catalogue, open_member, cas, workspace, limits=limits) as (census, historical):
+        plans = _archive_journal_plans(catalogue, limits, max_bytes=max_bytes, max_files=max_files)
+        for ordinal, plan in enumerate(plans):
+            base = {'contract_version': 'LatticeArchiveJournalCheck/1.0',
+                    'input_sha256': input_sha256, 'ordinal': ordinal, **plan}
+            if prior is not pending:
+                if (not isinstance(prior, dict) or set(prior) != set(base) | {'journal_state'}
+                        or prior['journal_state'] not in ('ordinary', 'initializer', 'terminal', 'historical')
+                        or canonical_bytes(prior) != canonical_bytes({**base, 'journal_state': prior['journal_state']})):
+                    raise OSError('admitted journal prefix differs from the current archive proof input')
+                outcome = prior
+                prior = next(committed, pending)
+            else:
+                report = assess_journal(
+                    catalogue, plan['journal'], open_member, workspace,
+                    admission=admission, journal_census=census, ancestry_checked=historical,
+                    max_bytes=max_bytes, max_files=max_files, limits=limits,
+                )
+                if (report['file_count'], report['byte_count']) != (plan['file_count'], plan['byte_count']):
+                    raise OSError('verified journal differs from its original plan')
+                outcome = {**base, 'journal_state': report['journal_state']}
+            yield outcome
+        if prior is not pending:
+            raise OSError('admitted journal prefix exceeds the original roster')
