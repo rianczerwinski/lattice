@@ -535,6 +535,23 @@ def iter_archive_journals(
             raise OSError('admitted journal prefix exceeds the original roster')
 
 
+def _archive_receipt_binding(session):
+    return {'snapshot': session.snapshot, 'repositoryId': session.scope.repository_id,
+            'receiptSha256': session.receipt_digest, 'manifestSha256': session.manifest_digest}
+
+
+def _check_archive_namespace_proof(session, proof):
+    binding = {
+        **_archive_receipt_binding(session),
+        'contract': 'CustodyBackup4ArchiveNamespace/1',
+        'scope': 'namespace-and-file-metadata-only',
+        'directoryNamespaceSha256': session.namespace['sha256'],
+    }
+    if (not isinstance(proof, dict) or any(proof.get(key) != value for key, value in binding.items())
+            or not _digest(proof.get('listingSha256'))):
+        raise OSError('verified custody namespace belongs to another archive session')
+
+
 @contextmanager
 def verify_archive_journal_namespace(
     session, workspace, *, assess_namespace, maximum_listing_bytes,
@@ -592,23 +609,44 @@ def verify_archive_journal_namespace(
                 scratch_database_bytes=scratch_database_bytes, on_progress=on_progress,
                 on_verified_directory=record_directory,
             )
-            binding = {
-                'contract': 'CustodyBackup4ArchiveNamespace/1',
-                'scope': 'namespace-and-file-metadata-only',
-                'snapshot': session.snapshot,
-                'repositoryId': session.scope.repository_id,
-                'receiptSha256': session.receipt_digest,
-                'manifestSha256': session.manifest_digest,
-                'directoryNamespaceSha256': session.namespace['sha256'],
-            }
-            if (not isinstance(proof, dict) or any(proof.get(key) != value for key, value in binding.items())
-                    or not _digest(proof.get('listingSha256'))):
-                raise OSError('verified custody namespace belongs to another archive session')
+            _check_archive_namespace_proof(session, proof)
             reported_count = proof.get('directoryCount')
             if not root_seen or count != expected_count or type(reported_count) is not int or reported_count != count:
                 raise OSError('verified custody directory population differs from its seal')
             with closing(db.execute('SELECT name FROM verified_journal_dirs ORDER BY name')) as rows:
                 yield proof, (row[0] for row in rows)
+
+
+def native_archive_application_input(session, namespace, coverage):
+    """Bind the complete native custody proofs to this application input.
+
+    Obtain both proof objects from the installed custody verifiers in the
+    enclosing archive and catalogue context. This check binds the results of
+    those verifiers, including the complete ordered unit chain, so a previous
+    journal checkpoint cannot be replayed under a different archive audit.
+    """
+    if not session.active or session.members is None:
+        raise OSError('application proof needs an active archive and catalogue')
+    _check_archive_namespace_proof(session, namespace)
+    archive = {
+        **_archive_receipt_binding(session), 'archiveRoot': str(session.original_root),
+        'catalogueSha256': session.descriptor['catalogue']['sha256'],
+    }
+    if (not isinstance(coverage, dict) or coverage.get('contract') != 'CustodyBackup4PayloadCoverage/1'
+            or coverage.get('scope') != 'all-original-file-bytes' or coverage.get('archive') != archive
+            or not _digest(coverage.get('planSha256'))):
+        raise OSError('complete custody payload coverage belongs to another archive session or proof scope')
+    accepted = coverage.get('acceptedUnitSha256')
+    if not isinstance(accepted, list) or not accepted or not all(_digest(digest) for digest in accepted):
+        raise OSError('complete custody payload coverage lacks a settled unit chain')
+    sealed = session.seal['original']
+    for field in ('fileCount', 'logicalBytes'):
+        for proof in (namespace, coverage):
+            if type(proof.get(field)) is not int or proof[field] != sealed[field]:
+                raise OSError('custody archive population differs from its original seal')
+    if type(namespace.get('directoryCount')) is not int or namespace['directoryCount'] != sealed['directoryCount']:
+        raise OSError('custody archive directory population differs from its original seal')
+    return hashlib.sha256(canonical_bytes({'namespace': namespace, 'payload': coverage})).hexdigest()
 
 
 def assess_archive_application(

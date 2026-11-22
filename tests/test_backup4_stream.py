@@ -601,6 +601,55 @@ def test_archive_journal_namespace_reuses_the_exact_closed_custody_listing(tmp_p
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize('fault', [None, 'different-original', 'different-receipt',
+                                   'different-catalogue', 'partial', 'count', 'unsettled', 'listing'])
+def test_native_archive_input_binds_complete_matching_custody_proofs(tmp_path, fault):
+    from lattice.backup4_stream import native_archive_application_input
+
+    session = SimpleNamespace(
+        active=True, members=object(), original_root=tmp_path/'offline-original',
+        snapshot='1' * 64, scope=SimpleNamespace(repository_id='2' * 64),
+        receipt_digest='3' * 64, manifest_digest='4' * 64,
+        namespace={'sha256': '5' * 64}, descriptor={'catalogue': {'sha256': '6' * 64}},
+        seal={'original': {'fileCount': 7, 'logicalBytes': 100, 'directoryCount': 2}},
+    )
+    binding = {'snapshot': session.snapshot, 'repositoryId': session.scope.repository_id,
+               'receiptSha256': session.receipt_digest, 'manifestSha256': session.manifest_digest}
+    namespace = {'contract': 'CustodyBackup4ArchiveNamespace/1',
+                 'scope': 'namespace-and-file-metadata-only', **binding,
+                 'directoryNamespaceSha256': session.namespace['sha256'], 'listingSha256': '7' * 64,
+                 'fileCount': 7, 'logicalBytes': 100, 'directoryCount': 2}
+    coverage = {'contract': 'CustodyBackup4PayloadCoverage/1', 'scope': 'all-original-file-bytes',
+                'archive': {**binding, 'archiveRoot': str(session.original_root), 'catalogueSha256': '6' * 64},
+                'planSha256': '8' * 64, 'acceptedUnitSha256': ['9' * 64],
+                'fileCount': 7, 'logicalBytes': 100}
+    if fault == 'different-original':
+        coverage['archive']['archiveRoot'] = str(tmp_path/'another-original')
+    elif fault == 'different-receipt':
+        coverage['archive']['receiptSha256'] = '0' * 64
+    elif fault == 'different-catalogue':
+        coverage['archive']['catalogueSha256'] = '0' * 64
+    elif fault == 'partial':
+        coverage['scope'] = 'one-cut'
+    elif fault == 'count':
+        coverage['fileCount'] = 6
+    elif fault == 'unsettled':
+        coverage['acceptedUnitSha256'] = []
+    elif fault == 'listing':
+        namespace['listingSha256'] = ''
+    if fault is not None:
+        with pytest.raises(OSError, match='archive|coverage'):
+            native_archive_application_input(session, namespace, coverage)
+        return
+
+    expected = hashlib.sha256(canonical_bytes({'namespace': namespace, 'payload': coverage})).hexdigest()
+    assert native_archive_application_input(session, namespace, coverage) == expected
+    assert native_archive_application_input(session, namespace, {**coverage, 'acceptedUnitSha256': ['a' * 64]}) != expected
+    session.members = None
+    with pytest.raises(OSError, match='active archive and catalogue'):
+        native_archive_application_input(session, namespace, coverage)
+
+
 def test_archive_application_accepts_custody_directory_order_without_changing_resume_order(lattice_env, tmp_path):
     from lattice import snapshot
     from lattice.snapshot_verification import ObservedRecoveryCAS
