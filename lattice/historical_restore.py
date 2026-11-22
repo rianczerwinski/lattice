@@ -8,7 +8,7 @@ does not independently authorize a restore.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import fcntl
 from itertools import zip_longest
@@ -50,19 +50,30 @@ def blob_path(blobs, descriptor, resolver=None):
     return path
 
 
-def _document(blobs, descriptor, limits, resolver=None):
-    path = blob_path(blobs, descriptor, resolver)
-    raw = read_bounded_document(path, limits)
+@contextmanager
+def _scoped_blob(blobs, descriptor, resolver, cas):
+    if cas is None:
+        yield blob_path(blobs, descriptor, resolver)
+    else:
+        from .snapshot_verification import _receipt_member
+        with _receipt_member(blobs.parent, descriptor, cas=cas) as path:
+            yield path
+
+
+def _document(blobs, descriptor, limits, resolver=None, *, cas=None):
+    if cas is not None and type(descriptor.get('byte_count')) is int and descriptor['byte_count'] > limits.document_bytes:
+        raise SnapshotResourceRefusal('historical receipt document exceeds byte budget')
+    with _scoped_blob(blobs, descriptor, resolver, cas) as path:
+        raw = read_bounded_document(path, limits)
     value = strict_json_loads(raw)
     if canonical_bytes(value) != raw:
         raise OSError('historical receipt document is not canonical')
     return value
 
 
-def _rows(blobs, descriptor, limits, resolver=None):
-    path = blob_path(blobs, descriptor, resolver)
+def _rows(blobs, descriptor, limits, resolver=None, *, cas=None):
     count = 0
-    with path.open('rb') as stream:
+    with _scoped_blob(blobs, descriptor, resolver, cas) as path, path.open('rb') as stream:
         while raw := stream.readline(limits.row_bytes + 1):
             if len(raw) > limits.row_bytes:
                 raise SnapshotResourceRefusal('historical receipt row exceeds byte budget')
@@ -75,13 +86,15 @@ def _rows(blobs, descriptor, limits, resolver=None):
         raise OSError('historical receipt stream count differs')
 
 
-def iter_receipt_references(connection, blobs, *, limits=DEFAULT_LIMITS, blob_resolver=None):
+def iter_receipt_references(connection, blobs, *, limits=DEFAULT_LIMITS, blob_resolver=None, cas=None):
     """Bounded, connection-taking immutable receipt enumeration, in ledger order.
 
     The caller owns the SQLite generation. No live Store connection is opened.
     Bodies are byte-admitted before decoding; file dependencies stream hashes.
     This verifies receipt identity, not independent append-ledger consistency.
     """
+    if blob_resolver is not None and cas is not None:
+        raise ValueError('historical CAS reader and local resolver cannot be combined')
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='events' AND type='table'").fetchone():
         return
     query = "SELECT seq,subject_id,payload_sha256,octet_length(payload_json),CASE WHEN octet_length(payload_json)<=? THEN payload_json END FROM events WHERE event_type=? ORDER BY seq"
@@ -92,7 +105,7 @@ def iter_receipt_references(connection, blobs, *, limits=DEFAULT_LIMITS, blob_re
         publication = strict_json_loads(raw)
         if canonical_bytes(publication) != encoded or hashlib.sha256(encoded).hexdigest() != payload_sha or publication.get('contract_version') != CONTRACT or publication.get('artifact_id') != identity:
             raise OSError('historical receipt ledger publication differs')
-        body = _document(blobs, publication, limits, blob_resolver)
+        body = _document(blobs, publication, limits, blob_resolver, cas=cas)
         envelope = body.get('generated_object', {})
         validate_generated_object_envelope(envelope)
         if body.get('contract_version') != CONTRACT or envelope.get('artifact_id') != identity or envelope.get('schema') != {'name': 'lattice-historical-restore', 'version': 1} or envelope.get('role') != 'canonical' or body.get('policy') != 'detached-history-explicit-continuation-only':
@@ -103,8 +116,12 @@ def iter_receipt_references(connection, blobs, *, limits=DEFAULT_LIMITS, blob_re
         if envelope.get('sources') != [{'ref': sources[name]['content_ref'], 'revision': None, 'sha256': _digest(sources[name]['content_ref'])} for name in DEPENDENCIES]:
             raise OSError('historical receipt envelope sources differ')
         for source in sources.values():
-            blob_path(blobs, source, blob_resolver)
-        manifest = _document(blobs, sources['manifest'], limits, blob_resolver)
+            if cas is None:
+                blob_path(blobs, source, blob_resolver)
+            else:
+                from .snapshot_verification import _check_receipt_member
+                _check_receipt_member(blobs.parent, source, cas=cas)
+        manifest = _document(blobs, sources['manifest'], limits, blob_resolver, cas=cas)
         if (manifest.get('generated_object', {}).get('artifact_id') != body.get('snapshot_artifact_id')
                 or manifest.get('database', {}).get('sha256') != _digest(sources['database']['content_ref'])
                 or manifest.get('database', {}).get('byte_count') != sources['database']['byte_count']):
@@ -116,19 +133,20 @@ def iter_receipt_references(connection, blobs, *, limits=DEFAULT_LIMITS, blob_re
         yield {'contract_version': CONTRACT, 'artifact_id': identity, 'content_ref': publication['content_ref'], 'byte_count': publication['byte_count'], 'event_seq': seq}
 
 
-def receipt_blob_dependencies(connection, blobs, *, limits=DEFAULT_LIMITS, blob_resolver=None):
+def receipt_blob_dependencies(connection, blobs, *, limits=DEFAULT_LIMITS, blob_resolver=None, cas=None):
     """Typed closure for receipt bodies and their finite stream/image sources."""
-    for reference in iter_receipt_references(connection, blobs, limits=limits, blob_resolver=blob_resolver):
+    for reference in iter_receipt_references(connection, blobs, limits=limits, blob_resolver=blob_resolver, cas=cas):
         yield _digest(reference['content_ref'])
-        body = _document(blobs, reference, limits, blob_resolver)
+        body = _document(blobs, reference, limits, blob_resolver, cas=cas)
         for source in body['sources'].values():
             yield _digest(source['content_ref'])
         # Ancestors must be ledger-admitted too, not arbitrary file pointers.
-        for ancestor in _rows(blobs, body['sources']['ancestors'], limits, blob_resolver):
-            found = connection.execute("SELECT 1 FROM events WHERE event_type=? AND subject_id=? AND seq<?", (EVENT, ancestor['artifact_id'], reference['event_seq'])).fetchone()
-            if not found:
-                raise OSError('historical receipt ancestor lacks ledger admission')
-            yield _digest(ancestor['content_ref'])
+        with closing(_rows(blobs, body['sources']['ancestors'], limits, blob_resolver, cas=cas)) as ancestors:
+            for ancestor in ancestors:
+                found = connection.execute("SELECT 1 FROM events WHERE event_type=? AND subject_id=? AND seq<?", (EVENT, ancestor['artifact_id'], reference['event_seq'])).fetchone()
+                if not found:
+                    raise OSError('historical receipt ancestor lacks ledger admission')
+                yield _digest(ancestor['content_ref'])
 
 
 def _ro(path):

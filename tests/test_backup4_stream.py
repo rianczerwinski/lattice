@@ -11,7 +11,7 @@ import pytest
 
 from lattice import diagnostics
 from lattice.backup4_catalogue import build_catalogue, open_catalogue, seal_catalogue
-from lattice.backup4_stream import assess_journal, decode_database, verified_database
+from lattice.backup4_stream import archive_journal_census, assess_journal, assess_required_blobs, decode_database, verified_database
 from lattice.canonical import canonical_bytes
 from lattice.execution import checkpoint
 from lattice.execution.journal import finish_run_journal
@@ -150,11 +150,16 @@ def test_source_free_journal_preserves_native_admission_and_reader_closure(latti
         if fault == 'late-exit':
             raise OSError('native journal member failed at exit')
 
-    with closing(sqlite3.connect(':memory:')) as census, env['store']._connect() as db:
+    from lattice.snapshot_verification import ObservedRecoveryCAS
+
+    cas = ObservedRecoveryCAS(lambda _: None, lambda _: pytest.fail('unexpected CAS loan'))
+    with env['store']._connect() as db:
         db.execute('BEGIN')
-        diagnostics._admitted_journals(db, census)
         run.root.rename(tmp_path / 'original-hidden')
-        with open_catalogue(descriptor) as catalogue:
+        with open_catalogue(descriptor) as catalogue, archive_journal_census(
+            db, catalogue, member, cas, workspace,
+        ) as (census, historical):
+            assert not historical
             kwargs = dict(admission=admitted, journal_census=census, max_files=32,
                           max_bytes=0 if fault == 'cap' else 1024**2)
             if fault is None:
@@ -240,3 +245,59 @@ def test_decoded_sqlite_keeps_native_state_and_a_pinned_read(lattice_env, tmp_pa
             with pytest.raises(OSError, match=message):
                 with verified_database(catalogue, image):
                     pytest.fail('invalid recovered image was exposed')
+
+
+@pytest.mark.parametrize('fault', [None, 'unobserved', 'unlisted', 'unsupported-history-pointer'])
+def test_native_required_blobs_are_compared_to_both_inventory_and_readback(lattice_env, tmp_path, fault):
+    from conftest import completed_invocation
+    from lattice.snapshot_verification import ObservedRecoveryCAS
+
+    completed_invocation(lattice_env, 'Fixture request.', 'Independently planted output.')
+    root = lattice_env['config'].data_root
+    baseline = diagnostics.assess_data_root(root)
+    assert baseline['referenced_blob_count'] > 0
+    selected = hashlib.sha256(b'Independently planted output.').hexdigest()
+    members = {path.relative_to(root).as_posix(): path.read_bytes()
+               for path in (root/'blobs').glob('*/*') if path.is_file()}
+    observed = {name.rsplit('/', 1)[1]: (hashlib.sha256(raw).hexdigest(), len(raw)) for name, raw in members.items()}
+    assert selected in observed
+    if fault == 'unobserved':
+        observed.pop(selected)
+    elif fault == 'unlisted':
+        members.pop(f'blobs/{selected[:2]}/{selected}')
+    elif fault == 'unsupported-history-pointer':
+        members['acceptance/historical-restore.json'] = b'{}'
+
+    @contextmanager
+    def borrow(_digest):
+        pytest.fail('opaque objects must be verified by the completed batch, not individually staged')
+        yield
+
+    frozen = tmp_path/'fixture.sqlite'
+    with lattice_env['store']._connect() as db, closing(sqlite3.connect(frozen)) as output:
+        db.backup(output)
+    descriptor, compressed, _ = archive(tmp_path, decoded=frozen.read_bytes(), members=members,
+                                       state_digest=baseline['state_digest'])
+    recovered = tmp_path/'decoded.sqlite'
+    decode_database(descriptor, opener(compressed), recovered, admission=admitted)
+    root.rename(tmp_path/'source-unavailable')
+    cas = ObservedRecoveryCAS(observed.get, borrow)
+    with open_catalogue(descriptor) as catalogue, verified_database(catalogue, recovered) as (db, _):
+        if fault is None:
+            result = assess_required_blobs(db, catalogue, cas, tmp_path)
+            assert result['proof_scope'] == 'required-blobs-only'
+            assert result['referenced_blob_count'] == baseline['referenced_blob_count']
+            assert result['referenced_blob_bytes'] == baseline['referenced_blob_bytes']
+            assert len(result['required_blobs_sha256']) == 64
+        elif fault == 'unsupported-history-pointer':
+            @contextmanager
+            def member(path):
+                yield io.BytesIO(members[path])
+
+            with pytest.raises(OSError, match='pointer has no ledger authority'):
+                with archive_journal_census(db, catalogue, member, cas, tmp_path):
+                    pytest.fail('unadmitted historical pointer reached journal verification')
+        else:
+            message = 'completed archive byte evidence' if fault == 'unobserved' else 'absent from the original inventory'
+            with pytest.raises(OSError, match=message):
+                assess_required_blobs(db, catalogue, cas, tmp_path)

@@ -19,7 +19,7 @@ import tempfile
 from . import diagnostics
 from .backup4_catalogue import _exact, _get, _regular, open_catalogue
 from .canonical import strict_json_loads
-from .snapshot_index import DEFAULT_LIMITS, SnapshotResourceRefusal, check_resources, checked_path, job_connect
+from .snapshot_index import DEFAULT_LIMITS, SnapshotIndex, SnapshotResourceRefusal, check_resources, checked_path, job_connect
 
 BLOCK_BYTES = 1024**2
 PUBLICATION_BYTES = 1024**2
@@ -237,3 +237,87 @@ def assess_journal(catalogue, journal, open_member, workspace, *, admission, jou
             )
     return {'proof_scope': 'journal-only', 'journal': journal, 'file_count': len(rows),
             'byte_count': total, 'journal_state': result}
+
+
+
+def _original_cas(catalogue, cas):
+    from .snapshot_verification import ObservedRecoveryCAS
+
+    def observed(digest):
+        declaration = catalogue.execute('SELECT sha256,byte_count FROM entry WHERE path=?',
+                                        (f'blobs/{digest[:2]}/{digest}',)).fetchone()
+        if declaration is None or declaration[0] != digest:
+            raise OSError('required blob is absent from the original inventory: ' + digest)
+        identity = cas.observed_identity(digest)
+        if (not isinstance(identity, tuple) or len(identity) != 2 or type(identity[1]) is not int
+                or identity != declaration):
+            raise OSError('required blob lacks matching completed archive byte evidence: ' + digest)
+        return declaration
+
+    return ObservedRecoveryCAS(observed, cas.borrow)
+
+
+def assess_required_blobs(connection, catalogue, cas, workspace, *, limits=DEFAULT_LIMITS):
+    """Compare native SQL dependencies to the original catalogue and byte audit.
+
+    The caller owns a pinned verified_database connection and an already
+    qualified byte observation scope for the exact archive. Only structured
+    objects are borrowed individually. This phase writes no payload or proof
+    files and shares the caller's native spool and disk admission.
+    """
+    if not connection.in_transaction:
+        raise OSError('archive blob census requires the pinned recovered database')
+    from .recovery_references import iter_referenced_blob_digests
+    checked = _original_cas(catalogue, cas)
+    count = size = 0
+    roster = hashlib.sha256()
+    root = _exact(workspace)
+    original = Path(_get(catalogue, 'intent')['binding']['source'])
+    if root.is_relative_to(original):
+        raise OSError('blob census spool intersects the original source')
+    with closing(iter_referenced_blob_digests(connection, root / 'blobs', limits=limits,
+                                             spool_directory=root, cas=checked)) as required:
+        for digest in required:
+            check_resources()
+            _, byte_count = checked.observed_identity(digest)
+            count += 1
+            size += byte_count
+            roster.update(bytes.fromhex(digest))
+            roster.update(byte_count.to_bytes(8, 'big'))
+    return {'proof_scope': 'required-blobs-only', 'referenced_blob_count': count,
+            'referenced_blob_bytes': size, 'required_blobs_sha256': roster.hexdigest()}
+
+
+
+@contextmanager
+def archive_journal_census(connection, catalogue, open_member, cas, workspace, *, limits=DEFAULT_LIMITS):
+    """Keep journal admission and optional ancestry together under one pinned read."""
+    if not connection.in_transaction:
+        raise OSError('archive journal census requires the pinned recovered database')
+    workspace = _exact(workspace)
+    original = Path(_get(catalogue, 'intent')['binding']['source'])
+    if workspace.is_relative_to(original):
+        raise OSError('journal census spool intersects the original source')
+    from .historical_restore import POINTER
+
+    row = catalogue.execute('SELECT byte_count,sha256 FROM entry WHERE path=?', (POINTER,)).fetchone()
+    pointer = None
+    if row is not None:
+        size, digest = row
+        if size > limits.document_bytes:
+            raise SnapshotResourceRefusal('historical receipt pointer exceeds document limit')
+        pointer = bytearray()
+        with open_member(POINTER) as raw:
+            member = _MemberBytes(raw, {'byte_count': size, 'sha256': digest})
+            while block := member.read(BLOCK_BYTES):
+                pointer.extend(block)
+            member.complete()
+        pointer = bytes(pointer)
+
+    with SnapshotIndex(directory=workspace, limits=limits) as index:
+        historical = diagnostics._historical_journals(
+            connection, workspace, index.connection, limits=limits,
+            cas=_original_cas(catalogue, cas), pointer_bytes=pointer,
+        )
+        diagnostics._admitted_journals(connection, index.connection)
+        yield index.connection, historical

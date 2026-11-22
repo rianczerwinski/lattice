@@ -944,10 +944,16 @@ def test_historical_ancestry_from_observed_bytes_and_scoped_borrows(restore_chai
     from contextlib import contextmanager
     from tempfile import TemporaryDirectory
 
+    from lattice import diagnostics
+    from lattice.recovery_references import iter_referenced_blob_digests
     from lattice.snapshot_verification import ObservedRecoveryCAS
 
     root = restore_chain['two']
     baseline = check_restored(root)
+    with closing(sqlite3.connect((root/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        baseline_references = list(iter_referenced_blob_digests(db, root/'blobs', spool_directory=tmp_path))
+    assert len(baseline_references) > 0
     pointer = (root/'acceptance/historical-restore.json').read_bytes()
     current_receipt = json.loads(pointer)['content_ref'].removeprefix('lattice:blob/')
     archived = tmp_path/'fixture-archive-contents'
@@ -986,6 +992,11 @@ def test_historical_ancestry_from_observed_bytes_and_scoped_borrows(restore_chai
             result = independent.verify_historical_restore(db, root/'blobs', pointer=pointer, cas=cas)
             assert result == baseline
             assert result['receipt_count'] == 2
+            with closing(iter_referenced_blob_digests(db, root/'blobs', spool_directory=tmp_path, cas=cas)) as refs:
+                assert list(refs) == baseline_references
+            with closing(sqlite3.connect(':memory:')) as census:
+                assert diagnostics._historical_journals(db, tmp_path/'no-local-data-root', census,
+                                                        cas=cas, pointer_bytes=pointer)
             assert set(observed) - requested  # Opaque objects need no individual download.
         else:
             error = {'unobserved': 'missing from completed byte evidence',

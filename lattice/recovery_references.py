@@ -37,14 +37,18 @@ def collect_blob_refs(value: Any, refs: set[str]) -> None:
             collect_blob_refs(child, refs)
 
 
-def _structured_blob(blobs: Path, digest: str, limits: InventoryLimits = DEFAULT_LIMITS, resolver=None) -> Any:
+def _structured_blob(blobs: Path, digest: str, limits: InventoryLimits = DEFAULT_LIMITS, resolver=None, *, cas=None) -> Any:
     if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
         raise OSError(f"invalid structured Lattice blob identity: {digest}")
-    path = resolver(digest) if resolver else blobs / digest[:2] / digest
-    if path.is_symlink() or not path.is_file():
-        raise OSError(f"missing blob required by Lattice state: {digest}")
     try:
-        raw = read_bounded_document(path, limits)
+        if cas is None:
+            path = resolver(digest) if resolver else blobs / digest[:2] / digest
+            if path.is_symlink() or not path.is_file():
+                raise OSError(f"missing blob required by Lattice state: {digest}")
+            raw = read_bounded_document(path, limits)
+        else:
+            from .snapshot_verification import _read_cas_object
+            raw = _read_cas_object(blobs.parent, digest, limits, cas=cas)
     except FileNotFoundError as error:
         raise OSError(f"missing blob required by Lattice state: {digest}") from error
     # Hash the exact bytes we interpret, before trusting any dependency they name.
@@ -117,12 +121,15 @@ def _admitted_values(connection, table, column, limits, where=""):
 def iter_referenced_blob_digests(connection: sqlite3.Connection, blobs: Path, *,
                                  limits: InventoryLimits = DEFAULT_LIMITS,
                                  spool_directory: Path | None = None, blob_resolver=None,
-                                 index_path: Path | None = None) -> Iterator[str]:
+                                 index_path: Path | None = None, cas=None) -> Iterator[str]:
     """Bounded deduplicated closure from a caller-owned sealed SQLite connection.
 
     Only recognized structured roots are interpreted. Exhaust before relying on
     closure. This disposable reference spool does not modify the source database.
     """
+    if cas is not None and blob_resolver is not None:
+        raise ValueError('archive CAS reader and local resolver cannot be combined')
+
     def present(table):
         return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
@@ -154,7 +161,7 @@ def iter_referenced_blob_digests(connection: sqlite3.Connection, blobs: Path, *,
                             if isinstance(proof, str):
                                 collect(proof, native=1)
         from .historical_restore import receipt_blob_dependencies
-        for digest in receipt_blob_dependencies(connection, blobs, limits=limits, blob_resolver=blob_resolver):
+        for digest in receipt_blob_dependencies(connection, blobs, limits=limits, blob_resolver=blob_resolver, cas=cas):
             add(digest)
         if present("workflow_triggers"):
             for value in _admitted_values(connection, "workflow_triggers", "result_ref", limits):
@@ -164,7 +171,7 @@ def iter_referenced_blob_digests(connection: sqlite3.Connection, blobs: Path, *,
                 for raw in _admitted_values(connection, "run_artifacts", column, limits, "AND state='present'"):
                     collect(raw if column == "storage_locator" else strict_json_loads(raw))
         for digest, structured, native in db.execute("SELECT digest,structured,native FROM refs WHERE structured=1 OR native=1 ORDER BY digest"):
-            value = _structured_blob(blobs, digest, limits, blob_resolver)
+            value = _structured_blob(blobs, digest, limits, blob_resolver, cas=cas)
             if structured:
                 collect(value)
             if native:
