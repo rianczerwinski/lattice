@@ -198,6 +198,51 @@ def test_awaiting_success_never_disposes(sandbox, monkeypatch):
     assert result['progress']['state']=='awaiting-success'
 
 
+def test_receipt_wait_uses_idle_cadence_and_resumes_on_success(sandbox, monkeypatch):
+    from test_payload_lifecycle import authority, scope
+
+    request, job, waiting = prepared(sandbox)
+    receipt = job / 'native-success.json'
+    delayed_receipt = receipt.rename(job / 'retained-unacknowledged.json')
+    with operation(sandbox / 'repository') as lease, closing(scope(sandbox, lease, 'scrub-healthy')) as scratch:
+        healthy = stage(scratch, 'healthy')
+        scratch.authorize(authority(scratch))
+    config_path = sandbox / 'operator.json'
+    worker._atomic(config_path, config_for(sandbox, request))
+    original = payload.PayloadScratch.retire
+    effects = []
+    monkeypatch.setattr(payload.PayloadScratch, 'retire',
+                        lambda self, **limits: original(self, **limits, dispose=lambda path, _: effects.append(path)))
+
+    async def run():
+        owners = PublicationOwners()
+        service = SimpleNamespace(state=SimpleNamespace())
+        finished = asyncio.Event()
+        observations = []
+
+        async def yielded(delay):
+            status = service.state.payload_retirement.status
+            observations.append((status['state'], status.get('scope'), delay, list(effects)))
+            if status.get('scope') == 'scrub-healthy':
+                delayed_receipt.rename(receipt)
+            if status['state'] == 'idle':
+                finished.set()
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(scheduling, 'asyncio', SimpleNamespace(**{name: getattr(asyncio, name) for name in
+            ('create_task', 'to_thread', 'get_running_loop', 'shield', 'CancelledError')}, sleep=yielded))
+        async with lifecycle(sandbox, owners, config_path)(service):
+            await asyncio.wait_for(finished.wait(), timeout=10)
+        assert observations == [
+            ('awaiting-success', 'backup-' + JOB, scheduling.IDLE_SECONDS, []),
+            ('pending', 'scrub-healthy', scheduling.YIELD_SECONDS, [healthy / 'payload']),
+            ('pending', 'backup-' + JOB, scheduling.YIELD_SECONDS, [healthy / 'payload', waiting / 'payload']),
+            ('idle', None, scheduling.IDLE_SECONDS, [healthy / 'payload', waiting / 'payload']),
+        ]
+
+    asyncio.run(run())
+
+
 def test_shutdown_does_not_wait_for_unit_and_keeps_actual_ownership(sandbox, monkeypatch):
     entered=threading.Event(); release=threading.Event(); settled=threading.Event()
     def slow(config, after):

@@ -426,6 +426,14 @@ def installed_configuration(data_root, configuration=None):
     return resolve(data_root=data_root).operator
 
 
+def _continuation_state(progress):
+    if progress.get('error'):
+        return 'failed'
+    if progress['state'] == 'awaiting-success':
+        return 'awaiting-success'
+    return 'pending'
+
+
 def _advance_catalog(config, after=''):
     """One fair scope visit, under the same native operation lease as owners."""
     backend = config.get('backend', {})
@@ -509,7 +517,7 @@ def _advance_catalog(config, after=''):
                     progress = scratch.status()
                 if home is not None:
                     worker._atomic(home / 'payload-retirement.json', progress)
-            result = {'state': 'failed' if progress['error'] else 'pending',
+            result = {'state': _continuation_state(progress),
                       'scope': scope, 'progress': progress, 'observed_epoch': time.time(),
                       'unit_seconds': UNIT_SECONDS, 'unit_entries': UNIT_ENTRIES}
             worker._atomic(control / 'scheduled-retirement.json', result)
@@ -536,7 +544,7 @@ def advance(config, after=''):
             progress = (dict(state='awaiting-success') if found is None else
                 retire_success(request,home,lease,worker_fd=owner.fd))
             # The arena owns all managed telemetry; no post-owner file writes.
-            return dict(state='failed' if progress.get('error') else 'pending',
+            return dict(state=_continuation_state(progress),
                 scope=selected['scope'],progress=progress,observed_epoch=time.time())
     except BlockingIOError:
         return dict(state='contended',scope=selected['scope'],observed_epoch=time.time())
