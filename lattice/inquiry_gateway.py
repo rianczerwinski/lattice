@@ -106,8 +106,10 @@ class InquiryGateway:
                 'recent_operations': [e['payload'] for e in events if e['event_type'] == 'inquiry.action-result'][-5:]}
             self.inquiries.append(iid, 'action-result', {'key': key, 'result': result}, key + ':result')
             return result
+        observed = (self.operator.native_observed_revision(inquiry, round_id, request)
+            if value.action.operation == 'wait' else value.expected_respondent_revision or current['revision'])
         await self.operator._act(iid, inquiry, {'key': key, 'action': value.action.model_dump(mode='json'),
-            'operator_round_id': round_id, 'respondent_revision': value.expected_respondent_revision or current['revision']})
+            'operator_round_id': round_id, 'respondent_revision': observed})
         for event in reversed(self.inquiries.events(iid)):
             if event['event_type'] == 'inquiry.action-result' and event['payload']['key'] == key:
                 return event['payload']['result']

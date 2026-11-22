@@ -589,6 +589,22 @@ class InquiryOperator:
                 raise LatticeConflict('inquiry round missing')
             after = state['rounds'][-1]['ordinal']
 
+    def native_observed_revision(self, inquiry, round_id, request):
+        """Bind an omitted wait baseline to the view delivered to this actor.
+
+        A read receipt may have lost its acknowledgment, so it cannot prove the
+        actor saw that newer view. The retained operator request is conservative.
+        """
+        explicit = request.get('expected_respondent_revision')
+        if explicit is not None:
+            return explicit
+        row, _ = self._find(inquiry['operator_conversation_id'], round_id)
+        actor_key = row['request']['idempotency_key']
+        for event in self.inquiries.events(inquiry['inquiry_id']):
+            if event['event_type'] == 'inquiry.operator-request' and event['payload']['key'] == actor_key:
+                return event['payload']['respondent_revision']
+        raise LatticeConflict('wait requires a retained operator delivery or an observed respondent revision')
+
     async def step(self, inquiry_id):
         inquiry = self.inquiries.get(inquiry_id)
         if inquiry['state'] != 'active':
@@ -644,7 +660,7 @@ class InquiryOperator:
         if previous and action in ('send', 'continue', 'interrupt', 'wait') and previous['result'].get('ok', True):
             if not directions and not notifications and respondent['pending'] and respondent['pending']['state'] in ('queued', 'active'):
                 return False
-            if not directions and not notifications and action == 'wait' and previous['result'].get('revision') == respondent['revision']:
+            if not directions and not notifications and action == 'wait' and decisions[latest['key']]['respondent_revision'] == respondent['revision']:
                 return False
         operator = self.conversations.get(inquiry['operator_conversation_id'], limit=1)
         if operator['pending']:
@@ -701,7 +717,7 @@ class InquiryOperator:
                     if intent['key'] not in results and request['action'] is not None:
                         await self._act(iid, inquiry, {'key': intent['key'], 'action': request['action'],
                             'operator_round_id': row['round_id'],
-                            'respondent_revision': request['expected_respondent_revision'] or respondent['revision']})
+                            'respondent_revision': self.native_observed_revision(inquiry, row['round_id'], request)})
                         return True
             if row['state'] == 'completed' and not any(e['event_type'] == 'inquiry.delivery-ack'
                     and e['payload']['key'] == latest['key'] for e in events):
@@ -718,7 +734,8 @@ class InquiryOperator:
                 if previous is not None and previous.get('ok', True):
                     if not directions and not notifications and respondent['pending'] and respondent['pending']['state'] in {'queued', 'active'}:
                         return False
-                    if not directions and not notifications and operation == 'wait' and previous.get('revision') == respondent['revision']:
+                    if (not directions and not notifications and operation == 'wait'
+                            and self.native_observed_revision(inquiry, row['round_id'], control['request']) == respondent['revision']):
                         return False
             if state['pending']:
                 if not failed:
@@ -876,7 +893,12 @@ class InquiryOperator:
                 self.inquiries.append(iid, 'settled', {'state': 'completed' if action.operation == 'finish' else 'needs_attention',
                     'content': action.content}, key + ':settled')
             else:
-                result = {'revision': self.conversations.get(cid, limit=1)['revision'], 'waiting': True}
+                # Compare with the observed value, never adopt a newer head as
+                # already seen. This is the durable equivalent of expected-value
+                # waiting (FUTEX_WAIT); a completion racing admission must wake.
+                revision = self.conversations.get(cid, limit=1)['revision']
+                result = {'revision': revision, 'after_revision': decision['respondent_revision'],
+                    'waiting': revision == decision['respondent_revision']}
         except (LatticeConflict, ValueError, OSError) as error:
             result = {'ok': False, 'error': type(error).__name__ + ': ' + str(error)}
         self.inquiries.append(iid, 'action-result', {'key': decision['key'], 'result': result}, key + ':result')
