@@ -157,8 +157,10 @@ class Closure(unittest.TestCase):
         code=(ROOT/'lattice/historical_custody.py').read_text()
         wrong=code.replace(".parent / 'acceptance' / 'historical-custody'", ".parent / 'historical-custody'")
         module=ModuleType('lattice.wrong_alias');module.__package__='lattice'
-        exec(compile(wrong,'old-alias-home-mutant','exec'),module.__dict__)
-        with self.assertRaises(AssertionError):self.assertEqual(module.alias_path(address.parent,address).parent,expected)
+        with patch.dict(sys.modules, {module.__name__: module}):
+            exec(compile(wrong,'old-alias-home-mutant','exec'),module.__dict__)
+            with self.assertRaises(AssertionError):
+                self.assertEqual(module.alias_path(address.parent,address).parent,expected)
         work=self.receipts();old={'completed':['prepared'],'remaining':list(status.STAGES[1:]),'phase':'archived','native_progress':{'percent_done':.12}}
         def requirement(view):
             self.assertNotIn('archive',view['remaining'])
