@@ -130,6 +130,8 @@ def archive_address_scope(backups, address, *, open_archive, reader_sha256, auth
         raise OSError('historical archive reader closure differs')
     with open_archive(selected.receipt_ref, selected.receipt_sha256,
                       authorized_scope=authorized_scope, lease_fds=lease_fds) as archive:
+        if archive.original_root != address or archive.receipt_digest != selected.receipt_sha256:
+            raise OSError('historical archive session differs from its original address or receipt')
         # Bind actual original bytes before giving any application code access.
         # The caller's native authorized_scope and lease remain unchanged.
         raw = bytearray()

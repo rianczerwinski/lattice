@@ -42,7 +42,7 @@ def retained(tmp_path):
     return backup_root, address, raw, write_archive_alias(backup_root, address, raw)
 
 
-def reader(raw, calls, *, late_failure=False):
+def reader(raw, calls, original, *, receipt_digest=None, late_failure=False):
     class Archive:
         @contextmanager
         def open_member(self, name):
@@ -55,7 +55,10 @@ def reader(raw, calls, *, late_failure=False):
     def open_archive(ref, sha, *, authorized_scope, lease_fds):
         calls.append((ref, sha, authorized_scope, lease_fds))
         try:
-            yield Archive()
+            archive = Archive()
+            archive.original_root = original
+            archive.receipt_digest = sha if receipt_digest is None else receipt_digest
+            yield archive
         finally:
             calls.append('closed')
 
@@ -70,7 +73,7 @@ def test_explicit_original_address_binds_decoded_receipt_identity_and_preserves_
     assert not selected.receipt_ref.exists()
     calls = []
     authority = object()
-    with archive_address_scope(backups, address, open_archive=reader(raw, calls),
+    with archive_address_scope(backups, address, open_archive=reader(raw, calls, address),
                                reader_sha256=value['reader_sha256'], authorized_scope=authority,
                                lease_fds=(9, 10)) as (archive, header):
         assert callable(archive.open_member)
@@ -102,13 +105,29 @@ def test_refusals_leave_the_semantic_consumer_unreached(retained, fault):
     calls = []
     after_open = fault in ('wrong-header', 'late-failure')
     with pytest.raises(OSError):
-        with archive_address_scope(backups, address, open_archive=reader(raw, calls, late_failure=fault == 'late-failure'),
+        with archive_address_scope(backups, address, open_archive=reader(raw, calls, address, late_failure=fault == 'late-failure'),
                                    reader_sha256=selected_reader, authorized_scope=object()):
             pytest.fail('invalid address reached the semantic consumer')
     if after_open:
         assert calls[-2:] == ['snapshot.json', 'closed']
     else:
         assert calls == []
+
+
+@pytest.mark.parametrize('fault', ['other-original', 'other-receipt'])
+def test_archive_address_refuses_rebound_sessions_with_identical_headers(retained, fault):
+    backups, address, raw, value = retained
+    calls = []
+    authority = object()
+    original = backups / 'another-generation' if fault == 'other-original' else address
+    digest = 'e' * 64 if fault == 'other-receipt' else value['receipt_sha256']
+    with pytest.raises(OSError, match='archive session differs from its original address or receipt'):
+        with archive_address_scope(
+            backups, address, open_archive=reader(raw, calls, original, receipt_digest=digest),
+            reader_sha256=value['reader_sha256'], authorized_scope=authority,
+        ):
+            pytest.fail('a rebound archive session reached the application')
+    assert calls == [(Path(value['receipt_ref']), value['receipt_sha256'], authority, ()), 'closed']
 
 
 def test_frozen_address_is_never_reinterpreted_as_typed_custody(retained):
