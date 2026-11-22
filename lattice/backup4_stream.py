@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import gzip
 import hashlib
-from itertools import groupby, zip_longest
+from itertools import groupby
 import os
 from pathlib import Path
 import sqlite3
@@ -510,9 +510,10 @@ def assess_archive_application(
 
     The operator supplies the verified archive header digest, complete byte
     observations and the first-level model-runs directory names from the same
-    verified namespace in binary path order (including '/'). Any empty journal
-    directory must still appear. Admission, completed prefix and receipt
-    publication remain with the one enclosing durable custody operation.
+    verified namespace. Any empty journal directory must still appear. The
+    catalogue order defines journal checkpoints independently of directory
+    enumeration. Admission and publication belong to the enclosing custody
+    operation.
     """
     if not all(_digest(value) for value in (snapshot_sha256, archive_input_sha256, verifier_sha256)):
         raise ValueError('exact snapshot, archive and verifier binding digests required')
@@ -524,13 +525,23 @@ def assess_archive_application(
     if binding['controls']['snapshot.json']['sha256'] != snapshot_sha256:
         raise OSError('qualified archive header differs from original catalogue')
 
-    # A file-only catalogue cannot represent an empty journal directory. Check
-    # the actual namespace before accepting any per-journal progress.
+    # Store only the expected journal names in the native workspace. Custody
+    # can stream directory names in its own order, including empty directories.
+    workspace = _exact(workspace)
+    if workspace.is_relative_to(Path(binding['source'])):
+        raise OSError('archive journal workspace intersects the original source')
     plans = _archive_journal_plans(catalogue, limits, max_bytes=max_bytes, max_files=max_files)
-    with closing(plans):
-        for plan, actual in zip_longest(plans, journal_namespace):
-            if plan is None or plan['journal'] != actual:
-                raise OSError('original journal groups differ from verified archive directory membership')
+    with SnapshotIndex(directory=workspace, limits=limits) as index, closing(plans):
+        roster = index.connection
+        roster.execute('CREATE TABLE expected_journals(name TEXT PRIMARY KEY) WITHOUT ROWID')
+        roster.executemany('INSERT INTO expected_journals VALUES (?)', ((plan['journal'],) for plan in plans))
+        for actual in journal_namespace:
+            check_resources()
+            checked_path(actual, limits)
+            if roster.execute('DELETE FROM expected_journals WHERE name=?', (actual,)).rowcount != 1:
+                raise OSError('verified archive directory membership contains an unexpected or repeated journal')
+        if roster.execute('SELECT 1 FROM expected_journals LIMIT 1').fetchone() is not None:
+            raise OSError('verified archive directory membership omits an original journal')
 
     roster = hashlib.sha256()
     model_runs = {'run_count': 0, 'terminal_count': 0, 'journal_bytes': 0,

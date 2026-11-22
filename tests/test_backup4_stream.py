@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import sqlite3
 
 import pytest
@@ -470,6 +471,71 @@ def test_archive_application_assessment_matches_native_snapshot_without_its_sour
         verify()
     assert unexpected_sidecar.is_file()
     assert receipts == [], 'database drift must refuse before accepting a resume checkpoint'
+
+
+def test_archive_application_accepts_custody_directory_order_without_changing_resume_order(lattice_env, tmp_path):
+    from lattice import snapshot
+    from lattice.snapshot_verification import ObservedRecoveryCAS
+
+    config = lattice_env['config']
+    for name in ('journal', 'journal-extra'):
+        journal = config.runs / name
+        journal.mkdir(parents=True)
+        (journal / 'start.json').write_bytes(canonical_bytes({'event': 'start', 'invocation_id': name}))
+        for stream in ('stdout.log', 'stderr.log', 'progress.jsonl'):
+            (journal / stream).touch()
+    native = diagnostics.assess_data_root(config.data_root)
+    saved = snapshot.create_snapshot(config.data_root, reason='custody directory order fixture',
+                                     source_revision='synthetic', schema_version=None,
+                                     state_digest=native['state_digest'])
+    header_sha = hashlib.sha256((saved / 'snapshot.json').read_bytes()).hexdigest()
+    index = tmp_path / 'custody-order.sqlite'
+    build_catalogue(saved, index, admission=admitted, expected_snapshot_sha256=header_sha,
+                    max_database_bytes=1024**2)
+    descriptor = seal_catalogue(index)
+    members = {path.relative_to(saved).as_posix(): path.read_bytes()
+               for path in saved.rglob('*') if path.is_file()}
+    original_directories = []
+    for address, directories, _, _ in os.fwalk(saved, follow_symlinks=False):
+        directories.sort()  # Custody records native directories in this order.
+        path = Path(address)
+        if path.parent == saved / 'model-runs':
+            original_directories.append(path.name)
+    assert original_directories == ['journal', 'journal-extra']
+    config.data_root.rename(tmp_path / 'held-custody-original')
+    requested = []
+    receipts = []
+
+    @contextmanager
+    def member(name):
+        requested.append(name)
+        yield io.BytesIO(members[name])
+
+    image = tmp_path / 'custody-decoded.sqlite'
+    decode_database(descriptor, member, image, admission=admitted)
+    requested.clear()
+    observed = {name.rsplit('/', 1)[1]: (hashlib.sha256(raw).hexdigest(), len(raw))
+                for name, raw in members.items() if name.startswith('blobs/')}
+    cas = ObservedRecoveryCAS(observed.get, lambda _: pytest.fail('fixture has no structured CAS'))
+
+    def assess(names, prefix=()):
+        with open_catalogue(descriptor) as catalogue:
+            return assess_archive_application(
+                catalogue, image, member, cas, tmp_path, admission=admitted,
+                snapshot_sha256=header_sha, archive_input_sha256='a' * 64, verifier_sha256='b' * 64,
+                journal_namespace=iter(names), max_bytes=1024**2, max_files=32,
+                admitted_prefix=prefix, admit_journal=receipts.append,
+            )
+
+    with pytest.raises(OSError, match='directory membership'):
+        assess(['journal', 'journal', 'journal-extra'])
+    assert not requested and not receipts
+    result = assess(original_directories)
+    assert result['model_runs'] == native['model_runs']
+    assert [row['journal'] for row in receipts] == ['journal-extra', 'journal']
+    requested.clear()
+    assert assess(reversed(original_directories), prefix=tuple(receipts)) == result
+    assert not requested and len(receipts) == 2
 
 
 def test_archive_cas_counts_live_borrows_and_requires_active_admission(tmp_path):
