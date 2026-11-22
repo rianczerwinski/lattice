@@ -466,7 +466,8 @@ def command_restore(args: argparse.Namespace, *, archive_operation=None) -> int:
                 reference = retained
             else:
                 selected = discover(source=config.data_root, backups=config.backups,
-                                    operator=operator or {'control_root':str(config.backups.parent)}, store=store)
+                                    operator=operator or {'control_root':str(config.backups.parent)}, store=store,
+                                    allow_typed_archive=archive_operation is not None)
                 reference = selected['path']
             if reference.startswith('restic:'):
                 if store is None:
@@ -497,18 +498,20 @@ def command_restore(args: argparse.Namespace, *, archive_operation=None) -> int:
         raise ValueError('--raw-to requires a native repository recovery point')
     from .historical_custody import restore_scope
     snapshot_address = snapshot.expanduser().absolute()
+    selected_archive = selected.get('archive_address') if selected is not None else None
     if (archive_operation is not None and args.snapshot and snapshot_address.parent == config.backups.absolute()
             and not snapshot_address.exists()):
         from .historical_custody import read_archive_address
         selected_archive = read_archive_address(config.backups, snapshot_address)
-        if selected_archive is not None:
-            from .typed_historical_restore import restore_archive_address
-            result = restore_archive_address(
-                config.backups, selected_archive, destination, open_operation=archive_operation,
-                inherited_fds=inherited_fds, limits=inventory_limits,
-            )
-            _emit(result, as_json=args.json)
-            return 0
+    if selected_archive is not None:
+        from .typed_historical_restore import restore_archive_address
+        result = restore_archive_address(
+            config.backups, selected_archive, destination, open_operation=archive_operation,
+            inherited_fds=inherited_fds, limits=inventory_limits,
+            expected_source=None if args.snapshot else config.data_root,
+        )
+        _emit(result, as_json=args.json)
+        return 0
     with restore_scope(config.backups, snapshot_address, destination) as snapshot:
         header = verify_snapshot(snapshot, materialize_inventory=False, limits=inventory_limits)
         online = header.get("contract_version") == "LatticeBackup/5.0"

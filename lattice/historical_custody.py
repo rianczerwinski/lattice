@@ -112,7 +112,9 @@ def _parse_archive_address(backups, address, value):
 
 
 @contextmanager
-def archive_address_scope(backups, address, *, open_archive, reader_sha256, authorized_scope, lease_fds=()):
+def archive_address_scope(
+    backups, address, *, open_archive, reader_sha256, authorized_scope, lease_fds=(), expected_source=None,
+):
     """Open the configured D reader and independently bind the original header.
 
     The caller supplies an installed, verified reader closure and operation
@@ -151,6 +153,8 @@ def archive_address_scope(backups, address, *, open_archive, reader_sha256, auth
         header = strict_json_loads(bytes(raw))
         if not isinstance(header, dict) or header.get('contract_version') != 'LatticeBackup/4.0':
             raise OSError('typed custody archive must contain the original Backup/4 header')
+        if expected_source is not None and header.get('source_data_root') != str(expected_source.resolve()):
+            raise OSError('historical archive snapshot source differs: ' + str(address))
         yield archive, header
 
 
@@ -214,7 +218,7 @@ def read_alias(backups, address):
     return value
 
 
-def archived_candidates(*, backups, source, verified_local_paths):
+def archived_candidates(*, backups, source, verified_local_paths, allow_typed_archive=False):
     backups = _exact(backups)
     directory = _exact(backups.parent / 'acceptance' / 'historical-custody' / 'addresses')
     if not directory.exists():
@@ -235,11 +239,16 @@ def archived_candidates(*, backups, source, verified_local_paths):
         if path != alias_path(backups, address):
             raise OSError('historical alias filename differs')
         if value.get('contract_version') == CUSTODY_ADDRESS_V2:
-            _parse_archive_address(backups, _exact(address), value)
+            selected = _parse_archive_address(backups, _exact(address), value)
             # Only a candidate verified by this discovery can stand for this address.
             if str(address) in verified_local_paths:
                 continue
-            raise _archive_reader_unavailable(address)
+            if not allow_typed_archive:
+                raise _archive_reader_unavailable(address)
+            # Backup/4 has no comparable clock. Count the alias in selection,
+            # then let the commissioned restore verify its source and contents.
+            found.append({'path': str(address), 'sealed_epoch': None, 'archive_address': selected})
+            continue
         value = read_alias(backups, address)
         if address.exists():
             continue  # The ordinary loose candidate owns this address until retirement.

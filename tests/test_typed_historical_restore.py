@@ -7,17 +7,33 @@ from types import SimpleNamespace
 
 import pytest
 
-from lattice import cli, diagnostics, snapshot
+from lattice import backup_recovery, cli, diagnostics, snapshot
+from lattice.canonical import canonical_bytes
 from test_historical_archive_alias import write_archive_alias
 
 
-@pytest.mark.parametrize('fault', [None, 'header', 'materializer-exit', 'reader-exit', 'destination-race', 'local'])
-def test_native_cli_typed_restore_uses_exact_scope_before_publication(lattice_env, tmp_path, monkeypatch, capsys, fault):
+@pytest.mark.parametrize(('automatic', 'fault'), [
+    (False, None), (False, 'header'), (False, 'materializer-exit'), (False, 'reader-exit'),
+    (False, 'destination-race'), (False, 'local'),
+    (True, None), (True, 'local'), (True, 'reader-exit'), (True, 'foreign-source'),
+    (True, 'mixed'), (True, 'uncommissioned'),
+])
+def test_native_cli_typed_restore_uses_exact_scope_before_publication(
+    lattice_env, tmp_path, monkeypatch, capsys, automatic, fault,
+):
     cfg = lattice_env['config']
     expected = diagnostics.assess_data_root(cfg.data_root)['state_digest']
     original = snapshot.create_snapshot(cfg.data_root, reason='typed native restore', source_revision='synthetic',
                                         schema_version=None, state_digest=expected)
     header = (original / 'snapshot.json').read_bytes()
+    if fault == 'foreign-source':
+        manifest = json.loads(header)
+        manifest['source_data_root'] = str(tmp_path / 'another-source')
+        header = canonical_bytes(manifest)
+        (original / 'snapshot.json').write_bytes(header)
+    if fault == 'mixed':
+        snapshot.create_snapshot(cfg.data_root, reason='another legacy generation', source_revision='synthetic',
+                                 schema_version=None, state_digest=expected)
     alias = write_archive_alias(cfg.backups, original, header)
     case_root = tmp_path / 'operator'
     case_root.mkdir()
@@ -70,8 +86,12 @@ def test_native_cli_typed_restore_uses_exact_scope_before_publication(lattice_en
         calls.append('release owner capacity')
 
     monkeypatch.setattr(cli.LatticeConfig, 'from_environment', lambda: cfg)
+    operator = {'control_root': str(case_root), 'capture_limits': {}}
+    monkeypatch.setattr(backup_recovery, 'settings', lambda **_kwargs: operator)
+    addresses = [] if automatic else [str(original)]
     with pytest.raises(SystemExit) as result:
-        cli.main(['restore', str(original), '--to', str(restored), '--json'], archive_operation=owner)
+        cli.main(['restore', *addresses, '--to', str(restored), '--json'],
+                 archive_operation=None if fault == 'uncommissioned' else owner)
     output = capsys.readouterr()
     if fault in (None, 'local'):
         assert result.value.code == 0
@@ -88,14 +108,21 @@ def test_native_cli_typed_restore_uses_exact_scope_before_publication(lattice_en
                              'materializer closed', 'native reader closed', 'release owner capacity']
     else:
         reasons = {'header': 'header differs from its exact original', 'materializer-exit': 'materialization could not settle',
-                   'reader-exit': 'native archive could not settle', 'destination-race': 'File exists'}
+                   'reader-exit': 'native archive could not settle', 'destination-race': 'File exists',
+                   'foreign-source': 'historical archive snapshot source differs',
+                   'mixed': 'ambiguous recovery boundaries: legacy/unknown clock',
+                   'uncommissioned': 'installed custody archive reader'}
         assert result.value.code == 1 and reasons[fault] in output.err and not output.out
         if fault == 'destination-race':
             assert list(restored.iterdir()) == [restored / 'owned']
             assert (restored / 'owned').read_text() == 'unrelated destination'
         else:
             assert not restored.exists()
-        if fault == 'header':
+        if fault in ('mixed', 'uncommissioned'):
+            assert not calls
+        if fault == 'foreign-source':
+            assert calls == ['admit owner capacity', 'open selected archive']
+        if fault in ('header', 'mixed', 'uncommissioned', 'foreign-source'):
             assert not list(case_root.glob('.native-destination.typed-restore-*'))
         else:
             assert len(list(case_root.glob('.native-destination.typed-restore-*'))) == 1

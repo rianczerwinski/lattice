@@ -17,7 +17,7 @@ def _overlaps(first, second):
 
 
 def restore_archive_address(
-    backups, selected, destination, *, open_operation, inherited_fds, limits,
+    backups, selected, destination, *, open_operation, inherited_fds, limits, expected_source=None,
 ):
     """Restore exact archive bytes before exclusive final application publication.
 
@@ -47,7 +47,7 @@ def restore_archive_address(
             with archive_address_scope(
                 backups, address, open_archive=open_exact_receipt,
                 reader_sha256=operation.reader_sha256, authorized_scope=operation.authorized_scope,
-                lease_fds=operation.lease_fds,
+                lease_fds=operation.lease_fds, expected_source=expected_source,
             ) as (archive, header), operation.materialize(archive) as raw:
                 root = _exact(raw)
                 if not root.is_dir() or _overlaps(root, address) or _overlaps(root, destination):

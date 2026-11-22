@@ -163,15 +163,17 @@ def native_candidates(store, *, source, operator):
     return found
 
 
-def discover(*, source, backups, operator, store=None):
-    """Verify admitted candidates, never substitute an older image after failure.
+def discover(*, source, backups, operator, store=None, allow_typed_archive=False):
+    """Select a recovery candidate without substituting an older image after failure.
 
-    Hidden work generations are unfinished state, not published candidates. An
-    unknown clock cannot establish a newest boundary against another candidate.
+    Hidden work generations are unfinished state. An unknown clock cannot rank
+    one candidate against another. A commissioned caller may receive a sole
+    typed address whose source and contents must be verified during restore.
     """
     if store is None and operator.get('backend', {}).get('kind') == 'restic-online-v1':
         with repository_store(source=source, operator=operator) as opened:
-            return discover(source=source, backups=backups, operator=operator, store=opened)
+            return discover(source=source, backups=backups, operator=operator, store=opened,
+                            allow_typed_archive=allow_typed_archive)
     roots = {backups.absolute(), (Path(operator['control_root']) / 'generations').absolute()}
     found = native_candidates(store, source=source, operator=operator) if store is not None else []
     for root in sorted(roots):
@@ -188,7 +190,8 @@ def discover(*, source, backups, operator, store=None):
                 found.append(candidate(path, source=source, operator=operator))
     from .historical_custody import archived_candidates
     verified_local_paths = {item['path'] for item in found}
-    found.extend(archived_candidates(backups=backups, source=source, verified_local_paths=verified_local_paths))
+    found.extend(archived_candidates(backups=backups, source=source, verified_local_paths=verified_local_paths,
+                                    allow_typed_archive=allow_typed_archive))
     if not found:
         raise RuntimeError('no verified recovery generation; supply an explicit snapshot path/configuration')
     if len(found) > 1 and any(item['sealed_epoch'] is None for item in found):
