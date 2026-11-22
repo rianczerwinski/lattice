@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import fcntl
+import http.client
 import logging
 import re
 import time
@@ -138,7 +139,12 @@ class OctopusCorpusSearch:
                     "response": payload,
                 }
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")[:20_000]
+            try:
+                with error:
+                    # Preserve the diagnostic character limit without reading an unbounded error body.
+                    detail = error.read(4 * 20_000).decode("utf-8", errors="replace")[:20_000]
+            except (OSError, http.client.IncompleteRead) as body_error:
+                detail = f"HTTP error detail unavailable: {body_error}"
             LOGGER.warning("Octopus cumulative-work search returned HTTP %s: %s", error.code, detail)
             return {
                 "query": query,
@@ -159,7 +165,7 @@ class OctopusCorpusSearch:
                     "coverage": {"eligibleConversations": 0, "matchedConversations": 0, "returnedConversations": 0, "legs": []},
                 },
             }
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as error:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.IncompleteRead, ValueError, json.JSONDecodeError) as error:
             LOGGER.warning("Octopus cumulative-work search is unavailable: %s", error)
             return {
                 "query": query,

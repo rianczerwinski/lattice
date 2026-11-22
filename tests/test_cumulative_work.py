@@ -717,6 +717,54 @@ def retained_octopus_exchange(store, item):
     return json.loads(store.blobs.get(source["sha256"]))
 
 
+@pytest.mark.parametrize("status", [200, 503])
+def test_truncated_octopus_wire_reply_retains_incomplete_coverage(lattice_env, monkeypatch, status):
+    import http.client
+    import io
+    import urllib.error
+
+    from lattice.cumulative_work import OctopusCorpusSearch
+
+    calls = []
+    if status == 200:
+        # A valid-looking complete JSON document is still a partial HTTP body.
+        body = json.dumps(declared_octopus_payload()).encode()
+        wire = (b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body) + 10).encode()
+                + b"\r\nContent-Type: application/json\r\n\r\n" + body)
+    else:
+        wire = (b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n"
+                b"Content-Type: application/json\r\n\r\n10\r\nshort")
+
+    class Socket:
+        def makefile(self, mode):
+            assert mode == "rb"
+            return io.BytesIO(wire)
+
+    def open_request(request, *, timeout):
+        calls.append((request.full_url, timeout))
+        response = http.client.HTTPResponse(Socket())
+        response.begin()
+        if status == 503:
+            raise urllib.error.HTTPError(request.full_url, status, response.reason, response.headers, response)
+        return response
+
+    monkeypatch.setattr("lattice.cumulative_work.urllib.request.urlopen", open_request)
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, OctopusCorpusSearch("http://fixture.invalid"))
+    value = proposal(f"truncated-corpus-wire-{status}")
+    value.search_queries.append("second query for this same source")
+    item = registry.propose(value)
+    assert len(calls) == 1
+    assert item["coverage"]["complete"] is False
+    exchange = retained_octopus_exchange(store, item)
+    assert exchange["http_status"] == (None if status == 200 else 503)
+    assert exchange["response"]["issues"][0]["code"] == ("LEG_UNAVAILABLE" if status == 200 else "HTTP_ERROR")
+    assert "IncompleteRead" in exchange["response"]["issues"][0]["reason"]
+    with pytest.raises(LatticeConflict, match="coverage is incomplete"):
+        registry.reserve(item["work_id"], reserve_request(item))
+    assert registry.get(item["work_id"])["lease"] is None
+
+
 @pytest.mark.parametrize("count", [200, 275, 1000])
 def test_declared_octopus_http_topk_and_full_union_admitted(lattice_env, monkeypatch, count):
     from lattice.cumulative_work import OctopusCorpusSearch
