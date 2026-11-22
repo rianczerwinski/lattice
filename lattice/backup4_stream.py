@@ -24,7 +24,7 @@ from .backup4_catalogue import (
 from .canonical import canonical_bytes, strict_json_loads
 from .snapshot_index import (
     DEFAULT_LIMITS, SnapshotIndex, SnapshotResourceRefusal, check_resources, checked_path,
-    job_connect, resource_file,
+    job_connect, recovery_temporary_directory, resource_file,
 )
 
 BLOCK_BYTES = 1024**2
@@ -533,6 +533,82 @@ def iter_archive_journals(
             yield outcome
         if prior is not pending:
             raise OSError('admitted journal prefix exceeds the original roster')
+
+
+@contextmanager
+def verify_archive_journal_namespace(
+    session, workspace, *, assess_namespace, maximum_listing_bytes,
+    scratch_database_bytes, roster_database_bytes, limits=DEFAULT_LIMITS, on_progress=None,
+):
+    """Keep the verified custody directory roster in the enclosing workspace.
+
+    The same-session custody verifier emits its callbacks only after its
+    complete native listing closes. The operator's existing capacity admission
+    covers both its scratch allowance and this disposable, bounded roster.
+    The returned proof is namespace evidence only. Consume the names while the
+    context is open, and bind payload observations to the same archive later.
+    """
+    workspace = _exact(workspace)
+    if workspace.is_relative_to(session.original_root):
+        raise ValueError('archive journal workspace intersects the original source')
+    if type(roster_database_bytes) is not int or roster_database_bytes <= 0:
+        raise ValueError('archive journal namespace needs a bounded roster allowance')
+    expected_count = session.seal['original']['directoryCount']
+    if type(expected_count) is not int or expected_count <= 0:
+        raise ValueError('archive journal namespace needs a sealed directory population')
+    prefix = 'model-runs/'
+    count = 0
+    root_seen = False
+
+    with recovery_temporary_directory(prefix='backup4-journal-roster-', dir=workspace) as private:
+        with closing(job_connect(Path(private) / 'directories.sqlite', spool=True)) as db:
+            pages = roster_database_bytes // db.execute('PRAGMA page_size').fetchone()[0]
+            if pages < 2 or db.execute(f'PRAGMA max_page_count={pages}').fetchone()[0] != pages:
+                raise SnapshotResourceRefusal('archive journal roster exceeds its workspace allowance')
+            db.execute('PRAGMA journal_mode=OFF')
+            db.execute('PRAGMA cache_size=-2048')
+            db.execute('CREATE TABLE verified_journal_dirs(name TEXT PRIMARY KEY) WITHOUT ROWID')
+
+            def record_directory(relative_path, _mode):
+                nonlocal count, root_seen
+                check_resources()
+                count += 1
+                if count > expected_count:
+                    raise OSError('verified custody directory population exceeds its seal')
+                if not relative_path:
+                    if relative_path != '' or root_seen:
+                        raise OSError('verified custody directory root differs')
+                    root_seen = True
+                    return
+                if relative_path.startswith(prefix):
+                    name = relative_path[len(prefix):]
+                    if '/' not in name:
+                        checked_path(name, limits)
+                        if db.execute('INSERT OR IGNORE INTO verified_journal_dirs VALUES (?)', (name,)).rowcount != 1:
+                            raise OSError('verified custody directory roster repeats a journal')
+
+            proof = assess_namespace(
+                session, workspace, maximum_listing_bytes=maximum_listing_bytes,
+                scratch_database_bytes=scratch_database_bytes, on_progress=on_progress,
+                on_verified_directory=record_directory,
+            )
+            binding = {
+                'contract': 'CustodyBackup4ArchiveNamespace/1',
+                'scope': 'namespace-and-file-metadata-only',
+                'snapshot': session.snapshot,
+                'repositoryId': session.scope.repository_id,
+                'receiptSha256': session.receipt_digest,
+                'manifestSha256': session.manifest_digest,
+                'directoryNamespaceSha256': session.namespace['sha256'],
+            }
+            if (not isinstance(proof, dict) or any(proof.get(key) != value for key, value in binding.items())
+                    or not _digest(proof.get('listingSha256'))):
+                raise OSError('verified custody namespace belongs to another archive session')
+            reported_count = proof.get('directoryCount')
+            if not root_seen or count != expected_count or type(reported_count) is not int or reported_count != count:
+                raise OSError('verified custody directory population differs from its seal')
+            with closing(db.execute('SELECT name FROM verified_journal_dirs ORDER BY name')) as rows:
+                yield proof, (row[0] for row in rows)
 
 
 def assess_archive_application(

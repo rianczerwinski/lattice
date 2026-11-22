@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,7 +17,7 @@ from lattice.backup4_stream import (
     archive_cas_scope, archive_journal_census, assess_archive_application, assess_journal,
     assess_required_blobs,
     decode_catalogued_database, decode_database, iter_archive_journals,
-    materialize_archive_catalogue, verified_database,
+    materialize_archive_catalogue, verified_database, verify_archive_journal_namespace,
 )
 from lattice.canonical import canonical_bytes
 from lattice.execution import checkpoint
@@ -549,6 +550,55 @@ def test_archive_application_assessment_matches_native_snapshot_without_its_sour
         verify()
     assert unexpected_sidecar.is_file()
     assert receipts == [], 'database drift must refuse before accepting a resume checkpoint'
+
+
+@pytest.mark.parametrize('fault', [None, 'late-exit', 'different-receipt', 'duplicate', 'omission', 'capacity'])
+def test_archive_journal_namespace_reuses_the_exact_closed_custody_listing(tmp_path, fault):
+    paths = ['', 'blobs', 'model-runs', 'model-runs/journal', 'model-runs/journal/deep',
+             'model-runs/empty']
+    session = SimpleNamespace(
+        original_root=tmp_path / 'hidden-source', snapshot='1' * 64,
+        scope=SimpleNamespace(repository_id='2' * 64), receipt_digest='3' * 64,
+        manifest_digest='4' * 64, namespace={'sha256': '5' * 64},
+        seal={'original': {'directoryCount': len(paths)}},
+    )
+    expected = {
+        'contract': 'CustodyBackup4ArchiveNamespace/1', 'scope': 'namespace-and-file-metadata-only',
+        'snapshot': session.snapshot, 'repositoryId': session.scope.repository_id,
+        'receiptSha256': session.receipt_digest, 'manifestSha256': session.manifest_digest,
+        'directoryNamespaceSha256': session.namespace['sha256'], 'listingSha256': '6' * 64,
+        'directoryCount': len(paths),
+    }
+    calls = []
+
+    def compare(archive, workspace, *, maximum_listing_bytes, scratch_database_bytes, on_progress, on_verified_directory):
+        assert archive is session and workspace == tmp_path
+        assert maximum_listing_bytes == scratch_database_bytes == 1024**2 and on_progress is None
+        calls.append('one exact listing')
+        actual = paths[:-1] if fault == 'omission' else paths
+        if fault == 'duplicate':
+            actual = [*paths[:-1], 'model-runs/journal']
+        for path in actual:
+            on_verified_directory(path, 0o700)
+        if fault == 'late-exit':
+            raise OSError('native compare did not settle')
+        return {**expected, 'receiptSha256': '0' * 64} if fault == 'different-receipt' else expected
+
+    options = {'assess_namespace': compare, 'maximum_listing_bytes': 1024**2,
+               'scratch_database_bytes': 1024**2, 'roster_database_bytes': 1 if fault == 'capacity' else 1024**2}
+    if fault is None:
+        with verify_archive_journal_namespace(session, tmp_path, **options) as (proof, names):
+            assert proof == expected
+            assert list(names) == ['empty', 'journal']
+    else:
+        reason = {'late-exit': 'did not settle', 'different-receipt': 'another archive session',
+                  'duplicate': 'repeats a journal', 'omission': 'differs from its seal',
+                  'capacity': 'workspace allowance'}[fault]
+        with pytest.raises(OSError, match=reason):
+            with verify_archive_journal_namespace(session, tmp_path, **options):
+                pytest.fail('unsettled, different or invalid directory proof was exposed')
+    assert calls == ([] if fault == 'capacity' else ['one exact listing'])
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_archive_application_accepts_custody_directory_order_without_changing_resume_order(lattice_env, tmp_path):
