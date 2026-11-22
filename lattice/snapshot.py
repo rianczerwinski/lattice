@@ -722,7 +722,18 @@ def _create_snapshot(data_root: Path, *, backup_root: Path | None, reason: str,
         work_index.close()
 
 
-def verify_snapshot(snapshot_root: Path, *, materialize_inventory: bool = True, limits: InventoryLimits = DEFAULT_LIMITS) -> dict[str, Any]:
+def snapshot_header_identity(snapshot_root: Path, *, limits: InventoryLimits = DEFAULT_LIMITS) -> tuple[str | None, str]:
+    """Read only the bounded header for dispatch, with a byte identity to verify later."""
+    raw = read_bounded_document(snapshot_root / SNAPSHOT_MANIFEST, limits)
+    manifest = strict_json_loads(raw)
+    contract = manifest.get("contract_version") if isinstance(manifest, dict) else None
+    return contract if isinstance(contract, str) else None, sha256_bytes(raw)
+
+
+def verify_snapshot(
+    snapshot_root: Path, *, materialize_inventory: bool = True, limits: InventoryLimits = DEFAULT_LIMITS,
+    expected_header_sha256: str | None = None,
+) -> dict[str, Any]:
     """Verify via bounded spool joins; default result preserves the legacy list.
 
     Pass materialize_inventory=False for bounded Backup/4 verification and the
@@ -731,6 +742,8 @@ def verify_snapshot(snapshot_root: Path, *, materialize_inventory: bool = True, 
     snapshot_root = snapshot_root.expanduser().resolve(strict=True)
     manifest_path = snapshot_root / SNAPSHOT_MANIFEST
     raw = read_bounded_document(manifest_path, limits)
+    if expected_header_sha256 is not None and sha256_bytes(raw) != expected_header_sha256:
+        raise OSError("snapshot header changed after restore selection")
     manifest = strict_json_loads(raw)
     contract_version = manifest.get("contract_version") if isinstance(manifest, dict) else None
     if contract_version == "LatticeBackup/5.0":
@@ -786,10 +799,14 @@ def verify_snapshot(snapshot_root: Path, *, materialize_inventory: bool = True, 
     return {**manifest, "inventory": inventory} if inventory is not None else manifest
 
 
-def restore_snapshot(snapshot_root: Path, destination: Path, *, limits: InventoryLimits = DEFAULT_LIMITS, materialize_inventory: bool = True) -> dict[str, Any]:
+def restore_snapshot(
+    snapshot_root: Path, destination: Path, *, limits: InventoryLimits = DEFAULT_LIMITS,
+    materialize_inventory: bool = True, expected_header_sha256: str | None = None,
+) -> dict[str, Any]:
     """Publish a crash-durable independent restore of the verified snapshot."""
 
-    return _restore_snapshot(snapshot_root, destination, durable=True, limits=limits, materialize_inventory=materialize_inventory)
+    return _restore_snapshot(snapshot_root, destination, durable=True, limits=limits,
+                             materialize_inventory=materialize_inventory, expected_header_sha256=expected_header_sha256)
 
 
 @contextmanager
@@ -849,12 +866,16 @@ class _RestoreBatch:
             self.flush()
 
 
-def _restore_snapshot(snapshot_root: Path, destination: Path, *, durable: bool, limits: InventoryLimits = DEFAULT_LIMITS, materialize_inventory: bool = False) -> dict[str, Any]:
+def _restore_snapshot(
+    snapshot_root: Path, destination: Path, *, durable: bool, limits: InventoryLimits = DEFAULT_LIMITS,
+    materialize_inventory: bool = False, expected_header_sha256: str | None = None,
+) -> dict[str, Any]:
     snapshot_root = snapshot_root.expanduser().resolve(strict=True)
     destination = destination.expanduser().resolve()
     if destination == snapshot_root or destination.is_relative_to(snapshot_root):
         raise OSError("restore destination cannot live inside its immutable snapshot")
-    manifest = verify_snapshot(snapshot_root, materialize_inventory=False, limits=limits)
+    manifest = verify_snapshot(snapshot_root, materialize_inventory=False, limits=limits,
+                               expected_header_sha256=expected_header_sha256)
     if manifest.get("contract_version") == "LatticeBackup/5.0":
         from .historical_restore import restore_online
         return restore_online(snapshot_root, destination, manifest, durable=durable, limits=limits)

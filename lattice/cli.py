@@ -33,7 +33,7 @@ from .runtime_attestation import tree_inventory, validate_tree_set, validate_pro
 from .runtime_identity import latest_closure_state
 from .security import ensure_cli_token
 from .server import create_app
-from .snapshot import create_snapshot, restore_snapshot, verify_snapshot
+from .snapshot import create_snapshot, restore_snapshot, snapshot_header_identity, verify_snapshot
 
 
 LAUNCHD_LABEL = "com.axisvi.lattice"
@@ -513,16 +513,19 @@ def command_restore(args: argparse.Namespace, *, archive_operation=None) -> int:
         _emit(result, as_json=args.json)
         return 0
     with restore_scope(config.backups, snapshot_address, destination) as snapshot:
-        header = verify_snapshot(snapshot, materialize_inventory=False, limits=inventory_limits)
-        online = header.get("contract_version") == "LatticeBackup/5.0"
+        contract, header_sha256 = snapshot_header_identity(snapshot, limits=inventory_limits)
+        online = contract == "LatticeBackup/5.0"
         if online:
+            header = verify_snapshot(snapshot, materialize_inventory=False, limits=inventory_limits,
+                                     expected_header_sha256=header_sha256)
             from .snapshot_verification import verify_snapshot_v5
             verify_snapshot_v5(snapshot, limits=limits)
         if online and operator is not None:
             from .historical_restore import restore_online
             manifest = restore_online(snapshot, destination, header, limits=inventory_limits)
         else:
-            manifest = restore_snapshot(snapshot, destination, limits=inventory_limits, materialize_inventory=False)
+            manifest = restore_snapshot(snapshot, destination, limits=inventory_limits, materialize_inventory=False,
+                                        expected_header_sha256=header_sha256)
         if online:
             from .snapshot_verification import ValidationLimits, document, verify_historical_restore
             # Detachment deliberately changes admitted rows. Validate its receipt in
