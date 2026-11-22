@@ -265,6 +265,78 @@ def test_source_free_journal_preserves_native_admission_and_reader_closure(latti
     assert list(workspace.iterdir()) == []
 
 
+@pytest.mark.parametrize('fault', [None, 'admitted', 'different-size', 'symlink', 'hard-link', 'late-drift', 'cap'])
+def test_staged_journal_uses_native_semantics_in_place(lattice_env, tmp_path, monkeypatch, fault):
+    from lattice.snapshot_verification import ObservedRecoveryCAS
+
+    env = lattice_env
+    attempt, run = fail_before_checkpoint(env, monkeypatch)
+    if fault == 'admitted':
+        env['store'].record_event(project_id=env['project']['project_id'], event_type='attempt.journal',
+                                  subject_type='attempt', subject_id=attempt['attempt_id'],
+                                  payload={'path': str(run.root), 'journal_id': run.root.name})
+    prefix = f'model-runs/{run.root.name}/'
+    members = {prefix + path.name: path.read_bytes() for path in run.root.iterdir()}
+    descriptor, _, _ = archive(tmp_path, members=members)
+    run.root.rename(tmp_path / 'hidden-original-journal')
+    stage = tmp_path / 'private-native-batch'
+    journal = stage / prefix
+    journal.mkdir(parents=True)
+    for name, data in members.items():
+        (stage / name).write_bytes(data)
+    working = tmp_path / 'native-work'
+    working.mkdir()
+    target = journal / 'progress.jsonl'
+
+    if fault == 'different-size':
+        target.write_bytes(b'changed byte count')
+    elif fault == 'symlink':
+        outside = tmp_path / 'outside-stage'
+        target.rename(outside)
+        target.symlink_to(outside)
+    elif fault == 'hard-link':
+        os.link(target, tmp_path / 'outside-stage')
+    elif fault == 'late-drift':
+        native_check = diagnostics._assess_one_model_run
+
+        def swap_bytes_after_the_semantics(*args, **kwargs):
+            state = native_check(*args, **kwargs)
+            replacement = stage / 'replacement'
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+            return state
+
+        monkeypatch.setattr(diagnostics, '_assess_one_model_run', swap_bytes_after_the_semantics)
+
+    @contextmanager
+    def no_remote_member(_name):
+        pytest.fail('staged journal attempted a fresh archive read')
+        yield
+
+    cas = ObservedRecoveryCAS(lambda _: None, lambda _: pytest.fail('fixture has no ancestral CAS'))
+    with env['store']._connect() as db, open_catalogue(descriptor) as catalogue:
+        db.execute('BEGIN')
+        with archive_journal_census(db, catalogue, no_remote_member, cas, working) as (census, historical):
+            kwargs = dict(journal_census=census, ancestry_checked=historical,
+                          max_bytes=0 if fault == 'cap' else 1024**2, max_files=32)
+            if fault is None:
+                result = backup4_stream.assess_staged_journal(catalogue, run.root.name, stage, **kwargs)
+                assert result == {'proof_scope': 'journal-only', 'journal': run.root.name,
+                                  'file_count': len(members), 'byte_count': sum(map(len, members.values())),
+                                  'journal_state': 'initializer'}
+                assert {name: (stage / name).read_bytes() for name in members} == members
+            else:
+                expected = {'admitted': 'checkpoint pair is incomplete',
+                            'different-size': 'differs from its verified declaration',
+                            'symlink': 'redirected catalogue/source path',
+                            'hard-link': 'differs from its verified declaration',
+                            'late-drift': 'changed during native assessment',
+                            'cap': 'byte cap'}[fault]
+                with pytest.raises((OSError, ValueError), match=expected):
+                    backup4_stream.assess_staged_journal(catalogue, run.root.name, stage, **kwargs)
+    assert not list(working.iterdir())
+
+
 @pytest.mark.parametrize('changed', [False, True])
 def test_source_free_terminal_journal_checks_the_native_continuation_binding(lattice_env, tmp_path, changed):
     env = lattice_env

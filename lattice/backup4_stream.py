@@ -243,6 +243,36 @@ def _journal_references(run, prefix, members, limits):
                 member(request.get(key), document=True)
 
 
+def _journal_members(catalogue, journal, *, max_bytes, max_files, limits):
+    checked_path(journal, limits)
+    if '/' in journal:
+        raise ValueError('one journal identity required')
+    if type(max_bytes) is not int or max_bytes < 0 or type(max_files) is not int or not 1 <= max_files <= 4096:
+        raise ValueError('finite per-journal byte and file caps required')
+    prefix = 'model-runs/' + journal + '/'
+    end = prefix[:-1] + '0'
+    query = 'SELECT path,byte_count,sha256 FROM entry WHERE path>=? AND path<? ORDER BY path'
+    rows = catalogue.execute(query + ' LIMIT ?', (prefix, end, max_files + 1)).fetchall()
+    total = sum(size for _, size, _ in rows)
+    if not rows:
+        raise OSError('journal has no declared members')
+    if len(rows) > max_files or total > max_bytes:
+        raise SnapshotResourceRefusal('journal exceeds declared file or byte cap')
+    return prefix, rows, total
+
+
+def _staged_journal_state(run, prefix, rows, journal_census, ancestry_checked, limits):
+    historical = journal_census if ancestry_checked else None
+    is_historical = historical is not None and historical.execute(
+        'SELECT 1 FROM diagnostic_journals WHERE id=?', (run.name,)
+    ).fetchone() is not None
+    if not is_historical:
+        _journal_references(run, prefix, {name: size for name, size, _ in rows}, limits)
+    return diagnostics._assess_one_model_run(
+        run, limits=limits, historical_journals=historical, admitted_journals=journal_census,
+    )
+
+
 def assess_journal(catalogue, journal, open_member, workspace, *, admission, journal_census,
                    ancestry_checked=False, max_bytes, max_files, limits=DEFAULT_LIMITS):
     """Assess one declared journal using ordinary Lattice journal semantics.
@@ -253,24 +283,11 @@ def assess_journal(catalogue, journal, open_member, workspace, *, admission, jou
     qualified historical membership. This result covers one journal. The
     caller commits accepted results and checks the complete journal roster.
     """
-    checked_path(journal, limits)
-    if '/' in journal:
-        raise ValueError('one journal identity required')
-    if type(max_bytes) is not int or max_bytes < 0 or type(max_files) is not int or not 1 <= max_files <= 4096:
-        raise ValueError('finite per-journal byte and file caps required')
     workspace = _exact(workspace)
     original = Path(_get(catalogue, 'intent')['binding']['source'])
     if workspace.is_relative_to(original):
         raise ValueError('journal workspace intersects the original source')
-    prefix = 'model-runs/' + journal + '/'
-    end = prefix[:-1] + '0'
-    query = 'SELECT path,byte_count,sha256 FROM entry WHERE path>=? AND path<? ORDER BY path'
-    rows = catalogue.execute(query + ' LIMIT ?', (prefix, end, max_files + 1)).fetchall()
-    total = sum(size for _, size, _ in rows)
-    if not rows:
-        raise OSError('journal has no declared members')
-    if len(rows) > max_files or total > max_bytes:
-        raise SnapshotResourceRefusal('journal exceeds declared file or byte cap')
+    prefix, rows, total = _journal_members(catalogue, journal, max_bytes=max_bytes, max_files=max_files, limits=limits)
     # Budget block rounding for each file plus each possible path prefix on
     # the staging volume. Content writes have the separate exact logical cap.
     unit = os.statvfs(workspace).f_frsize
@@ -288,18 +305,45 @@ def assess_journal(catalogue, journal, open_member, workspace, *, admission, jou
                     while block := member.read(BLOCK_BYTES):
                         output.write(block)
                     member.complete()
-            historical = journal_census if ancestry_checked else None
-            is_historical = historical is not None and historical.execute(
-                'SELECT 1 FROM diagnostic_journals WHERE id=?', (journal,)
-            ).fetchone() is not None
-            if not is_historical:
-                _journal_references(run, prefix, {name: size for name, size, _ in rows}, limits)
-            result = diagnostics._assess_one_model_run(
-                run, limits=limits, historical_journals=historical, admitted_journals=journal_census,
-            )
+            result = _staged_journal_state(run, prefix, rows, journal_census, ancestry_checked, limits)
     return {'proof_scope': 'journal-only', 'journal': journal, 'file_count': len(rows),
             'byte_count': total, 'journal_state': result}
 
+
+
+def assess_staged_journal(catalogue, journal, stage, *, journal_census, ancestry_checked=False,
+                          max_bytes, max_files, limits=DEFAULT_LIMITS):
+    """Interpret one custody-verified journal directly in its private batch.
+
+    The caller supplies the independently validated exact members and holds the
+    exclusive staging scope through return. This checks native journal
+    semantics against the pinned database census. The caller admits neither
+    this verdict nor batch bytes until its native batch boundary settles.
+    """
+    stage = _exact(stage)
+    original = Path(_get(catalogue, 'intent')['binding']['source'])
+    if stage.is_relative_to(original) or original.is_relative_to(stage):
+        raise OSError('staged journal workspace intersects the original source')
+    prefix, rows, total = _journal_members(catalogue, journal, max_bytes=max_bytes, max_files=max_files, limits=limits)
+    run = _exact(stage / prefix)
+    directory = run.lstat()
+    if not stat.S_ISDIR(directory.st_mode):
+        raise OSError('verified batch has no original journal directory')
+    before = _token(directory)
+    files = []
+    for name, size, _ in rows:
+        check_resources()
+        member = _exact(stage / name)
+        info = member.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+            raise OSError('staged journal member differs from its verified declaration')
+        files.append((member, _token(info)))
+
+    result = _staged_journal_state(run, prefix, rows, journal_census, ancestry_checked, limits)
+    if _token(_exact(run).lstat()) != before or any(_token(_exact(path).lstat()) != token for path, token in files):
+        raise OSError('staged journal changed during native assessment')
+    return {'proof_scope': 'journal-only', 'journal': journal, 'file_count': len(rows),
+            'byte_count': total, 'journal_state': result}
 
 
 def _observed_original_blob(catalogue, observed_identity, digest):
