@@ -74,6 +74,12 @@ def read_archive_address(backups, address) -> ArchiveAddress | None:
         raise OSError('historical address binding is malformed')
     if value.get('contract_version') == 'LatticeHistoricalAddress/1.0':
         return None  # Frozen aliases remain owned by read_alias/restore_scope.
+    return _parse_archive_address(backups, address, value)
+
+
+def _parse_archive_address(backups, address, value):
+    if address.parent != backups:
+        raise OSError('archive address is outside its original backups directory')
     if set(value) != {'contract_version', 'original_address', 'receipt_ref', 'receipt_sha256',
                       'reader_sha256', 'snapshot_sha256', 'generated_object'}:
         raise OSError('historical archive address fields differ')
@@ -146,12 +152,19 @@ def archive_address_scope(backups, address, *, open_archive, reader_sha256, auth
         yield archive, header
 
 
+def _archive_reader_unavailable(address):
+    return OSError('an installed custody archive reader is required for ' + str(address))
+
+
 def read_alias(backups, address):
     address = _exact(address)
     path = _exact(alias_path(backups, address))
     if not path.exists():
         return None
     value = _document(path)
+    if value.get('contract_version') == CUSTODY_ADDRESS_V2:
+        _parse_archive_address(_exact(backups), address, value)
+        raise _archive_reader_unavailable(address)
     if (value.get('contract_version') != 'LatticeHistoricalAddress/1.0'
             or value.get('original_address') != str(address)
             or address.parent != _exact(backups)):
@@ -199,8 +212,9 @@ def read_alias(backups, address):
     return value
 
 
-def archived_candidates(*, backups, source):
-    directory = _exact(Path(backups).absolute().parent / 'acceptance' / 'historical-custody' / 'addresses')
+def archived_candidates(*, backups, source, verified_local_paths):
+    backups = _exact(backups)
+    directory = _exact(backups.parent / 'acceptance' / 'historical-custody' / 'addresses')
     if not directory.exists():
         return []
     found = []
@@ -218,6 +232,12 @@ def archived_candidates(*, backups, source):
         address = Path(value['original_address'])
         if path != alias_path(backups, address):
             raise OSError('historical alias filename differs')
+        if value.get('contract_version') == CUSTODY_ADDRESS_V2:
+            _parse_archive_address(backups, _exact(address), value)
+            # Only a candidate verified by this discovery can stand for this address.
+            if str(address) in verified_local_paths:
+                continue
+            raise _archive_reader_unavailable(address)
         value = read_alias(backups, address)
         if address.exists():
             continue  # The ordinary loose candidate owns this address until retirement.

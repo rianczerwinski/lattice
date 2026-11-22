@@ -187,7 +187,8 @@ def discover(*, source, backups, operator, store=None):
             if path.is_dir():
                 found.append(candidate(path, source=source, operator=operator))
     from .historical_custody import archived_candidates
-    found.extend(archived_candidates(backups=backups, source=source))
+    verified_local_paths = {item['path'] for item in found}
+    found.extend(archived_candidates(backups=backups, source=source, verified_local_paths=verified_local_paths))
     if not found:
         raise RuntimeError('no verified recovery generation; supply an explicit snapshot path/configuration')
     if len(found) > 1 and any(item['sealed_epoch'] is None for item in found):

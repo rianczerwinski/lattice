@@ -13,13 +13,8 @@ from lattice.historical_custody import (
 )
 
 
-@pytest.fixture
-def retained(tmp_path):
-    backup_root = tmp_path / 'backups'
-    backup_root.mkdir()
-    address = backup_root / '20261028T031224-abcd'
-    receipt = tmp_path / ('a' * 64 + '.json')
-    raw = canonical_bytes({'contract_version': 'LatticeBackup/4.0', 'inventory': {'sha256': 'd' * 64}})
+def write_archive_alias(backup_root, address, raw):
+    receipt = backup_root.parent / ('a' * 64 + '.json')
     snapshot_sha = hashlib.sha256(raw).hexdigest()
     value = {'contract_version': CUSTODY_ADDRESS_V2, 'original_address': str(address),
              'receipt_ref': str(receipt), 'receipt_sha256': 'b' * 64,
@@ -33,9 +28,18 @@ def retained(tmp_path):
         ],
     )
     alias = alias_path(backup_root, address)
-    alias.parent.mkdir(parents=True)
+    alias.parent.mkdir(parents=True, exist_ok=True)
     alias.write_bytes(canonical_bytes(value))
-    return backup_root, address, raw, value
+    return value
+
+
+@pytest.fixture
+def retained(tmp_path):
+    backup_root = tmp_path / 'backups'
+    backup_root.mkdir()
+    address = backup_root / '20261028T031224-abcd'
+    raw = canonical_bytes({'contract_version': 'LatticeBackup/4.0', 'inventory': {'sha256': 'd' * 64}})
+    return backup_root, address, raw, write_archive_alias(backup_root, address, raw)
 
 
 def reader(raw, calls, *, late_failure=False):
@@ -114,3 +118,43 @@ def test_frozen_address_is_never_reinterpreted_as_typed_custody(retained):
     path.write_bytes(original)
     assert read_archive_address(backups, address) is None
     assert path.read_bytes() == original
+
+
+def test_native_recovery_keeps_verified_local_backup_with_a_typed_address(lattice_env, tmp_path):
+    from lattice import snapshot
+    from lattice.backup_recovery import discover
+
+    config = lattice_env['config']
+    operator = {'control_root': str(tmp_path / 'operator'), 'capture_limits': {}}
+
+    def backup(reason):
+        return snapshot.create_snapshot(config.data_root, reason=reason, source_revision=None,
+                                        schema_version=None, state_digest=None)
+
+    other = backup('other historical generation')
+    held_other = tmp_path / 'held-other'
+    other.rename(held_other)
+    original = backup('held at the same address as the typed alias')
+    write_archive_alias(config.backups, original, (original / 'snapshot.json').read_bytes())
+
+    def select():
+        return discover(source=config.data_root, backups=config.backups, operator=operator)
+
+    assert select()['path'] == str(original)
+    original.rename(tmp_path / 'held-original')
+    held_other.rename(other)
+    with pytest.raises(OSError, match='installed custody archive reader'):
+        select()
+
+
+def test_explicit_native_restore_reports_unavailable_archive_reader(retained, tmp_path, monkeypatch):
+    from lattice import cli
+
+    backups, address, _, _ = retained
+    config = cli.LatticeConfig(data_root=backups.parent)
+    monkeypatch.setattr(cli.LatticeConfig, 'from_environment', lambda: config)
+    destination = tmp_path / 'unpublished'
+    arguments = cli.parser().parse_args(['restore', str(address), '--to', str(destination)])
+    with pytest.raises(OSError, match='installed custody archive reader'):
+        arguments.handler(arguments)
+    assert not destination.exists()
