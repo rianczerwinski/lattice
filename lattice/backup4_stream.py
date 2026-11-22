@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import gzip
 import hashlib
-from itertools import groupby
+from itertools import groupby, zip_longest
 import os
 from pathlib import Path
 import sqlite3
@@ -355,7 +355,7 @@ def _archive_journal_plans(catalogue, limits, *, max_bytes, max_files):
 
 def iter_archive_journals(
     connection, catalogue, open_member, cas, workspace, *, admission, archive_input_sha256,
-    verifier_sha256, max_bytes, max_files, admitted_prefix=(), limits=DEFAULT_LIMITS,
+    verifier_sha256, max_bytes, max_files, admitted_prefix=(), admit_journal=None, limits=DEFAULT_LIMITS,
 ):
     """Yield archive-bound journal outcomes in verified catalogue order.
 
@@ -404,6 +404,65 @@ def iter_archive_journals(
                 if (report['file_count'], report['byte_count']) != (plan['file_count'], plan['byte_count']):
                     raise OSError('verified journal differs from its original plan')
                 outcome = {**base, 'journal_state': report['journal_state']}
+                if admit_journal is not None:
+                    admit_journal(dict(outcome))
             yield outcome
         if prior is not pending:
             raise OSError('admitted journal prefix exceeds the original roster')
+
+
+def assess_archive_application(
+    catalogue, image, open_member, cas, workspace, *, admission, snapshot_sha256,
+    archive_input_sha256, verifier_sha256, journal_namespace, max_bytes, max_files,
+    admitted_prefix=(), admit_journal, limits=DEFAULT_LIMITS,
+):
+    """Assess application state on an already qualified custody readback.
+
+    The operator supplies the verified archive header digest, complete byte
+    observations and the first-level model-runs directory names from the same
+    verified namespace in binary path order (including '/'). Any empty journal
+    directory must still appear. Admission, completed prefix and receipt
+    publication remain with the one enclosing durable custody operation.
+    """
+    if not all(_digest(value) for value in (snapshot_sha256, archive_input_sha256, verifier_sha256)):
+        raise ValueError('exact snapshot, archive and verifier binding digests required')
+    if type(max_bytes) is not int or max_bytes < 0 or type(max_files) is not int or not 1 <= max_files <= 4096:
+        raise ValueError('finite per-journal byte and file caps required')
+    if not callable(admit_journal):
+        raise ValueError('the enclosing operation must admit verified journals')
+    binding = _get(catalogue, 'intent')['binding']
+    if binding['controls']['snapshot.json']['sha256'] != snapshot_sha256:
+        raise OSError('qualified archive header differs from original catalogue')
+
+    # A file-only catalogue cannot represent an empty journal directory. Check
+    # the actual namespace before accepting any per-journal progress.
+    plans = _archive_journal_plans(catalogue, limits, max_bytes=max_bytes, max_files=max_files)
+    with closing(plans):
+        for plan, actual in zip_longest(plans, journal_namespace):
+            if plan is None or plan['journal'] != actual:
+                raise OSError('original journal groups differ from verified archive directory membership')
+
+    roster = hashlib.sha256()
+    model_runs = {'run_count': 0, 'terminal_count': 0, 'journal_bytes': 0,
+                  'historical_diagnostic_count': 0, 'unadmitted_initializer_count': 0}
+    with verified_database(catalogue, image, limits=limits) as (connection, database):
+        blobs = assess_required_blobs(connection, catalogue, cas, workspace, limits=limits)
+        results = iter_archive_journals(
+            connection, catalogue, open_member, cas, workspace, admission=admission,
+            archive_input_sha256=archive_input_sha256, verifier_sha256=verifier_sha256,
+            max_bytes=max_bytes, max_files=max_files, admitted_prefix=admitted_prefix,
+            admit_journal=admit_journal, limits=limits,
+        )
+        with closing(results):
+            for journal in results:
+                state = journal['journal_state']
+                model_runs['run_count'] += 1
+                model_runs['terminal_count'] += state == 'terminal'
+                model_runs['journal_bytes'] += journal['byte_count']
+                model_runs['historical_diagnostic_count'] += state == 'historical'
+                model_runs['unadmitted_initializer_count'] += state == 'initializer'
+                roster.update(canonical_bytes(journal) + b'\n')
+    return {'proof_scope': 'application-semantics-only', 'snapshot_sha256': snapshot_sha256,
+            'archive_input_sha256': archive_input_sha256, 'verifier_sha256': verifier_sha256,
+            'database': database, 'required_blobs': blobs, 'model_runs': model_runs,
+            'journal_results_sha256': roster.hexdigest()}

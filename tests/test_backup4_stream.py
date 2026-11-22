@@ -12,7 +12,8 @@ import pytest
 from lattice import diagnostics
 from lattice.backup4_catalogue import build_catalogue, open_catalogue, seal_catalogue
 from lattice.backup4_stream import (
-    archive_journal_census, assess_journal, assess_required_blobs, decode_database, iter_archive_journals,
+    archive_journal_census, assess_archive_application, assess_journal, assess_required_blobs,
+    decode_database, iter_archive_journals,
     verified_database,
 )
 from lattice.canonical import canonical_bytes
@@ -376,3 +377,72 @@ def test_journal_plan_refuses_a_namespace_file_in_place_of_a_directory(tmp_path,
     descriptor, _, _ = archive(tmp_path, members={name: b'not a journal directory'})
     with open_catalogue(descriptor) as catalogue, pytest.raises(OSError, match='directory|inside a journal'):
         list(_archive_journal_plans(catalogue, DEFAULT_LIMITS, max_bytes=1024**2, max_files=10))
+
+
+def test_archive_application_assessment_matches_native_snapshot_without_its_source(lattice_env, tmp_path, monkeypatch):
+    from conftest import completed_invocation
+    from lattice import snapshot
+    from lattice.snapshot_verification import ObservedRecoveryCAS
+
+    cfg = lattice_env['config']
+    completed_invocation(lattice_env, 'Native application fixture.', 'Observed immutable answer.')
+    _, run = fail_before_checkpoint(lattice_env, monkeypatch)
+    expected_state = diagnostics.assess_data_root(cfg.data_root)['state_digest']
+    saved = snapshot.create_snapshot(cfg.data_root, reason='archive application fixture',
+                                     source_revision='synthetic', schema_version=None,
+                                     state_digest=expected_state)
+    native = diagnostics.assess_backup(saved)
+    header_sha = hashlib.sha256((saved/'snapshot.json').read_bytes()).hexdigest()
+    index = tmp_path/'native-catalogue.sqlite'
+    build_catalogue(saved, index, admission=admitted, expected_snapshot_sha256=header_sha, max_database_bytes=1024**2)
+    descriptor = seal_catalogue(index)
+    members = {path.relative_to(saved).as_posix(): path.read_bytes()
+               for path in saved.rglob('*') if path.is_file()}
+    observed = {name.rsplit('/', 1)[1]: (hashlib.sha256(data).hexdigest(), len(data))
+                for name, data in members.items() if name.startswith('blobs/')}
+    cfg.data_root.rename(tmp_path/'hidden-original')
+    assert not saved.exists()
+
+    requested = []
+    receipts = []
+
+    @contextmanager
+    def member(name):
+        requested.append(name)
+        yield io.BytesIO(members[name])
+
+    borrowed = ObservedRecoveryCAS(observed.get, lambda _: pytest.fail('opaque fixture must not borrow CAS files'))
+    decoded = tmp_path/'restored.sqlite'
+    decode_database(descriptor, member, decoded, admission=admitted)
+    assert requested.pop() == 'lattice.sqlite3.gz'
+
+    def verify(**overrides):
+        parameters = dict(
+            admission=admitted, snapshot_sha256=header_sha, archive_input_sha256='a' * 64,
+            verifier_sha256='b' * 64, journal_namespace=[run.root.name], max_bytes=1024**2,
+            max_files=32, admit_journal=receipts.append,
+        )
+        parameters.update(overrides)
+        with open_catalogue(descriptor) as catalogue:
+            return assess_archive_application(catalogue, decoded, member, borrowed, tmp_path, **parameters)
+
+    with pytest.raises(OSError, match='catalogue'):
+        verify(snapshot_sha256='0' * 64)
+    with pytest.raises(OSError, match='directory membership'):
+        verify(journal_namespace=[])
+    with pytest.raises(OSError, match='directory membership'):
+        verify(journal_namespace=['empty-journal', run.root.name])
+    assert not requested and not receipts
+
+    result = verify()
+    assert result['proof_scope'] == 'application-semantics-only'
+    assert result['database']['state_digest'] == native['state_digest']
+    assert result['model_runs'] == native['model_runs']
+    for field in ('referenced_blob_count', 'referenced_blob_bytes'):
+        assert result['required_blobs'][field] == native[field]
+    assert len(receipts) == 1
+    assert len(requested) == receipts[0]['file_count']
+
+    requested.clear()
+    assert verify(admitted_prefix=tuple(receipts)) == result
+    assert not requested and len(receipts) == 1
