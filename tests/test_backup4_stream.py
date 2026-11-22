@@ -9,7 +9,7 @@ import sqlite3
 
 import pytest
 
-from lattice import diagnostics
+from lattice import backup4_stream, diagnostics
 from lattice.backup4_catalogue import build_catalogue, open_catalogue, seal_catalogue
 from lattice.backup4_stream import (
     archive_cas_scope, archive_journal_census, assess_archive_application, assess_journal,
@@ -219,8 +219,8 @@ def test_source_free_terminal_journal_checks_the_native_continuation_binding(lat
     assert list(workspace.iterdir()) == []
 
 
-@pytest.mark.parametrize('fault', [None, 'wrong-state', 'changed-image', 'unexpected-sidecar'])
-def test_decoded_sqlite_keeps_native_state_and_a_pinned_read(lattice_env, tmp_path, fault):
+@pytest.mark.parametrize('fault', [None, 'wrong-state', 'changed-image', 'unexpected-sidecar', 'replaced-at-open'])
+def test_decoded_sqlite_keeps_native_state_and_a_pinned_read(lattice_env, tmp_path, monkeypatch, fault):
     store = lattice_env['store']
     frozen = tmp_path / 'fixture.sqlite'
     with store._connect() as source:
@@ -238,6 +238,16 @@ def test_decoded_sqlite_keeps_native_state_and_a_pinned_read(lattice_env, tmp_pa
         image.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
     elif fault == 'unexpected-sidecar':
         image.with_name(image.name + '-wal').write_bytes(b'foreign file')
+    elif fault == 'replaced-at-open':
+        connect = backup4_stream.job_connect
+
+        def open_replacement(database, **kwargs):
+            assert database.split('?')[0] == image.as_uri()
+            image.rename(tmp_path / 'held-decoded.sqlite')
+            image.write_bytes(original)
+            return connect(database, **kwargs)
+
+        monkeypatch.setattr(backup4_stream, 'job_connect', open_replacement)
     with open_catalogue(descriptor) as catalogue:
         if fault is None:
             with verified_database(catalogue, image) as (db, report):
@@ -248,7 +258,8 @@ def test_decoded_sqlite_keeps_native_state_and_a_pinned_read(lattice_env, tmp_pa
                 db.execute('SELECT 1')
         else:
             message = {'wrong-state': 'state differs', 'changed-image': 'member differs',
-                       'unexpected-sidecar': 'not a standalone image'}[fault]
+                       'unexpected-sidecar': 'not a standalone image',
+                       'replaced-at-open': 'recovered database file identity changed'}[fault]
             with pytest.raises(OSError, match=message):
                 with verified_database(catalogue, image):
                     pytest.fail('invalid recovered image was exposed')
@@ -408,11 +419,14 @@ def test_archive_application_assessment_matches_native_snapshot_without_its_sour
 
     requested = []
     receipts = []
+    unexpected_sidecar = None
 
     @contextmanager
     def member(name):
         requested.append(name)
         yield io.BytesIO(members[name])
+        if unexpected_sidecar is not None and name.endswith('/progress.jsonl'):
+            unexpected_sidecar.write_bytes(b'changed after database assessment')
 
     borrowed = ObservedRecoveryCAS(observed.get, lambda _: pytest.fail('opaque fixture must not borrow CAS files'))
     decoded = tmp_path/'restored.sqlite'
@@ -449,6 +463,13 @@ def test_archive_application_assessment_matches_native_snapshot_without_its_sour
     requested.clear()
     assert verify(admitted_prefix=tuple(receipts)) == result
     assert not requested and len(receipts) == 1
+
+    receipts.clear()
+    unexpected_sidecar = decoded.with_name(decoded.name + '-wal')
+    with pytest.raises(OSError, match='not a standalone image'):
+        verify()
+    assert unexpected_sidecar.is_file()
+    assert receipts == [], 'database drift must refuse before accepting a resume checkpoint'
 
 
 def test_archive_cas_counts_live_borrows_and_requires_active_admission(tmp_path):

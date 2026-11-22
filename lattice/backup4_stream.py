@@ -18,7 +18,7 @@ import stat
 import tempfile
 
 from . import diagnostics
-from .backup4_catalogue import _digest, _exact, _get, _regular, open_catalogue
+from .backup4_catalogue import _digest, _exact, _get, _regular, _token, open_catalogue
 from .canonical import canonical_bytes, strict_json_loads
 from .snapshot_index import (
     DEFAULT_LIMITS, SnapshotIndex, SnapshotResourceRefusal, check_resources, checked_path,
@@ -131,6 +131,12 @@ def verified_database(catalogue, image, *, limits=DEFAULT_LIMITS):
     verified catalogue connection. The pinned connection and SQL report remain
     in scope for journal and CAS census. Completion must follow context exit.
     """
+    with _pinned_verified_database(catalogue, image, limits=limits) as (connection, report, _):
+        yield connection, report
+
+
+@contextmanager
+def _pinned_verified_database(catalogue, image, *, limits):
     image = _exact(image)
     original = Path(_get(catalogue, 'intent')['binding']['source'])
     if image.is_relative_to(original):
@@ -145,13 +151,27 @@ def verified_database(catalogue, image, *, limits=DEFAULT_LIMITS):
 
     standalone()
     with _regular(image) as raw:
-        if os.fstat(raw.fileno()).st_size != expected['byte_count']:
+        opened = os.fstat(raw.fileno())
+        if opened.st_size != expected['byte_count']:
             raise OSError('recovered database length differs from the original declaration')
+        identity = _token(opened)
+
+        def check_image():
+            standalone()
+            try:
+                current = image.lstat()
+            except FileNotFoundError as error:
+                raise OSError('recovered database file identity changed') from error
+            if _token(current) != identity or _token(os.fstat(raw.fileno())) != identity:
+                raise OSError('recovered database file identity changed')
+
         member = _MemberBytes(raw, expected)
         while member.read(BLOCK_BYTES):
             pass
         member.complete()
+        check_image()
         with closing(job_connect(image.as_uri() + '?mode=ro&immutable=1', uri=True)) as connection:
+            check_image()
             connection.row_factory = sqlite3.Row
             connection.execute('PRAGMA foreign_keys=ON')
             diagnostics._begin_read_snapshot(connection)
@@ -162,8 +182,9 @@ def verified_database(catalogue, image, *, limits=DEFAULT_LIMITS):
             # Store assessment uses named rows. The independent receipt reader
             # compares native SQLite tuples against retained values.
             connection.row_factory = None
-            yield connection, report
-        standalone()
+            check_image()
+            yield connection, report, check_image
+            check_image()
 
 
 def _journal_references(run, prefix, members, limits):
@@ -514,13 +535,18 @@ def assess_archive_application(
     roster = hashlib.sha256()
     model_runs = {'run_count': 0, 'terminal_count': 0, 'journal_bytes': 0,
                   'historical_diagnostic_count': 0, 'unadmitted_initializer_count': 0}
-    with verified_database(catalogue, image, limits=limits) as (connection, database):
+    with _pinned_verified_database(catalogue, image, limits=limits) as (connection, database, check_image):
+        def admit_verified_journal(outcome):
+            # Refuse before the caller can retain an invalid outcome as a resumable unit.
+            check_image()
+            admit_journal(outcome)
+
         blobs = assess_required_blobs(connection, catalogue, cas, workspace, limits=limits)
         results = iter_archive_journals(
             connection, catalogue, open_member, cas, workspace, admission=admission,
             archive_input_sha256=archive_input_sha256, verifier_sha256=verifier_sha256,
             max_bytes=max_bytes, max_files=max_files, admitted_prefix=admitted_prefix,
-            admit_journal=admit_journal, limits=limits,
+            admit_journal=admit_verified_journal, limits=limits,
         )
         with closing(results):
             for journal in results:
