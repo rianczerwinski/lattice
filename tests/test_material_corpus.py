@@ -9,6 +9,7 @@ import select
 import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -298,6 +299,75 @@ def test_expired_completed_query_is_retained_but_not_reused(lattice_env, monkeyp
     assert item['coverage_receipt']['collection_started_epoch'] == 4601
 
 
+def _kill_collector_at_boundary(command, diagnostics):
+    """Keep native startup evidence before assertions or process cleanup."""
+    diagnostics.mkdir()
+    cwd = Path(__file__).parents[1]
+    (diagnostics / 'command.json').write_text(json.dumps({'command': command, 'cwd': str(cwd)}, indent=2))
+    ready, line = False, b''
+    started = time.monotonic()
+    with (diagnostics / 'stderr.txt').open('wb') as errors:
+        child = subprocess.Popen(command, cwd=cwd, env={**os.environ, 'PYTHONPATH': str(cwd)},
+                                 stdout=subprocess.PIPE, stderr=errors, bufsize=0)
+        try:
+            ready = bool(select.select([child.stdout], [], [], 10)[0])
+            line = child.stdout.readline() if ready else b''
+            (diagnostics / 'stdout.txt').write_bytes(line)
+            before = {'command': command, 'pid': child.pid, 'deadline_seconds': 10,
+                      'elapsed_seconds': time.monotonic()-started, 'stdout_ready': ready,
+                      'timed_out': not ready, 'returncode': child.poll(),
+                      'stdout': line.decode('utf-8', errors='replace'),
+                      'stderr': (diagnostics / 'stderr.txt').read_text(errors='replace')}
+            (diagnostics / 'before-assert.json').write_text(json.dumps(before, indent=2))
+            assert ready, f'child did not reach its second request; diagnostics: {diagnostics}'
+            assert line.strip() == b'SECOND_REQUEST_ACTIVE', f'child startup/boundary failed; diagnostics: {diagnostics}'
+            os.kill(child.pid, signal.SIGKILL)
+            child.wait(timeout=5)
+            assert child.returncode == -signal.SIGKILL
+        finally:
+            before_cleanup = child.poll()
+            cleanup = 'already-exited'
+            if before_cleanup is None:
+                # EOF can precede final process reaping. Preserve an actual
+                # startup exit instead of racing it with a cleanup SIGKILL.
+                if ready and not line:
+                    try:
+                        child.wait(timeout=5)
+                        cleanup = 'settled-after-eof'
+                    except subprocess.TimeoutExpired:
+                        child.kill(); child.wait(timeout=5)
+                        cleanup = 'killed-after-eof-wait'
+                else:
+                    child.kill(); child.wait(timeout=5)
+                    cleanup = 'killed'
+            tail = child.stdout.read()
+            child.stdout.close()
+            (diagnostics / 'stdout.txt').write_bytes(line + tail)
+            after = {'command': command, 'pid': child.pid, 'deadline_seconds': 10,
+                     'returncode_before_cleanup': before_cleanup, 'returncode': child.returncode,
+                     'cleanup': cleanup, 'stdout_ready': ready, 'timed_out': not ready,
+                     'elapsed_seconds': time.monotonic()-started,
+                     'stdout': (line + tail).decode('utf-8', errors='replace'),
+                     'stderr': (diagnostics / 'stderr.txt').read_text(errors='replace')}
+            (diagnostics / 'after-cleanup.json').write_text(json.dumps(after, indent=2))
+
+
+def test_collector_startup_failure_retains_native_diagnostics_before_assertion(tmp_path):
+    script = tmp_path / 'startup-failure.py'
+    script.write_text("import sys\nsys.stderr.write('PLANTED_COLLECTOR_STARTUP_FAILURE\\n')\nsys.exit(7)\n")
+    command = [sys.executable, str(script)]
+    diagnostics = tmp_path / 'diagnostics'
+    with pytest.raises(AssertionError, match='startup/boundary failed'):
+        _kill_collector_at_boundary(command, diagnostics)
+    before = json.loads((diagnostics / 'before-assert.json').read_text())
+    after = json.loads((diagnostics / 'after-cleanup.json').read_text())
+    assert before['command'] == after['command'] == command
+    assert before['deadline_seconds'] == after['deadline_seconds'] == 10
+    assert after['returncode'] == 7 and after['stdout'] == ''
+    assert 'PLANTED_COLLECTOR_STARTUP_FAILURE' in before['stderr'] == after['stderr']
+    assert (diagnostics / 'stderr.txt').read_bytes() == b'PLANTED_COLLECTOR_STARTUP_FAILURE\n'
+
+
 def test_killed_collector_preserves_first_response_for_a_new_operator(lattice_env, tmp_path):
     value = proposal('kill-after-first-response').model_dump(mode='json')
     value['search_queries'] = ['first-query', 'active-second-query']
@@ -321,21 +391,8 @@ def search(query,top):
     return json.loads(Path(sys.argv[3]).read_text())
 CumulativeWorkRegistry(store,search).propose(request)
 ''')
-    child = subprocess.Popen([sys.executable, str(script), str(lattice_env['config'].data_root), str(request), str(response)],
-                             cwd=Path(__file__).parents[1], env={**os.environ, 'PYTHONPATH': str(Path(__file__).parents[1])},
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        assert select.select([child.stdout], [], [], 10)[0], 'child did not reach its second request'
-        assert child.stdout.readline().strip() == 'SECOND_REQUEST_ACTIVE'
-        os.kill(child.pid, signal.SIGKILL)
-        child.wait(timeout=5)
-        assert child.returncode == -signal.SIGKILL
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(timeout=5)
-        child.stdout.close()
-        child.stderr.close()
+    command = [sys.executable, str(script), str(lattice_env['config'].data_root), str(request), str(response)]
+    _kill_collector_at_boundary(command, tmp_path / 'collector-diagnostics')
     with lattice_env['store']._connect() as connection:
         roots = {row[0] for row in connection.execute("SELECT content_sha256 FROM context_blocks WHERE semantic_type IN ('cumulative-work-search-intent','cumulative-work-corpus-search')")}
         assert len(roots) == 3  # Two requests and the completed first response.
