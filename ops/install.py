@@ -605,8 +605,9 @@ def maintenance_lock():
     """Single maintenance owner per data root.
 
     `flock(LOCK_EX|LOCK_NB)` on a file that is never unlinked. The kernel drops
-    the lock when the holder dies, so SIGKILL cannot leave it stuck and pid reuse
-    cannot forge ownership; the pid written inside is a diagnostic only.
+    the lock when its last inherited descriptor closes. Workers may inherit the
+    yielded descriptor so parent loss cannot release live maintenance work.
+    The pid written inside is a diagnostic only.
     """
     DEFAULT_DATA_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = DEFAULT_DATA_ROOT / MAINTENANCE_LOCK
@@ -619,9 +620,8 @@ def maintenance_lock():
             raise MaintenanceOwned(f"maintenance already owned ({holder or 'holder unknown'}); the flock on {path} is the authority, wait for or stop that process") from error
         os.ftruncate(descriptor, 0)
         os.write(descriptor, f"pid={os.getpid()} started={time.strftime('%Y%m%dT%H%M%S')} argv={shlex.join(sys.argv)}\n".encode())
-        yield
+        yield descriptor
     finally:
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
         os.close(descriptor)
 
 
