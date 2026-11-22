@@ -569,6 +569,20 @@ def assess_archive_journal_batch(
     return {'custody': proof, 'journals': verdicts}
 
 
+def _archive_journal_input(catalogue, archive_input_sha256, verifier_sha256, max_bytes, max_files, limits):
+    binding = _get(catalogue, 'intent')['binding']
+    return hashlib.sha256(canonical_bytes({
+        'archive': archive_input_sha256,
+        'verifier': verifier_sha256,
+        'snapshot': binding['controls']['snapshot.json']['sha256'],
+        'inventory': binding['inventory']['sha256'],
+        'database': binding['database']['sha256'],
+        'max_bytes': max_bytes,
+        'max_files': max_files,
+        'limits': {key: getattr(limits, key) for key in ('document_bytes', 'path_bytes', 'path_depth', 'row_bytes')},
+    })).hexdigest()
+
+
 def iter_archive_journals(
     connection, catalogue, open_member, cas, workspace, *, admission, archive_input_sha256,
     verifier_sha256, max_bytes, max_files, admitted_prefix=(), admit_journal=None, limits=DEFAULT_LIMITS,
@@ -585,17 +599,9 @@ def iter_archive_journals(
         raise ValueError('exact archive and verifier binding digests required')
     if type(max_bytes) is not int or max_bytes < 0 or type(max_files) is not int or not 1 <= max_files <= 4096:
         raise ValueError('finite per-journal byte and file caps required')
-    binding = _get(catalogue, 'intent')['binding']
-    input_sha256 = hashlib.sha256(canonical_bytes({
-        'archive': archive_input_sha256,
-        'verifier': verifier_sha256,
-        'snapshot': binding['controls']['snapshot.json']['sha256'],
-        'inventory': binding['inventory']['sha256'],
-        'database': binding['database']['sha256'],
-        'max_bytes': max_bytes,
-        'max_files': max_files,
-        'limits': {key: getattr(limits, key) for key in ('document_bytes', 'path_bytes', 'path_depth', 'row_bytes')},
-    })).hexdigest()
+    input_sha256 = _archive_journal_input(
+        catalogue, archive_input_sha256, verifier_sha256, max_bytes, max_files, limits,
+    )
     committed = iter(admitted_prefix)
     pending = object()
     prior = next(committed, pending)
@@ -740,6 +746,41 @@ def native_archive_application_input(session, namespace, coverage):
     return hashlib.sha256(canonical_bytes({'namespace': namespace, 'payload': coverage})).hexdigest()
 
 
+def _check_archive_journal_roster(catalogue, journal_namespace, workspace, max_bytes, max_files, limits):
+    # Store only the expected journal names in the native workspace. Custody
+    # can stream directory names in its own order, including empty directories.
+    workspace = _exact(workspace)
+    if workspace.is_relative_to(Path(_get(catalogue, 'intent')['binding']['source'])):
+        raise OSError('archive journal workspace intersects the original source')
+    plans = _archive_journal_plans(catalogue, limits, max_bytes=max_bytes, max_files=max_files)
+    with SnapshotIndex(directory=workspace, limits=limits) as index, closing(plans):
+        roster = index.connection
+        roster.execute('CREATE TABLE expected_journals(name TEXT PRIMARY KEY) WITHOUT ROWID')
+        roster.executemany('INSERT INTO expected_journals VALUES (?)', ((plan['journal'],) for plan in plans))
+        for actual in journal_namespace:
+            check_resources()
+            checked_path(actual, limits)
+            if roster.execute('DELETE FROM expected_journals WHERE name=?', (actual,)).rowcount != 1:
+                raise OSError('verified archive directory membership contains an unexpected or repeated journal')
+        if roster.execute('SELECT 1 FROM expected_journals LIMIT 1').fetchone() is not None:
+            raise OSError('verified archive directory membership omits an original journal')
+
+
+def _archive_journal_summary(journals):
+    roster = hashlib.sha256()
+    model_runs = {'run_count': 0, 'terminal_count': 0, 'journal_bytes': 0,
+                  'historical_diagnostic_count': 0, 'unadmitted_initializer_count': 0}
+    for journal in journals:
+        state = journal['journal_state']
+        model_runs['run_count'] += 1
+        model_runs['terminal_count'] += state == 'terminal'
+        model_runs['journal_bytes'] += journal['byte_count']
+        model_runs['historical_diagnostic_count'] += state == 'historical'
+        model_runs['unadmitted_initializer_count'] += state == 'initializer'
+        roster.update(canonical_bytes(journal) + b'\n')
+    return model_runs, roster.hexdigest()
+
+
 def assess_archive_application(
     catalogue, image, open_member, cas, workspace, *, admission, snapshot_sha256,
     archive_input_sha256, verifier_sha256, journal_namespace, max_bytes, max_files,
@@ -764,27 +805,8 @@ def assess_archive_application(
     if binding['controls']['snapshot.json']['sha256'] != snapshot_sha256:
         raise OSError('qualified archive header differs from original catalogue')
 
-    # Store only the expected journal names in the native workspace. Custody
-    # can stream directory names in its own order, including empty directories.
-    workspace = _exact(workspace)
-    if workspace.is_relative_to(Path(binding['source'])):
-        raise OSError('archive journal workspace intersects the original source')
-    plans = _archive_journal_plans(catalogue, limits, max_bytes=max_bytes, max_files=max_files)
-    with SnapshotIndex(directory=workspace, limits=limits) as index, closing(plans):
-        roster = index.connection
-        roster.execute('CREATE TABLE expected_journals(name TEXT PRIMARY KEY) WITHOUT ROWID')
-        roster.executemany('INSERT INTO expected_journals VALUES (?)', ((plan['journal'],) for plan in plans))
-        for actual in journal_namespace:
-            check_resources()
-            checked_path(actual, limits)
-            if roster.execute('DELETE FROM expected_journals WHERE name=?', (actual,)).rowcount != 1:
-                raise OSError('verified archive directory membership contains an unexpected or repeated journal')
-        if roster.execute('SELECT 1 FROM expected_journals LIMIT 1').fetchone() is not None:
-            raise OSError('verified archive directory membership omits an original journal')
+    _check_archive_journal_roster(catalogue, journal_namespace, workspace, max_bytes, max_files, limits)
 
-    roster = hashlib.sha256()
-    model_runs = {'run_count': 0, 'terminal_count': 0, 'journal_bytes': 0,
-                  'historical_diagnostic_count': 0, 'unadmitted_initializer_count': 0}
     with _pinned_verified_database(catalogue, image, limits=limits) as (connection, database, check_image):
         def admit_verified_journal(outcome):
             # Refuse before the caller can retain an invalid outcome as a resumable unit.
@@ -799,15 +821,8 @@ def assess_archive_application(
             admit_journal=admit_verified_journal, limits=limits,
         )
         with closing(results):
-            for journal in results:
-                state = journal['journal_state']
-                model_runs['run_count'] += 1
-                model_runs['terminal_count'] += state == 'terminal'
-                model_runs['journal_bytes'] += journal['byte_count']
-                model_runs['historical_diagnostic_count'] += state == 'historical'
-                model_runs['unadmitted_initializer_count'] += state == 'initializer'
-                roster.update(canonical_bytes(journal) + b'\n')
+            model_runs, journal_digest = _archive_journal_summary(results)
     return {'proof_scope': 'application-semantics-only', 'snapshot_sha256': snapshot_sha256,
             'archive_input_sha256': archive_input_sha256, 'verifier_sha256': verifier_sha256,
             'database': database, 'required_blobs': blobs, 'model_runs': model_runs,
-            'journal_results_sha256': roster.hexdigest()}
+            'journal_results_sha256': journal_digest}
