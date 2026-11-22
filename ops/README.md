@@ -16,6 +16,8 @@ After an installation has a valid committed scheduled-backup generation, ordinar
 ./.venv/bin/python ops/install.py
 ```
 
+The installer also preserves the service's configured `AXISVI_ROOT` when no explicit replacement is supplied. Moving or exporting verified source does not select a different workspace. An explicit `AXISVI_ROOT` environment value takes precedence; source ancestry remains the fallback for a first installation or an older service without that setting. A malformed declared root refuses instead of silently selecting the current directory.
+
 To replace those settings, supply all three flags together. A partial replacement refuses. An older installation without the committed settings needs the explicit first-setup inputs; it cannot infer them from development files. The wrapper, storage helper and configuration are explicit deployment inputs; later upgrades reuse the installed copies, rather than selecting replacements from the checkout.
 
 To prepare an isolated runtime candidate on Linux or macOS, use the candidate-only entry from the selected clean, committed source checkout:

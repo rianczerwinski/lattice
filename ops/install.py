@@ -33,7 +33,36 @@ from pathlib import Path
 from typing import Callable
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
-AXISVI_ROOT = Path(os.environ.get("AXISVI_ROOT", str(SOURCE_ROOT.parents[2]))).expanduser().resolve()
+
+
+def selected_workspace_root(source_root: Path, environment, *, service_plist: Path | None = None) -> Path:
+    """Preserve deployment configuration when verified source is exported.
+
+    Source ancestry is only a first-install fallback. Existing service settings
+    remain authoritative unless the operator explicitly selects another root.
+    """
+    explicit = environment.get('AXISVI_ROOT')
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.strip():
+            raise ValueError('AXISVI_ROOT must name a workspace directory')
+        return Path(explicit).expanduser().resolve()
+    path = service_plist or Path.home() / 'Library/LaunchAgents/com.axisvi.lattice.plist'
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return source_root.parents[2]
+    try:
+        configured = plistlib.loads(raw).get('EnvironmentVariables', {}).get('AXISVI_ROOT')
+    except (plistlib.InvalidFileException, AttributeError, ValueError) as error:
+        raise ValueError(f'Cannot resolve the installed workspace from {path}') from error
+    if configured is None:
+        return source_root.parents[2]
+    if not isinstance(configured, str) or not configured.strip() or not Path(configured).is_absolute():
+        raise ValueError(f'Installed AXISVI_ROOT is not an absolute workspace path: {path}')
+    return Path(configured).expanduser().resolve()
+
+
+AXISVI_ROOT = selected_workspace_root(SOURCE_ROOT, os.environ)
 DEFAULT_DATA_ROOT = Path.home() / "Library" / "Application Support" / "Lattice"
 DEFAULT_LEGACY_ROOT = AXISVI_ROOT / "axis" / "psyche" / "recollection" / "lattice" / "data"
 RUNTIME_ROOT = DEFAULT_DATA_ROOT / "runtime"
