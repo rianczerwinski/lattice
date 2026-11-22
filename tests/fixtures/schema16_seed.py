@@ -23,17 +23,21 @@ SCHEMA16_DDL_SHA256 = '85dd525a95eb42bd355e3adae39dbd856d952982b4723ac9a25c412b2
 
 
 def build(root: Path):
-    from lattice import store
+    from lattice import store, run_budget
     # Patching is process-local: never alter a source file or the parent's Store.
     states17 = "'reserved','sealed','dispatched','terminal','withdrawn'"
     states16 = "'reserved','sealed','dispatched','terminal'"
-    if store.SCHEMA_VERSION != 17 or store.DDL.count(states17) != 1:
-        raise RuntimeError('schema16 fixture requires the declared schema17 bridge')
-    ddl = store.DDL.replace(states17, states16)
+    if store.SCHEMA_VERSION not in (17, 18) or store.DDL.count(states17) != 1:
+        raise RuntimeError('schema16 fixture requires the declared schema17/18 bridge')
+    # Remove only schema18's additive tables. The original digest below still
+    # binds every byte of the historical16 grammar; it is never refreshed.
+    ddl = store.DDL.replace(run_budget.DDL, '').replace(states17, states16)
     if hashlib.sha256(ddl.encode()).hexdigest() != SCHEMA16_DDL_SHA256:
         raise RuntimeError('schema16 grammar differs from retained provenance')
     store.DDL = ddl
     store.SCHEMA_VERSION = 16
+    store.CHANGE_TABLES = tuple(t for t in store.CHANGE_TABLES if t not in run_budget.TABLES)
+    store.LatticeStore._verify_current_views_against_change_ledger.__func__.__defaults__ = (store.CHANGE_TABLES,)
     store.LatticeStore._migrate_external_withdrawal = lambda self, conn: None
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from test_snapshot_independent import restored_seed

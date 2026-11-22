@@ -30,6 +30,7 @@ from .run_journal import DURABLE_RUNS_DIRECTORY, journal_capture_guard, journal_
 from .run_protocol import decode_worker_event
 from . import maintenance
 from . import native_approvals
+from . import run_budget
 from .conversation_schema import DDL as CONVERSATION_DDL, TABLES as CONVERSATION_TABLES
 from .contracts import (
     AttemptState,
@@ -59,6 +60,9 @@ from .contracts import (
     RunArtifactState,
     RunAttemptFinishV1,
     RunAttemptStartV1,
+    RunBudgetAccountV1,
+    RunBudgetBindingV1,
+    RunBudgetSettlementV1,
     RunProcessIdentityV2,
     RunUnitResultV1,
     SliceCreate,
@@ -67,7 +71,7 @@ from .contracts import (
 )
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 CURRENT_BLOB_PREFIX = "lattice:blob/"
 LEGACY_BLOB_PREFIX = "loom:blob/"
 RUN_LOG_RECEIPT_PAGE = 64
@@ -651,6 +655,7 @@ CREATE INDEX IF NOT EXISTS run_artifacts_run_class ON run_artifacts(run_id,artif
 
 
 DDL += CONVERSATION_DDL
+DDL += run_budget.DDL
 
 CHANGE_TABLES = (
     "projects", "context_blocks", "block_status", "roles", "role_sessions", "drafts", "invocations", "edges",
@@ -658,7 +663,7 @@ CHANGE_TABLES = (
     "workflow_triggers", "role_context_defaults", "project_context_defaults", "conversation_imports", "conversation_import_turns",
     "provider_profiles", "provider_qualifications", "external_projects", "external_operations", "historical_execution_imports",
     "runs", "run_attempts", "run_units", "run_artifacts",
-) + CONVERSATION_TABLES
+) + CONVERSATION_TABLES + run_budget.TABLES
 
 # These are the unconditional mutation prohibitions in the canonical DDL.
 # A valid hash chain proves which changes occurred, not that those changes were
@@ -927,6 +932,8 @@ class LatticeStore:
             conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(16,?)", (stamp(),))
             if conn.execute("SELECT 1 FROM schema_migrations WHERE version=17").fetchone() is None:
                 self._migrate_external_withdrawal(conn)
+            if SCHEMA_VERSION >= 18:
+                conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(18,?)", (stamp(),))
             self._register_provider_profiles(conn)
             self._verify_integrity_chain(conn)
             self._verify_current_views_against_change_ledger(conn)
@@ -2000,6 +2007,87 @@ class LatticeStore:
             )
             self._event(conn, project_id=project_id, event_type="durable-run-unit.requeued", subject_type="durable-run-unit", subject_id=f"{run_id}:{unit['unit_key']}", payload={"reason": "failed-run-resume", "state": state})
 
+    @staticmethod
+    def _budget_apply(conn: sqlite3.Connection, operation, *args):
+        try:
+            return operation(conn, *args)
+        except run_budget.BudgetRefused as error:
+            raise LatticeConflict(str(error)) from error
+
+    def _verify_run_budget_source(self, value) -> None:
+        if value.source_ref != CURRENT_BLOB_PREFIX + value.source_sha256:
+            raise LatticeConflict("budget source reference and digest disagree")
+        try:
+            self.blobs.verify_file(value.source_sha256)
+        except OSError as error:
+            raise LatticeConflict("budget source evidence is unavailable or corrupt") from error
+
+    def create_run_budget_account(self, value: RunBudgetAccountV1) -> dict[str, Any]:
+        with self.transaction() as conn:
+            exists = conn.execute("SELECT 1 FROM run_budget_accounts WHERE account_key=?", (value.account_key,)).fetchone()
+            result = self._budget_apply(conn, run_budget.create_account, value)
+            if exists is None:
+                self._event(conn, project_id=None, event_type="durable-run-budget.account-created",
+                            subject_type="run-budget-account", subject_id=value.account_key,
+                            payload={"request": value.model_dump(mode="json"), **result})
+        return result
+
+    def bind_run_budget(self, run_id: str, value: RunBudgetBindingV1) -> dict[str, Any]:
+        with self.transaction() as conn:
+            run = self._row(conn.execute("SELECT project_id FROM runs WHERE run_id=?", (run_id,)).fetchone(), run_id)
+            old = conn.execute("SELECT request_sha256 FROM run_budget_bindings WHERE run_id=?", (run_id,)).fetchone()
+            result = self._budget_apply(conn, run_budget.bind_run, run_id, value)
+            if old is None or old[0] != result["request_sha256"]:
+                self._verify_run_budget_source(value.quote)
+                self._event(conn, project_id=run["project_id"], event_type="durable-run-budget.bound",
+                            subject_type="durable-run", subject_id=run_id,
+                            payload={"request": value.model_dump(mode="json"), **result})
+        return result
+
+    def settle_run_budget(self, attempt_id: str, value: RunBudgetSettlementV1) -> dict[str, Any]:
+        with self.transaction() as conn:
+            request = value.model_dump(mode="json")
+            prior = conn.execute(
+                "SELECT payload_json FROM events WHERE subject_type='run-budget-reservation' "
+                "AND event_type='durable-run-budget.settled' "
+                "AND json_extract(payload_json,'$.request.idempotency_key')=? ORDER BY seq LIMIT 1",
+                (value.idempotency_key,),
+            ).fetchone()
+            if prior is not None:
+                payload = json.loads(prior[0])
+                if payload["attempt_id"] != attempt_id or canonical_bytes(payload["request"]) != canonical_bytes(request):
+                    raise LatticeConflict("billing settlement idempotency key changed its attempt or bound bytes")
+                return payload["result"]
+            attempt = self._row(conn.execute(
+                "SELECT r.project_id FROM run_attempts a JOIN runs r USING(run_id) WHERE a.attempt_id=?",
+                (attempt_id,),
+            ).fetchone(), attempt_id)
+            self._verify_run_budget_source(value)
+            result = self._budget_apply(conn, run_budget.settle_component, attempt_id, value)
+            self._event(conn, project_id=attempt["project_id"], event_type="durable-run-budget.settled",
+                        subject_type="run-budget-reservation", subject_id=attempt_id,
+                        payload={"attempt_id": attempt_id, "request": request, "result": result})
+        return result
+
+    def get_run_budget_account(self, account_key: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            return self._budget_apply(conn, run_budget.account_status, account_key)
+
+    def get_run_budget(self, run_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            self._row(conn.execute("SELECT run_id FROM runs WHERE run_id=?", (run_id,)).fetchone(), run_id)
+            result = self._budget_apply(conn, run_budget.run_status, run_id)
+            if result["binding"] is not None:
+                try:
+                    self._verify_run_budget_source(RunBudgetBindingV1.model_validate(result["binding"]).quote)
+                except LatticeConflict as error:
+                    result["quote_evidence"] = {"state": "unavailable", "cause": str(error)}
+                else:
+                    result["quote_evidence"] = {"state": "verified"}
+            return result
+
     def _start_run_attempt(self, conn: sqlite3.Connection, run_id: str, value: RunAttemptStartV1, *, resume: bool) -> str:
         run = self._row(conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone(), run_id)
         if value.executor_identity != run["executor_identity"]:
@@ -2025,6 +2113,10 @@ class LatticeStore:
             checkpoint = self._row(conn.execute("SELECT run_id,artifact_class,state FROM run_artifacts WHERE artifact_id=?", (checkpoint_artifact_id,)).fetchone(), checkpoint_artifact_id)
             if checkpoint["run_id"] != run_id or checkpoint["artifact_class"] != RunArtifactClass.checkpoint.value or checkpoint["state"] != RunArtifactState.present.value:
                 raise LatticeConflict("resume checkpoint is not a present checkpoint artifact from this run")
+        if SCHEMA_VERSION >= 18:
+            budget_binding = conn.execute("SELECT request_json FROM run_budget_bindings WHERE run_id=?", (run_id,)).fetchone()
+            if budget_binding is not None:
+                self._verify_run_budget_source(RunBudgetBindingV1.model_validate(json.loads(budget_binding[0])).quote)
         previous = conn.execute("SELECT attempt_id FROM run_attempts WHERE run_id=? ORDER BY attempt_number DESC LIMIT 1", (run_id,)).fetchone()
         if resume and run["state"] == DurableRunState.failed.value:
             self._requeue_failed_units(conn, run_id, run["project_id"])
@@ -2036,6 +2128,17 @@ class LatticeStore:
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
             (attempt_id, run_id, attempt_number, value.idempotency_key, request_sha256, encoded.decode("utf-8"), DurableRunAttemptState.running.value, value.owner_boot_id, canonical_bytes(value.executor_binding).decode("utf-8"), previous["attempt_id"] if resume and previous else None, checkpoint_artifact_id, now),
         )
+        # A paid executor must select this flag in its native executor binding;
+        # omitting it remains compatible with the existing host-local executor.
+        requires_budget = value.executor_binding.get("requires_monetary_budget", False)
+        if type(requires_budget) is not bool:
+            raise LatticeConflict("executor monetary-budget requirement must be an explicit boolean")
+        if requires_budget and SCHEMA_VERSION < 18:
+            raise LatticeConflict("selected metered executor requires schema18 budget support")
+        reservation = self._budget_apply(conn, run_budget.reserve_attempt, run_id, attempt_id, requires_budget) if SCHEMA_VERSION >= 18 else None
+        if reservation is not None:
+            self._event(conn, project_id=run["project_id"], event_type="durable-run-budget.reserved",
+                        subject_type="run-budget-reservation", subject_id=attempt_id, payload=reservation)
         conn.execute("UPDATE runs SET state=?,updated_at=?,terminal_at=NULL WHERE run_id=?", (DurableRunState.running.value, now, run_id))
         self._event(
             conn,
@@ -2723,6 +2826,10 @@ class LatticeStore:
                 DurableRunAttemptState.orphaned: DurableRunState.stopped,
             }[value.state]
             conn.execute("UPDATE runs SET state=?,updated_at=?,terminal_at=? WHERE run_id=?", (run_state.value, now, now, attempt["run_id"]))
+            if SCHEMA_VERSION >= 18 and conn.execute("SELECT 1 FROM run_budget_reservations WHERE attempt_id=?", (attempt_id,)).fetchone():
+                self._event(conn, project_id=run["project_id"], event_type="durable-run-budget.process-terminal",
+                            subject_type="run-budget-reservation", subject_id=attempt_id,
+                            payload={"reported_state": value.state.value, "liabilities_released": False})
             self._event(conn, project_id=run["project_id"], event_type="durable-run-attempt.terminal-evidence", subject_type="durable-run-attempt", subject_id=attempt_id, payload=terminal_evidence if terminal_evidence is not None else {"proof_limit": "trusted caller supplied no drain, exit or emitted terminal proof"})
             self._event(
                 conn,

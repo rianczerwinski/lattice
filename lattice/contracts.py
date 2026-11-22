@@ -8,7 +8,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, ValidationError, field_validator, model_validator
 
 from .canonical import canonical_bytes, sha256_bytes
 
@@ -1406,4 +1406,100 @@ class MaintenanceTransitionV1(StrictModel):
                 raise ValueError('restore adoption requires exact receipt and source identity')
         elif self.restore_receipt is not None or self.source_identity is not None:
             raise ValueError('restore binding is only valid for adopt-restore')
+        return self
+
+
+# These contracts are separate from immutable durable-run declaration versions.
+# A budget binding/quote can be renewed without changing admitted unit identity.
+def _run_budget_integer(value):
+    if isinstance(value, str):
+        if (not value or len(value) > 19 or any(c < "0" or c > "9" for c in value)
+                or len(value) > 1 and value[0] == "0"):
+            raise ValueError("money units require canonical nonnegative decimal digits")
+        return int(value)
+    return value
+
+
+# RFC8785 Appendix D/E: full int64 precision cannot use an ECMAScript JSON
+# number. Public/persisted JSON uses decimal strings; arithmetic remains int.
+RunBudgetUnits = Annotated[
+    int,
+    Field(strict=True, ge=0, le=9223372036854775807),
+    BeforeValidator(_run_budget_integer, json_schema_input_type=int | str),
+    PlainSerializer(str, return_type=str, when_used="json"),
+]
+
+
+class RunBudgetAccountV1(StrictModel):
+    contract_version: Literal["RunBudgetAccount/1.0"] = "RunBudgetAccount/1.0"
+    account_key: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$")
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    decimal_places: int = Field(strict=True, ge=0, le=12)
+    limit_units: RunBudgetUnits
+    authority_ref: str = Field(min_length=1, max_length=2000)
+
+
+class RunBudgetLiabilitiesV1(StrictModel):
+    compute: RunBudgetUnits | None
+    storage: RunBudgetUnits | None
+    controller: RunBudgetUnits | None
+    egress: RunBudgetUnits | None
+    other: RunBudgetUnits | None
+
+
+class RunBudgetLiabilityStateV1(StrictModel):
+    maximum_units: RunBudgetUnits
+    charged_units: RunBudgetUnits | None
+    settlement_sha256: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def billing_state_is_explicit(self) -> "RunBudgetLiabilityStateV1":
+        if (self.charged_units is None) != (self.settlement_sha256 is None):
+            raise ValueError("liability requires both final charge and settlement identity, or neither")
+        return self
+
+
+class RunBudgetQuoteV1(StrictModel):
+    contract_version: Literal["RunBudgetQuote/1.0"] = "RunBudgetQuote/1.0"
+    executor_identity: str = Field(min_length=1, max_length=500)
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    decimal_places: int = Field(strict=True, ge=0, le=12)
+    observed_at_unix: int = Field(strict=True, ge=0, le=9007199254740991)
+    valid_until_unix: int = Field(strict=True, ge=0, le=9007199254740991)
+    source_ref: str = Field(pattern=r"^lattice:blob/[0-9a-f]{64}$")
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    liabilities: RunBudgetLiabilitiesV1
+
+    @model_validator(mode="after")
+    def quote_has_a_finite_window(self) -> "RunBudgetQuoteV1":
+        if self.valid_until_unix <= self.observed_at_unix:
+            raise ValueError("budget quote requires a positive observation window")
+        if self.source_ref.removeprefix("lattice:blob/") != self.source_sha256:
+            raise ValueError("budget quote source reference and digest disagree")
+        return self
+
+
+class RunBudgetBindingV1(StrictModel):
+    contract_version: Literal["RunBudgetBinding/1.0"] = "RunBudgetBinding/1.0"
+    account_key: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$")
+    job_limit_units: RunBudgetUnits
+    quote: RunBudgetQuoteV1
+    expected_previous_sha256: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+    authority_ref: str = Field(min_length=1, max_length=2000)
+
+
+class RunBudgetSettlementV1(StrictModel):
+    contract_version: Literal["RunBudgetSettlement/1.0"] = "RunBudgetSettlement/1.0"
+    idempotency_key: str = Field(min_length=8, max_length=300, pattern=r"^[^\x00-\x1f\x7f]+$")
+    component: Literal["compute", "storage", "controller", "egress", "other"]
+    charged_units: RunBudgetUnits
+    expected_previous_sha256: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+    observed_at_unix: int = Field(strict=True, ge=0, le=9007199254740991)
+    source_ref: str = Field(pattern=r"^lattice:blob/[0-9a-f]{64}$")
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def billing_source_identity_matches(self) -> "RunBudgetSettlementV1":
+        if self.source_ref.removeprefix("lattice:blob/") != self.source_sha256:
+            raise ValueError("budget settlement source reference and digest disagree")
         return self

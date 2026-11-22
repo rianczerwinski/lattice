@@ -1,0 +1,152 @@
+{
+  "declarations": [
+    {
+      "authority": {
+        "actor_ref": "fixture",
+        "constraints": {},
+        "kind": "operator",
+        "permissions": []
+      },
+      "code_revision": "fixture-revision",
+      "configuration_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "contract_version": "DurableRunDeclaration/1.0",
+      "environment_profile_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "executable_ref": "/fixture/python",
+      "executable_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "executor_identity": "fixture-local",
+      "executor_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "external_project_key": "fixture-budget-legacy",
+      "initiating_invocation_id": null,
+      "inputs_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "max_parallel_units": 1,
+      "name": "Synthetic pre-budget declaration",
+      "operation_key": "frozen-v1",
+      "project_id": "project_fixture",
+      "resume_strategy": "reuse-admitted-unit",
+      "unit_manifest_sha256": "b3c60dfdaa4fdf609f42e7fdb02fbfcb92725cbb9df0f5a053fe91b0b339bbde",
+      "unit_namespace": "fixture",
+      "units": [
+        {
+          "depends_on": [],
+          "input_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "metadata": {},
+          "unit_key": "one"
+        }
+      ]
+    },
+    {
+      "authority": {
+        "actor_ref": "fixture",
+        "constraints": {},
+        "kind": "operator",
+        "permissions": []
+      },
+      "code_closure": {
+        "bindings": [
+          {
+            "binding_kind": "file",
+            "byte_count": 1,
+            "content_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+            "path": "/fixture/worker.py"
+          }
+        ],
+        "contract_version": "LocalFileClosure/1.0"
+      },
+      "code_revision": "9fd421c1da99144e02def0ce488f22b130d870bba240788756938a900380b926",
+      "configuration_sha256": "067c2e991c82d4ff693652ebefac2874a9430c7f38c2afb62a86eef1de77748f",
+      "contract_version": "DurableRunDeclaration/2.0",
+      "environment_profile_sha256": "333961b603e04db52f4ccf3ad1fc2317cd229d8afa3f7d64f89bc07505f30a6f",
+      "executable_ref": "/fixture/python",
+      "executable_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "executor_identity": "fixture-local",
+      "executor_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "external_project_key": "fixture-budget-legacy",
+      "initiating_invocation_id": null,
+      "input_closure": {
+        "bindings": [
+          {
+            "binding_kind": "file",
+            "byte_count": 1,
+            "content_sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+            "path": "/fixture/input.json"
+          }
+        ],
+        "contract_version": "LocalFileClosure/1.0"
+      },
+      "inputs_sha256": "875bd325487bd7165a326a9b6ccaa36beb62099c0ba7309726c5e20ba0b41d36",
+      "local_launch_profile": {
+        "artifact_roots": [
+          "/fixture/output"
+        ],
+        "command": [
+          "/fixture/python",
+          "/fixture/worker.py"
+        ],
+        "contract_version": "LocalRunLaunchProfile/1.0",
+        "cwd": "/fixture",
+        "environment": {},
+        "environment_policy": "persisted_non_secret_literals_only",
+        "process_contract": "foreground-process-group/1.0"
+      },
+      "max_parallel_units": 1,
+      "name": "Synthetic pre-budget declaration",
+      "operation_key": "frozen-v2",
+      "project_id": "project_fixture",
+      "resume_strategy": "reuse-admitted-unit",
+      "unit_manifest_sha256": "b3c60dfdaa4fdf609f42e7fdb02fbfcb92725cbb9df0f5a053fe91b0b339bbde",
+      "unit_namespace": "fixture",
+      "units": [
+        {
+          "depends_on": [],
+          "input_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "metadata": {},
+          "unit_key": "one"
+        }
+      ]
+    }
+  ],
+  "derivation": {
+    "expected_values": "fixed synthetic values under pre-budget model definitions; frozen regression oracle, not historical executable qualification",
+    "pydantic_version": "2.13.4"
+  },
+  "generated_object": {
+    "artifact_id": "artifact:ed56ebf0-9e63-47ae-92b1-78f2fb6e71b3",
+    "commitment": {
+      "change_reason": null,
+      "fields": [
+        "declarations"
+      ],
+      "sealed_at": "20261121T173930",
+      "supersedes": null
+    },
+    "contract_version": 1,
+    "generated_at": "20261121T173930",
+    "kind": "run-budget-legacy-declarations",
+    "parent_artifact_id": "artifact:adf75332-3e11-46ca-92a0-745577ead237",
+    "producer": {
+      "name": "budget-legacy-serialization-freeze",
+      "version": "1.0.0"
+    },
+    "role": "canonical",
+    "schema": {
+      "name": "run-budget-legacy-declarations",
+      "version": 1
+    },
+    "sources": [
+      {
+        "ref": "lattice/contracts.py",
+        "revision": "802569201ebe86b08fa2ea4f782a5c909794e9ca",
+        "sha256": "28e9a5376b92ee4c6216127f2cfe271a8f557ab063fa2a879129201b164cc1cb"
+      },
+      {
+        "ref": "lattice/canonical.py",
+        "revision": "b753e193617bb118e8035cc406154c31c4276212",
+        "sha256": "7c148493fda88294373a2f90c863ce3343cf2ea0474b2115132c02b7f2b20f10"
+      }
+    ],
+    "subject": "lattice/durable-run-declaration-serialization"
+  },
+  "source_ref": "lattice/contracts.py",
+  "source_revision": "802569201ebe86b08fa2ea4f782a5c909794e9ca",
+  "source_sha256": "28e9a5376b92ee4c6216127f2cfe271a8f557ab063fa2a879129201b164cc1cb"
+}

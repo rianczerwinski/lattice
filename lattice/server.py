@@ -33,6 +33,9 @@ from .contracts import (
     DraftPatch,
     DurableRunDeclarationV1,
     DurableRunDeclarationV2,
+    RunBudgetAccountV1,
+    RunBudgetBindingV1,
+    RunBudgetSettlementV1,
     ExecuteRequest,
     ExternalOperationWithdrawalRequestV1,
     ExternalOperationWithdrawalV1,
@@ -811,6 +814,26 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     @app.post("/api/v1/runs", status_code=201)
     async def declare_durable_run(value: DurableRunDeclarationV1 | DurableRunDeclarationV2):
         return store.declare_run(value)
+
+    @app.post("/api/v1/run-budget-accounts", status_code=201)
+    async def create_run_budget_account(value: RunBudgetAccountV1):
+        return store.create_run_budget_account(value)
+
+    @app.get("/api/v1/run-budget-accounts/{account_key}")
+    async def inspect_run_budget_account(account_key: str):
+        return store.get_run_budget_account(account_key)
+
+    @app.post("/api/v1/runs/{run_id}/budget")
+    async def bind_run_budget(run_id: str, value: RunBudgetBindingV1):
+        return store.bind_run_budget(run_id, value)
+
+    @app.get("/api/v1/runs/{run_id}/budget")
+    async def inspect_run_budget(run_id: str):
+        return store.get_run_budget(run_id)
+
+    @app.post("/api/v1/run-budget-reservations/{attempt_id}/settlements")
+    async def settle_run_budget(attempt_id: str, value: RunBudgetSettlementV1):
+        return store.settle_run_budget(attempt_id, value)
 
     @app.get("/api/v1/runs")
     async def list_durable_runs(project_id: str | None = None, limit: int = Query(default=200, ge=1, le=1000)):

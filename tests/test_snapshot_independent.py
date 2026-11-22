@@ -159,8 +159,8 @@ def test_native_reference_types_follow_real_consumers(lattice_env,tmp_path,kind)
 
 @pytest.fixture
 def withdrawn(lattice_env):
-    if independent.SCHEMA_VERSION != 17:
-        pytest.skip('withdrawal construction requires frozen schema 17 Store')
+    if independent.SCHEMA_VERSION not in (17, 18):
+        pytest.skip('withdrawal construction requires the schema17/18 Store contract')
     from lattice.contracts import ExecutionSubmissionV1
     store=lattice_env['store']
     value=ExecutionSubmissionV1(external_project_key='independent.withdrawal',operation_key='never-executed',
@@ -193,7 +193,7 @@ def test_withdrawn_is_never_executed_across_restore_capture_chain(withdrawn,tmp_
     for saved in (root,second):
         result=independent.verify_snapshot_v5(saved)
         assert result['capture_verified'] and not result['restore_verified']
-        assert result['schema_version']==17 and result['withdrawn_external_operations']==1
+        assert result['schema_version']==independent.SCHEMA_VERSION and result['withdrawn_external_operations']==1
         assert json.loads((saved/'snapshot.json').read_bytes())['active_work']=={'attempts':0,'runs':0,'commands':0,'imports':0,'leases':0}
     result=check_restored(two)
     assert result['restore_verified'] and not result['capture_verified']
@@ -228,7 +228,7 @@ def test_rebound_withdrawal_faults_are_semantic(withdrawn,fault,reason):
         def change(db):
             rechain(db)
             if fault=='future':
-                db.execute("INSERT INTO schema_migrations VALUES(18,'20261026T000000')")
+                db.execute("INSERT INTO schema_migrations VALUES(19,'20261026T000000')")
             elif fault=='check':
                 sql=db.execute("SELECT sql FROM sqlite_master WHERE name='external_operations'").fetchone()[0]
                 db.execute(sql.replace('external_operations','external_operations_other',1).replace("'withdrawn'","'withdrawn','unknown-state'"))
@@ -258,9 +258,9 @@ def test_rebound_withdrawal_faults_are_semantic(withdrawn,fault,reason):
 
 
 @pytest.mark.oracle
-def test_schema17_reads_exact_schema16_and_preserves_migration_rows(tmp_path):
-    if independent.SCHEMA_VERSION != 17:
-        pytest.skip('cross-version reader requires schema 17 runtime')
+def test_current_reads_exact_schema16_and_preserves_migration_rows(tmp_path):
+    if independent.SCHEMA_VERSION not in (17, 18):
+        pytest.skip('cross-version reader requires the schema17/18 bridge')
     source = tmp_path/'schema16-seed'
     command = [sys.executable, str(FROZEN/'tests/fixtures/schema16_seed.py'), str(source)]
     env = {**os.environ, 'PYTHONPATH': str(FROZEN), 'PYTHONDONTWRITEBYTECODE': '1'}
@@ -288,7 +288,7 @@ def test_schema17_reads_exact_schema16_and_preserves_migration_rows(tmp_path):
         assert [tuple(x) for x in db.execute('SELECT * FROM ledger_changes ORDER BY seq')]==ledger
     saved=snapshot.create_online_snapshot(destination,reason='mixed-16-17-history')
     result=independent.verify_snapshot_v5(saved)
-    assert result['schema_version']==17 and result['receipt_count']==2
+    assert result['schema_version']==independent.SCHEMA_VERSION and result['receipt_count']==2
     final=tmp_path/'mixed-restored'
     snapshot.restore_snapshot(saved,final)
     assert check_restored(final)['receipt_count']==3
@@ -586,8 +586,8 @@ def test_restore_input_boundaries_and_spool_cleanup(restore_chain,tmp_path,monke
         rebound['artifact_id']='artifact:00000000-0000-0000-0000-000000000000'
         with pytest.raises(independent.SnapshotValidationError,match='pointer missing/rebound'):
             independent.verify_historical_restore(db,root/'blobs',pointer=canonical_bytes(rebound))
-        monkeypatch.setattr(independent,'SCHEMA_VERSION',18)
-        with pytest.raises(independent.SnapshotValidationError,match='limited to schemas 16 and 17'):
+        monkeypatch.setattr(independent,'SCHEMA_VERSION',19)
+        with pytest.raises(independent.SnapshotValidationError,match='limited to schemas 16, 17 and 18'):
             independent.verify_historical_restore(db,root/'blobs',pointer=pointer)
     assert census(root)==before
 

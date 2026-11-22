@@ -31,9 +31,10 @@ from lattice.verifier_workspace import VerifierWorkspace, observed_catalog
 from lattice.canonical import canonical_bytes, strict_json_loads, validate_generated_object_envelope
 from lattice.run_protocol import MAX_WORKER_EVENT_BYTES, WORKER_EVENT_ADAPTER
 from lattice.store import DDL, SCHEMA_VERSION
+from lattice.run_budget import DDL as RUN_BUDGET_DDL
 
 SHA = re.compile(r'[0-9a-f]{64}\Z')
-SUPPORTED_SCHEMAS = (16, 17)
+SUPPORTED_SCHEMAS = (16, 17, 18)
 STATE_TABLES = ('attempts', 'run_attempts', 'run_units', 'invocations', 'runs', 'leases',
                 'native_session_leases', 'workflow_commands', 'workflow_triggers',
                 'conversations', 'conversation_rounds', 'conversation_executions',
@@ -178,11 +179,11 @@ def bounded_rows(db, table, limits, where='', params=()):
 
 def supported_schema(sealed):
     if SCHEMA_VERSION not in SUPPORTED_SCHEMAS:
-        fail('unsupported runtime schema; independent support is limited to schemas 16 and 17')
+        fail('unsupported runtime schema; independent support is limited to schemas 16, 17 and 18')
     migrations = list(sealed.execute('SELECT version,applied_at FROM schema_migrations ORDER BY version LIMIT 19'))
     version = migrations[-1][0] if migrations else None
     if version not in SUPPORTED_SCHEMAS:
-        fail('unsupported schema; independent support is limited to schemas 16 and 17')
+        fail('unsupported schema; independent support is limited to schemas 16, 17 and 18')
     if [r[0] for r in migrations] != list(range(1, version + 1)) or any(not isinstance(r[1], str) or not r[1] for r in migrations):
         fail('migration history differs from supported schema')
     return version
@@ -199,6 +200,8 @@ def schema_and_ledger(sealed, spool, manifest, limits):
         states16 = "'reserved','sealed','dispatched','terminal'"
         states17 = states16 + ",'withdrawn'"
         declaration = DDL.replace(states17, states16) if version == 16 else DDL.replace(states16 + ')', states17 + ')')
+        if version < 18:
+            declaration = declaration.replace(RUN_BUDGET_DDL, '')
         expected.executescript(declaration)
         tables = {r[0] for r in expected.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         observed = {r[0] for r in sealed.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT ?", (len(tables)+1,))}
@@ -300,7 +303,7 @@ def withdrawals(db, limits, version):
             fail('withdrawn operation has extra lifecycle/fence evidence')
         return result
     for row in bounded_rows(db,'external_operations',limits,"WHERE state='withdrawn'"):
-        if version != 17 or row['invocation_id'] is not None:
+        if version < 17 or row['invocation_id'] is not None:
             fail('withdrawn operation has invocation/unsupported state')
         request = strict_json_loads(row['request_json'])
         if (not isinstance(request,dict) or canonical_bytes(request).decode() != row['request_json']

@@ -345,6 +345,39 @@ class LatticeClient:
         value = request if isinstance(request, HistoricalExecutionImportV1) else HistoricalExecutionImportV1.model_validate(request)
         return HistoricalExecutionImportResultV1.model_validate(self._request("POST", "/api/v1/historical-executions", value.model_dump(mode="json", exclude_unset=True)))
 
+    def retain_run_budget_source(self, project_id: str, content: str, *, source_ref: str | None = None) -> dict[str, Any]:
+        from .contracts import ContextBlockCreate
+        from .canonical import sha256_bytes
+        digest = sha256_bytes(content.encode("utf-8"))
+        request = ContextBlockCreate(project_id=project_id, semantic_type="resource-cost-evidence",
+                                     content=content, authority="operator", evidence_level="source-bytes",
+                                     source_ref=source_ref, source_sha256=digest if source_ref is not None else None)
+        result = self._request("POST", "/api/v1/context-blocks", request.model_dump(mode="json"))
+        if result.get("content_sha256") != digest:
+            raise LatticeClientError("retained budget source bytes disagree with the submitted identity")
+        return {"block_id": result["block_id"], "source_ref": "lattice:blob/" + digest, "source_sha256": digest}
+
+    def create_run_budget_account(self, value) -> dict[str, Any]:
+        from .contracts import RunBudgetAccountV1
+        request = value if isinstance(value, RunBudgetAccountV1) else RunBudgetAccountV1.model_validate(value)
+        return self._request("POST", "/api/v1/run-budget-accounts", request.model_dump(mode="json"))
+
+    def run_budget_account(self, account_key: str) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/run-budget-accounts/" + urllib.parse.quote(account_key, safe=""))
+
+    def bind_run_budget(self, run_id: str, value) -> dict[str, Any]:
+        from .contracts import RunBudgetBindingV1
+        request = value if isinstance(value, RunBudgetBindingV1) else RunBudgetBindingV1.model_validate(value)
+        return self._request("POST", "/api/v1/runs/" + urllib.parse.quote(run_id, safe="") + "/budget", request.model_dump(mode="json"))
+
+    def run_budget(self, run_id: str) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/runs/" + urllib.parse.quote(run_id, safe="") + "/budget")
+
+    def settle_run_budget(self, attempt_id: str, value) -> dict[str, Any]:
+        from .contracts import RunBudgetSettlementV1
+        request = value if isinstance(value, RunBudgetSettlementV1) else RunBudgetSettlementV1.model_validate(value)
+        return self._request("POST", "/api/v1/run-budget-reservations/" + urllib.parse.quote(attempt_id, safe="") + "/settlements", request.model_dump(mode="json"))
+
     def declare_run(self, declaration: DurableRunDeclarationV1 | DurableRunDeclarationV2 | dict[str, Any]) -> dict[str, Any]:
         if isinstance(declaration, DurableRunDeclarationV1):
             value = declaration
