@@ -495,6 +495,84 @@ async def test_real_budget_bound_worker_completes_without_releasing_unsettled_co
         await supervisor.shutdown_for_restart()
 
 
+@pytest.mark.oracle
+@pytest.mark.asyncio
+async def test_supervisor_loss_preserves_budget_hold_until_billing_is_observed(lattice_env, tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import os
+    import sys
+    import time
+
+    from lattice.run_supervisor import DurableRunSupervisor
+    from test_run_supervisor import CRASH_HOST, REPO_ROOT, _bound_fixture
+
+    # The separately launched crash host uses its real clock. Both runtimes
+    # must read the same quote window without granting any real spend.
+    now = int(time.time())
+    monkeypatch.setattr(run_budget, "time", SimpleNamespace(time=lambda: now))
+    declaration, work_root, release = _bound_fixture(
+        lattice_env, tmp_path, operation_key="budget-supervisor-loss", behavior="close-non-protocol-fds",
+    )
+    store = lattice_env["store"]
+    store.blobs.put(QUOTE_RAW)
+    store.blobs.put(INVOICE_RAW)
+    run_id = store.declare_run(declaration)["run_id"]
+    store.admit_run(run_id)
+    store.create_run_budget_account(account())
+    store.bind_run_budget(run_id, binding(
+        executor=declaration.executor_identity, observed_at_unix=now - 1, valid_until_unix=now + 120,
+    ))
+
+    journals = tmp_path / "journals"
+    ready = tmp_path / "crash-host-ready.json"
+    first_key, retry_key = "budget-orphan-first", "budget-orphan-resume"
+    recovery = DurableRunSupervisor(store, journal_root=journals)
+    host = await asyncio.create_subprocess_exec(
+        sys.executable, "-B", str(CRASH_HOST), "--data-root", str(lattice_env["config"].data_root),
+        "--journal-root", str(journals), "--run-id", run_id, "--idempotency-key", first_key,
+        "--worker-marker", str(work_root / "reached-two"), "--ready-file", str(ready),
+        cwd=REPO_ROOT, env={"PATH": os.defpath, "PYTHONPATH": str(REPO_ROOT)},
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        try:
+            _, stderr = await asyncio.wait_for(host.communicate(), timeout=30)
+        finally:
+            if host.returncode is None:
+                host.kill()
+                await host.wait()
+            reconciled = await recovery.start()
+        assert host.returncode == 91, stderr.decode(errors="replace")
+        first_id = json.loads(ready.read_bytes())["attempt_id"]
+        assert reconciled["orphaned_attempt_ids"] == [first_id]
+        assert reconciled["processes_proven_dead"] == [first_id]
+
+        replay = await recovery.execute(run_id, first_key)
+        assert (replay["attempt_id"], replay["state"]) == (first_id, "orphaned")
+        assert store.get_run_budget_account("shared")["exposure_units"] == "70"
+        with pytest.raises(LatticeConflict, match="aggregate"):
+            await recovery.execute(run_id, retry_key)
+        assert len(store.get_run(run_id)["attempts"]) == 1
+
+        compute_bill = settlement(charged=0, key="budget-orphan-compute-bill").model_copy(
+            update={"observed_at_unix": now},
+        )
+        store.settle_run_budget(first_id, compute_bill)
+        release.touch()
+        replacement = await recovery.execute(run_id, retry_key)
+        terminal = await asyncio.wait_for(recovery.wait(replacement["attempt_id"]), timeout=30)
+        assert terminal["state"] == "completed"
+        budget = store.get_run_budget(run_id)
+        assert budget["exposure_units"] == "100"
+        assert budget["attempts"][0]["liabilities"]["storage"]["settlement_sha256"] is None
+        events = store.run_events_after(run_id, 0, 1000)
+        starts = [event["subject_id"] for event in events if event["event_type"] == "durable-run-unit.started"]
+        assert [starts.count(f"{run_id}:{unit}") for unit in ("one", "two", "three")] == [1, 2, 1]
+    finally:
+        await recovery.shutdown_for_restart()
+
+
 @pytest.mark.contract
 def test_budget_schema_supports_declared_pre29_validator_constructor():
     import subprocess,sys
