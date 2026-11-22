@@ -20,7 +20,10 @@ import tempfile
 from . import diagnostics
 from .backup4_catalogue import _digest, _exact, _get, _regular, open_catalogue
 from .canonical import canonical_bytes, strict_json_loads
-from .snapshot_index import DEFAULT_LIMITS, SnapshotIndex, SnapshotResourceRefusal, check_resources, checked_path, job_connect
+from .snapshot_index import (
+    DEFAULT_LIMITS, SnapshotIndex, SnapshotResourceRefusal, check_resources, checked_path,
+    job_connect, resource_file,
+)
 
 BLOCK_BYTES = 1024**2
 PUBLICATION_BYTES = 1024**2
@@ -156,6 +159,9 @@ def verified_database(catalogue, image, *, limits=DEFAULT_LIMITS):
             expected_state = header.get('state_digest')
             if expected_state is not None and report['state_digest'] != expected_state:
                 raise OSError('recovered database state differs from the original snapshot')
+            # Store assessment uses named rows. The independent receipt reader
+            # compares native SQLite tuples against retained values.
+            connection.row_factory = None
             yield connection, report
         standalone()
 
@@ -241,21 +247,84 @@ def assess_journal(catalogue, journal, open_member, workspace, *, admission, jou
 
 
 
+def _observed_original_blob(catalogue, observed_identity, digest):
+    declaration = catalogue.execute('SELECT sha256,byte_count FROM entry WHERE path=?',
+                                    (f'blobs/{digest[:2]}/{digest}',)).fetchone()
+    if declaration is None or declaration[0] != digest:
+        raise OSError('required blob is absent from the original inventory: ' + digest)
+    identity = observed_identity(digest)
+    if (not isinstance(identity, tuple) or len(identity) != 2 or type(identity[1]) is not int
+            or identity != declaration):
+        raise OSError('required blob lacks matching completed archive byte evidence: ' + digest)
+    return declaration
+
+
 def _original_cas(catalogue, cas):
     from .snapshot_verification import ObservedRecoveryCAS
 
     def observed(digest):
-        declaration = catalogue.execute('SELECT sha256,byte_count FROM entry WHERE path=?',
-                                        (f'blobs/{digest[:2]}/{digest}',)).fetchone()
-        if declaration is None or declaration[0] != digest:
-            raise OSError('required blob is absent from the original inventory: ' + digest)
-        identity = cas.observed_identity(digest)
-        if (not isinstance(identity, tuple) or len(identity) != 2 or type(identity[1]) is not int
-                or identity != declaration):
-            raise OSError('required blob lacks matching completed archive byte evidence: ' + digest)
-        return declaration
+        return _observed_original_blob(catalogue, cas.observed_identity, digest)
 
     return ObservedRecoveryCAS(observed, cas.borrow)
+
+
+@contextmanager
+def archive_cas_scope(catalogue, open_member, observed_identity, workspace, *, admission, max_workspace_bytes):
+    """Borrow actual structured bytes from the same qualified archive as the audit.
+
+    The caller supplies a completed byte-observation lookup and the immutable
+    archive session's member reader. One existing volume admission covers the
+    combined live borrows, including nested receipt streams next to an ancestral
+    database. The caller accounts separately for the archive transport and other
+    verification work. Private copies are disposable and never public evidence.
+    """
+    from .snapshot_verification import ObservedRecoveryCAS
+
+    if type(max_workspace_bytes) is not int or max_workspace_bytes < 0:
+        raise ValueError('finite archive CAS workspace byte cap required')
+    workspace = _exact(workspace)
+    original = Path(_get(catalogue, 'intent')['binding']['source'])
+    if workspace.is_relative_to(original):
+        raise ValueError('archive CAS workspace intersects the original source')
+    block_size = os.statvfs(workspace).f_frsize
+    reserved = 0
+    admitted = False
+
+    @contextmanager
+    def borrow(digest):
+        nonlocal reserved
+        if not admitted:
+            raise OSError('archive CAS workspace admission is closed')
+        if not _digest(digest):
+            raise OSError('invalid original blob digest')
+        _, size = _observed_original_blob(catalogue, observed_identity, digest)
+        # Round the payload to the allocation unit and budget two additional
+        # blocks for its private directory and file metadata.
+        planned = ((size + block_size - 1) // block_size + 2) * block_size
+        if reserved + planned > max_workspace_bytes:
+            raise SnapshotResourceRefusal('archive CAS borrow exceeds aggregate workspace byte cap')
+        reserved += planned
+        try:
+            with tempfile.TemporaryDirectory(dir=workspace, prefix='archive-cas-') as home:
+                path = Path(home) / 'member'
+                with resource_file(path):
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                    with os.fdopen(fd, 'wb') as output, open_member(f'blobs/{digest[:2]}/{digest}') as raw:
+                        member = _MemberBytes(raw, {'byte_count': size, 'sha256': digest})
+                        while block := member.read(BLOCK_BYTES):
+                            output.write(block)
+                        member.complete()
+                    # A stream can reject at native close after yielding all bytes.
+                    yield path
+        finally:
+            reserved -= planned
+
+    with admission(workspace, max_workspace_bytes):
+        admitted = True
+        try:
+            yield ObservedRecoveryCAS(observed_identity, borrow)
+        finally:
+            admitted = False
 
 
 def assess_required_blobs(connection, catalogue, cas, workspace, *, limits=DEFAULT_LIMITS):
@@ -318,7 +387,7 @@ def archive_journal_census(connection, catalogue, open_member, cas, workspace, *
     with SnapshotIndex(directory=workspace, limits=limits) as index:
         historical = diagnostics._historical_journals(
             connection, workspace, index.connection, limits=limits,
-            cas=_original_cas(catalogue, cas), pointer_bytes=pointer,
+            cas=_original_cas(catalogue, cas), pointer_bytes=pointer, spool_directory=workspace,
         )
         diagnostics._admitted_journals(connection, index.connection)
         yield index.connection, historical

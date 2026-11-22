@@ -275,7 +275,7 @@ _LOCAL_HISTORY_POINTER = object()
 
 
 def _historical_journals(connection: sqlite3.Connection, data_root: Path, journals: sqlite3.Connection, *, limits=DEFAULT_LIMITS, cas=None,
-                         pointer_bytes=_LOCAL_HISTORY_POINTER) -> bool:
+                         pointer_bytes=_LOCAL_HISTORY_POINTER, spool_directory=None) -> bool:
     """Validate admitted ancestry on this read snapshot, allowing later work.
 
     HistoricalReceipts checks the publication frontier against retained CAS and
@@ -297,7 +297,9 @@ def _historical_journals(connection: sqlite3.Connection, data_root: Path, journa
     limits = verifier.ValidationLimits(document_bytes=limits.document_bytes,
         row_bytes=limits.row_bytes, path_bytes=limits.path_bytes, path_depth=limits.path_depth,
         spool_bytes=job.max_spool_bytes if job is not None else verifier.ValidationLimits().spool_bytes)
-    with tempfile.TemporaryDirectory(prefix='lattice-diagnostic-history-', dir=job.directory if job is not None else None) as temporary, closing(verifier.validation_spool(Path(temporary)/'history.sqlite3', limits)) as spool:
+    if spool_directory is None and job is not None:
+        spool_directory = job.directory
+    with tempfile.TemporaryDirectory(prefix='lattice-diagnostic-history-', dir=spool_directory) as temporary, closing(verifier.validation_spool(Path(temporary)/'history.sqlite3', limits)) as spool:
         history = verifier.HistoricalReceipts(connection, data_root, spool, temporary, limits, cas=cas).validate()
     if pointer_bytes is _LOCAL_HISTORY_POINTER:
         try:

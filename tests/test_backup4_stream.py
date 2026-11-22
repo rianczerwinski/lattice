@@ -12,13 +12,16 @@ import pytest
 from lattice import diagnostics
 from lattice.backup4_catalogue import build_catalogue, open_catalogue, seal_catalogue
 from lattice.backup4_stream import (
-    archive_journal_census, assess_archive_application, assess_journal, assess_required_blobs,
+    archive_cas_scope, archive_journal_census, assess_archive_application, assess_journal,
+    assess_required_blobs,
     decode_database, iter_archive_journals,
     verified_database,
 )
 from lattice.canonical import canonical_bytes
 from lattice.execution import checkpoint
 from lattice.execution.journal import finish_run_journal
+from lattice.snapshot_index import SnapshotResourceRefusal
+from test_snapshot_independent import restore_chain, restored_seed
 from test_unadmitted_journal_preservation import fail_before_checkpoint, initialize
 
 
@@ -446,3 +449,126 @@ def test_archive_application_assessment_matches_native_snapshot_without_its_sour
     requested.clear()
     assert verify(admitted_prefix=tuple(receipts)) == result
     assert not requested and len(receipts) == 1
+
+
+def test_archive_cas_counts_live_borrows_and_requires_active_admission(tmp_path):
+    contents = [b'first content', b'second content']
+    digests = [hashlib.sha256(raw).hexdigest() for raw in contents]
+    members = {f'blobs/{sha[:2]}/{sha}': raw for sha, raw in zip(digests, contents)}
+    observed = {sha: (sha, len(raw)) for sha, raw in zip(digests, contents)}
+    descriptor, _, _ = archive(tmp_path, members=members)
+    budget = 3 * os.statvfs(tmp_path).f_frsize
+    admissions = []
+    opened = []
+
+    @contextmanager
+    def admit(path, planned):
+        admissions.append((path, planned))
+        yield
+        admissions.append('released')
+
+    @contextmanager
+    def member(name):
+        opened.append(name)
+        yield io.BytesIO(members[name])
+
+    with open_catalogue(descriptor) as catalogue:
+        with archive_cas_scope(catalogue, member, observed.get, tmp_path, admission=admit,
+                               max_workspace_bytes=budget) as cas:
+            with cas.borrow(digests[0]) as first:
+                assert first.read_bytes() == contents[0]
+                assert first.stat().st_mode & 0o777 == 0o600
+                with pytest.raises(SnapshotResourceRefusal, match='aggregate workspace'):
+                    with cas.borrow(digests[1]):
+                        pytest.fail('second active borrow exceeded the admitted aggregate cap')
+                assert len(opened) == 1
+            assert not first.exists()
+            with cas.borrow(digests[1]) as second:
+                assert second.read_bytes() == contents[1]
+            assert not second.exists()
+        with pytest.raises(OSError, match='admission is closed'):
+            with cas.borrow(digests[0]):
+                pytest.fail('closed workspace admission exposed a member')
+    assert admissions == [(tmp_path, budget), 'released']
+    assert opened == list(members)
+    assert not list(tmp_path.glob('archive-cas-*'))
+
+
+@pytest.mark.parametrize('fault', ['no-observation', 'same-size-replacement', 'late-exit'])
+def test_archive_cas_never_yields_unverified_bytes(tmp_path, fault):
+    data = b'exact structured member'
+    digest = hashlib.sha256(data).hexdigest()
+    name = f'blobs/{digest[:2]}/{digest}'
+    descriptor, _, _ = archive(tmp_path, members={name: data})
+    calls = []
+    observed = {} if fault == 'no-observation' else {digest: (digest, len(data))}
+
+    @contextmanager
+    def member(requested):
+        calls.append(requested)
+        yield io.BytesIO(data.upper() if fault == 'same-size-replacement' else data)
+        if fault == 'late-exit':
+            raise OSError('native CAS stream failed at exit')
+
+    expected = {'no-observation': 'completed archive byte evidence',
+                'same-size-replacement': 'differs from original catalogue',
+                'late-exit': 'failed at exit'}[fault]
+    with open_catalogue(descriptor) as catalogue:
+        with archive_cas_scope(catalogue, member, observed.get, tmp_path, admission=admitted,
+                               max_workspace_bytes=1024**2) as cas:
+            with pytest.raises(OSError, match=expected):
+                with cas.borrow(digest):
+                    pytest.fail('bad or rejected archive member reached structured interpretation')
+    assert calls == ([] if fault == 'no-observation' else [name])
+    assert not list(tmp_path.glob('archive-cas-*'))
+
+
+def test_native_two_receipt_ancestry_through_archive_cas(restore_chain, tmp_path, monkeypatch):
+    from lattice import snapshot_verification as native
+    from test_snapshot_independent import check_restored
+
+    root = restore_chain['two']
+    expected = check_restored(root)
+    pointer_name = 'acceptance/historical-restore.json'
+    pointer = (root / pointer_name).read_bytes()
+    members = {path.relative_to(root).as_posix(): path.read_bytes()
+               for path in (root / 'blobs').glob('*/*') if path.is_file()}
+    observed = {name.rsplit('/', 1)[1]: (hashlib.sha256(raw).hexdigest(), len(raw))
+                for name, raw in members.items()}
+    members[pointer_name] = pointer
+    descriptor, compressed, _ = archive(tmp_path, decoded=(root / 'lattice.sqlite3').read_bytes(), members=members)
+    decoded = tmp_path / 'archive-image.sqlite'
+    decode_database(descriptor, opener(compressed), decoded, admission=admitted)
+    root.rename(tmp_path / 'hidden-original')
+    assert not root.exists()
+    requests = set()
+
+    @contextmanager
+    def member(name):
+        requests.add(name)
+        yield io.BytesIO(members[name])
+
+    workspace = tmp_path / 'admitted-workspace'
+    workspace.mkdir()
+    history_spools = []
+    real_spool = native.validation_spool
+
+    def spool(path, limits):
+        if path.name == 'history.sqlite3':
+            assert path.parent.parent == workspace
+            history_spools.append(path)
+        return real_spool(path, limits)
+
+    monkeypatch.setattr(native, 'validation_spool', spool)
+    with open_catalogue(descriptor) as catalogue:
+        with archive_cas_scope(catalogue, member, observed.get, workspace, admission=admitted,
+                               max_workspace_bytes=16 * 1024**2) as cas:
+            with verified_database(catalogue, decoded) as (connection, _):
+                with archive_journal_census(connection, catalogue, member, cas, workspace):
+                    assert pointer_name in requests
+                found = native.verify_historical_restore(connection, root / 'blobs', pointer=pointer,
+                                                         cas=cas, spool_directory=workspace)
+    assert found == expected and found['receipt_count'] == 2
+    assert len(history_spools) == 1 and not history_spools[0].exists()
+    assert any(name.startswith('blobs/') for name in requests) and members.keys() - requests
+    assert not list(workspace.iterdir())
