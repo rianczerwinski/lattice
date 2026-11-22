@@ -11,7 +11,7 @@ import pytest
 
 from lattice import diagnostics
 from lattice.backup4_catalogue import build_catalogue, open_catalogue, seal_catalogue
-from lattice.backup4_stream import assess_journal, decode_database
+from lattice.backup4_stream import assess_journal, decode_database, verified_database
 from lattice.canonical import canonical_bytes
 from lattice.execution import checkpoint
 from lattice.execution.journal import finish_run_journal
@@ -23,7 +23,7 @@ def admitted(*_):
     yield
 
 
-def archive(tmp_path, *, decoded=b'bounded recovered SQL image' * 100, raw=None, logical=None, members=None):
+def archive(tmp_path, *, decoded=b'bounded recovered SQL image' * 100, raw=None, logical=None, members=None, state_digest=None):
     if raw is None:
         raw = gzip.compress(decoded, mtime=0)
     source = tmp_path / 'backups' / '20261028T031224-abcd'
@@ -35,7 +35,8 @@ def archive(tmp_path, *, decoded=b'bounded recovered SQL image' * 100, raw=None,
     (source / 'inventory.jsonl').write_bytes(inventory)
     manifest = {'contract_version': 'LatticeBackup/4.0',
                 'inventory': {'path': 'inventory.jsonl', 'encoding': 'canonical-jsonl-v1', 'sha256': hashlib.sha256(inventory).hexdigest(), 'byte_count': len(inventory), 'item_count': len(items)},
-                'database': {'path': 'lattice.sqlite3.gz', 'encoding': 'gzip', 'sha256': hashlib.sha256(decoded).hexdigest(), 'byte_count': len(decoded), **(logical or {})}}
+                'database': {'path': 'lattice.sqlite3.gz', 'encoding': 'gzip', 'sha256': hashlib.sha256(decoded).hexdigest(), 'byte_count': len(decoded), **(logical or {})},
+                'state_digest': state_digest}
     header = canonical_bytes(manifest)
     (source / 'snapshot.json').write_bytes(header)
     catalogue = tmp_path / 'catalogue.sqlite'
@@ -204,3 +205,38 @@ def test_source_free_terminal_journal_checks_the_native_continuation_binding(lat
         else:
             assert assess_journal(catalogue, run.root.name, member, workspace, **kwargs)['journal_state'] == 'terminal'
     assert list(workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong-state', 'changed-image', 'unexpected-sidecar'])
+def test_decoded_sqlite_keeps_native_state_and_a_pinned_read(lattice_env, tmp_path, fault):
+    store = lattice_env['store']
+    frozen = tmp_path / 'fixture.sqlite'
+    with store._connect() as source:
+        source.execute('BEGIN')
+        expected = diagnostics.assess_database(source)['state_digest']
+        with closing(sqlite3.connect(frozen)) as target:
+            source.backup(target)
+    original = frozen.read_bytes()
+    descriptor, raw, _ = archive(tmp_path, decoded=original,
+                                 state_digest='0' * 64 if fault == 'wrong-state' else expected)
+    image = tmp_path / 'decoded.sqlite'
+    decode_database(descriptor, opener(raw), image, admission=admitted)
+    lattice_env['config'].data_root.rename(tmp_path / 'source-unavailable')
+    if fault == 'changed-image':
+        image.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    elif fault == 'unexpected-sidecar':
+        image.with_name(image.name + '-wal').write_bytes(b'foreign file')
+    with open_catalogue(descriptor) as catalogue:
+        if fault is None:
+            with verified_database(catalogue, image) as (db, report):
+                assert db.in_transaction
+                assert report['state_digest'] == expected
+                assert db.execute('SELECT project_id FROM projects').fetchone()[0] == lattice_env['project']['project_id']
+            with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+                db.execute('SELECT 1')
+        else:
+            message = {'wrong-state': 'state differs', 'changed-image': 'member differs',
+                       'unexpected-sidecar': 'not a standalone image'}[fault]
+            with pytest.raises(OSError, match=message):
+                with verified_database(catalogue, image):
+                    pytest.fail('invalid recovered image was exposed')

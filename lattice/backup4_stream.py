@@ -7,16 +7,19 @@ separate consumer, never implied by successful decoding of an image.
 """
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 import gzip
 import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import tempfile
 
 from . import diagnostics
-from .backup4_catalogue import _exact, _get, open_catalogue
-from .snapshot_index import DEFAULT_LIMITS, SnapshotResourceRefusal, check_resources, checked_path
+from .backup4_catalogue import _exact, _get, _regular, open_catalogue
+from .canonical import strict_json_loads
+from .snapshot_index import DEFAULT_LIMITS, SnapshotResourceRefusal, check_resources, checked_path, job_connect
 
 BLOCK_BYTES = 1024**2
 PUBLICATION_BYTES = 1024**2
@@ -113,6 +116,47 @@ def decode_database(descriptor, open_member, destination, *, admission, catalogu
             return {'proof_scope': 'database-image-only', 'path': str(destination),
                     'byte_count': size, 'sha256': digest.hexdigest(), 'compressed': compressed,
                     'planned_peak_bytes': logical['byte_count'] + PUBLICATION_BYTES}
+
+
+
+@contextmanager
+def verified_database(catalogue, image, *, limits=DEFAULT_LIMITS):
+    """Pin and assess the exact decoded image for subsequent native reads.
+
+    The caller owns the admitted private recovery directory and an already
+    verified catalogue connection. The pinned connection and SQL report remain
+    in scope for journal and CAS census. Completion must follow context exit.
+    """
+    image = _exact(image)
+    original = Path(_get(catalogue, 'intent')['binding']['source'])
+    if image.is_relative_to(original):
+        raise OSError('recovered database must be independent of the original source')
+    header = strict_json_loads(_get(catalogue, 'original_header'))
+    expected = header['database']
+    companions = tuple(image.with_name(image.name + suffix) for suffix in ('-wal', '-shm', '-journal'))
+
+    def standalone():
+        if any(path.exists() or path.is_symlink() for path in companions):
+            raise OSError('recovered database is not a standalone image')
+
+    standalone()
+    with _regular(image) as raw:
+        if os.fstat(raw.fileno()).st_size != expected['byte_count']:
+            raise OSError('recovered database length differs from the original declaration')
+        member = _MemberBytes(raw, expected)
+        while member.read(BLOCK_BYTES):
+            pass
+        member.complete()
+        with closing(job_connect(image.as_uri() + '?mode=ro&immutable=1', uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA foreign_keys=ON')
+            diagnostics._begin_read_snapshot(connection)
+            report = diagnostics.assess_database(connection, limits=limits)
+            expected_state = header.get('state_digest')
+            if expected_state is not None and report['state_digest'] != expected_state:
+                raise OSError('recovered database state differs from the original snapshot')
+            yield connection, report
+        standalone()
 
 
 def _journal_references(run, prefix, members, limits):
