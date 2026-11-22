@@ -434,7 +434,7 @@ def command_backup_legacy(args: argparse.Namespace) -> int:
     return 0
 
 
-def command_restore(args: argparse.Namespace) -> int:
+def command_restore(args: argparse.Namespace, *, archive_operation=None) -> int:
     from .restore_custody import descriptors
     inherited_fds = descriptors()
     if inherited_fds:
@@ -497,6 +497,18 @@ def command_restore(args: argparse.Namespace) -> int:
         raise ValueError('--raw-to requires a native repository recovery point')
     from .historical_custody import restore_scope
     snapshot_address = snapshot.expanduser().absolute()
+    if (archive_operation is not None and args.snapshot and snapshot_address.parent == config.backups.absolute()
+            and not snapshot_address.exists()):
+        from .historical_custody import read_archive_address
+        selected_archive = read_archive_address(config.backups, snapshot_address)
+        if selected_archive is not None:
+            from .typed_historical_restore import restore_archive_address
+            result = restore_archive_address(
+                config.backups, selected_archive, destination, open_operation=archive_operation,
+                inherited_fds=inherited_fds, limits=inventory_limits,
+            )
+            _emit(result, as_json=args.json)
+            return 0
     with restore_scope(config.backups, snapshot_address, destination) as snapshot:
         header = verify_snapshot(snapshot, materialize_inventory=False, limits=inventory_limits)
         online = header.get("contract_version") == "LatticeBackup/5.0"
@@ -882,10 +894,13 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None, *, archive_operation=None) -> None:
     args = parser().parse_args(argv)
     try:
-        status = args.handler(args)
+        if args.handler is command_restore and archive_operation is not None:
+            status = command_restore(args, archive_operation=archive_operation)
+        else:
+            status = args.handler(args)
     except (FileNotFoundError, FileExistsError, OSError, RuntimeError, ValueError) as error:
         print(f"lattice: {error}", file=sys.stderr)
         status = 1
