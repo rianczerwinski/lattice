@@ -8,7 +8,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, ValidationError, WithJsonSchema, field_validator, model_validator
 
 from .canonical import canonical_bytes, sha256_bytes
 
@@ -1425,7 +1425,13 @@ def _run_budget_integer(value):
 RunBudgetUnits = Annotated[
     int,
     Field(strict=True, ge=0, le=9223372036854775807),
-    BeforeValidator(_run_budget_integer, json_schema_input_type=int | str),
+    BeforeValidator(_run_budget_integer),
+    # WithJsonSchema preserves the project's supported Pydantic 2.8 constructor.
+    # The equivalent json_schema_input_type argument was introduced in 2.9.
+    WithJsonSchema({"anyOf": [
+        {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        {"type": "string", "pattern": r"^(0|[1-9][0-9]{0,18})$"},
+    ]}, mode="validation"),
     PlainSerializer(str, return_type=str, when_used="json"),
 ]
 

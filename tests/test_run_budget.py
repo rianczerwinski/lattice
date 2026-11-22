@@ -493,3 +493,25 @@ async def test_real_budget_bound_worker_completes_without_releasing_unsettled_co
         assert (work_root/"result-one.txt").is_file()
     finally:
         await supervisor.shutdown_for_restart()
+
+
+@pytest.mark.contract
+def test_budget_schema_supports_declared_pre29_validator_constructor():
+    import subprocess,sys
+    # Isolate the real contracts import behind 2.8's one-argument constructor
+    # seam. This detects accidental use of 2.9-only kwargs, not all 2.8 behavior.
+    code = """
+import pydantic
+original = pydantic.BeforeValidator
+def before28(func):
+    return original(func)
+pydantic.BeforeValidator = before28
+from lattice.contracts import RunBudgetAccountV1
+schema = RunBudgetAccountV1.model_json_schema(mode='validation')['properties']['limit_units']
+assert {part['type'] for part in schema['anyOf']} == {'integer','string'}
+value = RunBudgetAccountV1(account_key='compat', currency='USD', decimal_places=6, limit_units='9007199254740993', authority_ref='fixture:compat')
+assert value.model_dump(mode='json')['limit_units'] == '9007199254740993'
+assert RunBudgetAccountV1.model_json_schema(mode='serialization')['properties']['limit_units']['type'] == 'string'
+"""
+    result=subprocess.run([sys.executable,'-B','-c',code],capture_output=True,text=True,timeout=20)
+    assert result.returncode==0,result.stdout+result.stderr
