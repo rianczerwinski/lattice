@@ -737,3 +737,12 @@ Custody commit `bd8efe28e55c49290fb9740993f6583d031acb1a` connects the verified 
 The same fixture exposed a retained-result gap. After successful settlement, a deliberately changed cached application state digest was returned from `backup4_drive_application.run` with the unchanged request intent. The existing result path only compared that intent. Its new refusal assertion reproduced `DID NOT RAISE`. A replacement operator could receive a false application report on replay even though the underlying archive and native journal checkpoints were intact. D owns the repair and received the exact failure. Reusing settled evidence should verify the result's bindings without reopening accepted production byte units. The disposable test tree was removed, and no production result or D source was modified.
 
 The October 28 native prefix remained active on PID 99347 at the last check, with six accepted units and no terminal prefix result. This source finding does not invalidate those accepted byte units. No application proof, alias registration, installed activation or retirement follows.
+
+
+### Settled application report integrity verified
+
+D's `5643c7d75b2658e24a642d0ccd2e5b864a88eba8` seals the exact application report bytes, independent payload result and recovered image identity in the existing operation. A replacement operator checks that settlement before returning a completed report. An unsealed report carries no completed application evidence. Existing accepted byte and journal units are retained.
+
+C independently ran the exact committed source-hidden native Restic test. It passed in 51.68 seconds. The test proves unchanged replay succeeds with zero additional native reads, a changed saved state digest refuses, and an equal-byte file replacement refuses. It also exercises refusal before publication when native reader close fails and tests the exact retention registration under its custody lock. The disposable test home was removed.
+
+The retention registration is local protection metadata bound to the exact alias, decoded receipt, application proof and encrypted snapshot. This source commit does not wire repository pruning or local retirement to those protection roots. It establishes neither a deployed original-address reader nor a completed production backup recovery. The October 28 native prefix remained active at seven accepted units in the latest check.
