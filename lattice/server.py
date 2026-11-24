@@ -778,9 +778,21 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     async def submit_execution(value: ExecutionSubmissionV1):
         operation = lattice.seal_execution_submission(value)
         invocation = store.get_invocation(operation["invocation_id"])
-        if invocation["state"] == "sealed" and not invocation["attempts"]:
+        attempts = invocation["attempts"]
+        execution_key = f"external:{value.idempotency_key}"
+        dispatch = invocation["state"] == "sealed" and not attempts
+        if dispatch:
             store.mark_external_submission_dispatched(value.external_project_key, value.operation_key)
-            await supervisor.execute(invocation["invocation_id"], ExecuteRequest(idempotency_key=f"external:{value.idempotency_key}"))
+        elif invocation["state"] == "leased" and attempts:
+            # An interrupted request may have committed its lease before scheduling.
+            attempt = attempts[-1]
+            dispatch = (
+                attempt["state"] == "leased"
+                and attempt["idempotency_key"] == execution_key
+                and attempt["owner_boot_id"] == supervisor.boot_id
+            )
+        if dispatch:
+            await supervisor.execute(invocation["invocation_id"], ExecuteRequest(idempotency_key=execution_key))
         return external_result(value.external_project_key, value.operation_key)
 
     @app.post("/api/v1/external-operations/withdraw")

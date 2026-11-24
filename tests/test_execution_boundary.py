@@ -8,9 +8,12 @@ import sqlite3
 import threading
 
 import pytest
+from fastapi.testclient import TestClient
 
 from lattice.canonical import sha256_json
 from lattice.contracts import AttemptState, ExecuteRequest, ExecutionSubmissionV1, HistoricalExecutionImportV1, OutputContractV2, ProviderRoute
+from lattice.security import ensure_cli_token
+from lattice.server import create_app
 from lattice.store import LatticeConflict
 from lattice.execution import SubscriptionRouteUnavailable
 from lattice.execution import adapters as adapter_module
@@ -123,6 +126,74 @@ def test_external_execution_result_reads_one_snapshot_during_settlement(lattice_
     assert after["attempt"]["runtime_receipt"]["observed"]["model"] == "gpt-5.6-sol"
     assert len(after["artifacts"]) == 1
     assert after["artifacts"][0]["artifact_id"] == after["invocation"]["artifacts"][0]["artifact_id"]
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("claim", ["matching", "expired", "foreign-owner", "different-key"])
+def test_public_execution_replay_schedules_only_its_unscheduled_owned_lease(lattice_env, monkeypatch, claim):
+    config = lattice_env["config"]
+    app = create_app(config)
+    store = app.state.store
+    supervisor = app.state.supervisor
+    request = _submission(lattice_env, operation="recover-public-lease")
+    body = request.model_dump(mode="json")
+    headers = {"authorization": f"Bearer {ensure_cli_token(config.operator_token)}", "origin": "http://testserver"}
+    lookup = {"external_project_key": request.external_project_key, "operation_key": request.operation_key}
+    starts = []
+
+    def stop_at_provider_setup(route):
+        starts.append(route["provider_profile_id"])
+        raise SubscriptionRouteUnavailable("synthetic setup boundary")
+
+    monkeypatch.setattr(supervisor, "_adapter", stop_at_provider_setup)
+
+    async def wait_for_dispatch(attempt_id):
+        task = supervisor._tasks.get(attempt_id)
+        if task is not None:
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+
+    with TestClient(app) as client:
+        operation = lattice_env["lattice"].seal_execution_submission(request)
+        store.mark_external_submission_dispatched(**lookup)
+        owner = "foreign-live-boot" if claim == "foreign-owner" else supervisor.boot_id
+        key = "different-attempt-key" if claim == "different-key" else f"external:{request.idempotency_key}"
+        expires_at = 1 if claim == "expired" else 9_999_999_999
+        leased = store.create_attempt(operation["invocation_id"], key, owner, expires_at)
+        attempt = store.get_attempt(leased["attempt_id"])
+
+        observed = client.get("/api/v1/executions", params=lookup, headers=headers)
+        assert observed.status_code == 200, observed.text
+        assert observed.json()["state"] == "leased"
+        assert starts == []
+        changed = client.post("/api/v1/executions", json={**body, "prompt": "Changed replay"}, headers=headers)
+        assert changed.status_code == 409, changed.text
+        assert starts == []
+
+        replay = client.post("/api/v1/executions", json=body, headers=headers)
+        assert replay.status_code == 202, replay.text
+        attempt_id = attempt["attempt_id"]
+        assert replay.json()["attempt_id"] == attempt_id
+        client.portal.call(wait_for_dispatch, attempt_id)
+        final = client.post("/api/v1/executions", json=body, headers=headers)
+        assert final.status_code == 202, final.text
+        assert final.json()["attempt_id"] == attempt_id
+
+        result = store.external_execution_result(**lookup)
+        assert [item["attempt_id"] for item in result["invocation"]["attempts"]] == [attempt_id]
+        if claim in {"matching", "expired"}:
+            assert final.json()["state"] == "failed"
+            assert result["state"] == "terminal"
+            if claim == "expired":
+                assert final.json()["typed_failure"] == "timeout"
+                assert starts == []
+            else:
+                assert final.json()["typed_failure"] == "harness_failure"
+                assert starts == [result["invocation"]["route"]["provider_profile_id"]]
+        else:
+            assert result["state"] == "dispatched"
+            assert final.json()["state"] == "leased"
+            assert store.get_attempt(attempt_id) == attempt
+            assert starts == []
 
 
 @pytest.mark.asyncio

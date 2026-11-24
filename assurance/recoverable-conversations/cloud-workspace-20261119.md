@@ -297,6 +297,10 @@ The connected execution, API, conversation recovery and batch selection passed 2
 
 An attempt still leased to the current supervisor now settles as a timeout in the same SQLite transaction if its lease expires before provider startup. This releases the lease and records one failed attempt and one terminal connector result. Replaying the same request preserves that result and produces no new attempt, journal or provider setup. The regression first returned `dispatched` instead of `terminal` on the previous source. The execution-boundary, conversation-recovery and batch checks passed 58 tests in 41.65 seconds. An in-memory mutation that refused the start before committing the timeout reproduced the same pending result. This source repair awaits installation.
 
+An exact authenticated execution submission can resume its existing unscheduled lease through the ordinary POST entry point. Previously, an interruption between lease commit and scheduling left that endpoint returning a permanently pending attempt on exact retry. Replay now requires both the stored execution key and the current supervisor boot identity and uses the existing supervisor claim. GET remains read-only and a changed request still conflicts. The public API and SQLite regression exercised a live owned lease, an expired owned lease, a foreign owner and a different execution key. The live lease reached the synthetic provider-setup boundary once with the original attempt ID; the expired lease returned a timeout without provider setup. Both unrelated leases kept their exact rows. No provider call was made.
+
+The execution-boundary, API and conversation-recovery selection passed 84 tests in 45.20 seconds. Suppressing the replay branch reproduced the stuck fresh and expired leases. Removing just the execution-key match made a replay try to acquire a different lease and return HTTP 409. The exact disposable test directories were retired. The repair awaits the compatible cloud release.
+
 
 ## Portable answering preparation and refreshed allowance
 
