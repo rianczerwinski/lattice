@@ -88,6 +88,11 @@ def _octopus_ref(result: dict[str, Any]) -> str:
     return "octopus:result:" + sha256_bytes(canonical_bytes(result))
 
 
+def _octopus_issue_blocks_evaluation(issue: dict[str, Any]) -> bool:
+    # Older source responses omit this flag. An explicit value must be boolean false to clear it.
+    return issue.get("affectsEvaluationCompleteness", False) is not False
+
+
 class OctopusCorpusSearch:
     """One human-paced localhost request per declared query, without retries."""
 
@@ -484,7 +489,11 @@ class CumulativeWorkRegistry:
                     and evidence.get("top") == WORK_CORPUS_SEMANTIC_TOP
                 )
 
-            completeness_issues = [issue for issue in parsed.issues if issue.affectsCompleteness and not intentional_selection(issue)]
+            completeness_issues = [
+                issue for issue in parsed.issues
+                if _octopus_issue_blocks_evaluation(issue.model_extra)
+                or (issue.affectsCompleteness and not intentional_selection(issue))
+            ]
             response_complete = (
                 parsed.evaluation.complete and parsed.evaluation.pageComplete
                 and parsed.evaluation.selectionBounded
@@ -817,7 +826,9 @@ class CumulativeWorkRegistry:
                 raise LatticeConflict("reservation names stale cumulative-work coverage")
             if coverage["contract_version"] != "CumulativeWorkCoverage/3.0":
                 raise LatticeConflict("legacy coverage lacks declared query evaluation assurance; refresh coverage before reservation")
-            if not coverage["complete"]:
+            if not coverage["complete"] or any(
+                _octopus_issue_blocks_evaluation(issue) for issue in coverage["issues"]
+            ):
                 raise LatticeConflict("prior-work coverage is incomplete; inspect issues, refine over-capacity queries or refresh after failed retrieval legs recover")
             max_age = int(document["intent"]["corpus"]["max_coverage_age_seconds"])
             if int(time.time()) - int(coverage["collection_started_epoch"]) > max_age:

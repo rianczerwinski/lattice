@@ -640,6 +640,10 @@ The Lattice conversation search adapter now retains truncated responses as incom
 
 Both permanent cases used the actual stdlib HTTP reader over private synthetic wire data and reproduced the escaped exception before repair. The connected cumulative-work and material-corpus selection passed 102 cases in 159.95 seconds. Removing the handler in memory reached the escaped-framing assertion, and the exact baseline and mutation homes were retired. The fix is source-qualified. Cloud lifecycle qualification still requires the installed endpoint and declared corpus.
 
+Octopus publishes separate membership and evaluation flags on query issues. The conversation adapter now treats explicit evaluation blockers as incomplete coverage, including when Octopus's legacy membership flag is clear or semantic top selection is otherwise valid. Only a missing flag from an older response or an explicit boolean false clears this condition. Reservation also checks the issues already included in a retained coverage receipt. This preserves valid legacy receipts and already accepted work while refusing new reservations against contradicted coverage.
+
+Three synthetic HTTP replies previously appeared complete despite the evaluation issue, and a previously published complete receipt admitted a reservation with the same issue. All four focused checks reproduced the original errors. The connected cumulative-work and material-corpus suites passed 106 cases in 56.83 seconds after the repair. Removing only the reservation check in memory again let the historical receipt reserve, so its permanent test failed at the expected refusal. The intentional semantic top-selection cases still reserve, and raw search observations preserve the original issue flags. This is source assurance. The installed cloud corpus and admission path still require qualification.
+
 
 ### Custody directory order and native journal checkpoint order
 

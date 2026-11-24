@@ -684,7 +684,7 @@ def declared_octopus_payload(count=200):
     )
     payload["issues"] = [{
         "code": "QUERY_PARTIAL", "legPath": semantic["path"], "scope": {},
-        "affectsCompleteness": True, "reason": "semantic_top_truncated",
+        "affectsCompleteness": True, "affectsEvaluationCompleteness": False, "reason": "semantic_top_truncated",
         "evidence": {k: v for k, v in semantic.items() if k != "reason"}, "recovery": "retry or use verified assurance",
     }, {
         "code": "CAPTURE_COVERAGE_UNKNOWN", "legPath": "source", "scope": {"source": "chatgpt"},
@@ -801,6 +801,7 @@ def test_declared_octopus_http_topk_and_full_union_admitted(lattice_env, monkeyp
     "incomplete-evaluation", "unbounded", "incomplete-page", "missing-vectors", "missing-service",
     "lexical-cap", "dirty-projection", "generation-mismatch", "source-coverage", "unknown-issue",
     "missing-lexical", "missing-semantic", "incomplete-leg-without-issue", "forged-top-issue",
+    "evaluation-only-issue", "top-issue-incomplete-evaluation", "malformed-evaluation-issue",
     "delivery-mismatch", "matched-mismatch", "offset", "wrong-limit", "oversized-union",
 ])
 def test_declared_octopus_http_false_success_refused(lattice_env, monkeypatch, fault):
@@ -826,6 +827,15 @@ def test_declared_octopus_http_false_success_refused(lattice_env, monkeypatch, f
                 "dirty-projection": "PROJECTION_LAG", "generation-mismatch": "GENERATION_MISMATCH",
                 "source-coverage": "SOURCE_UNAVAILABLE", "unknown-issue": "FUTURE_FAILURE"}[fault]
         payload["issues"].append({"code": code, "affectsCompleteness": True, "reason": fault, "legPath": "source" if fault == "source-coverage" else "query.should[0]"})
+    elif fault in {"evaluation-only-issue", "malformed-evaluation-issue"}:
+        payload["issues"].append({
+            "code": "QUERY_PARTIAL",
+            "affectsCompleteness": False,
+            "affectsEvaluationCompleteness": True if fault == "evaluation-only-issue" else "false",
+            "reason": "required conversation evaluation is incomplete",
+        })
+    elif fault == "top-issue-incomplete-evaluation":
+        payload["issues"][0]["affectsEvaluationCompleteness"] = True
     elif fault == "missing-lexical":
         payload["coverage"]["legs"].pop(0)
     elif fault == "missing-semantic":
@@ -857,6 +867,26 @@ def test_declared_octopus_http_false_success_refused(lattice_env, monkeypatch, f
         registry.reserve(item["work_id"], reserve_request(item))
     assert len(calls) == 1  # No cross-request page union or retry.
     assert registry.get(item["work_id"])["lease"] is None
+
+
+def test_retained_octopus_evaluation_issue_blocks_reservation(lattice_env, monkeypatch):
+    from lattice.cumulative_work import OctopusCorpusSearch
+
+    payload = declared_octopus_payload()
+    payload["issues"][0]["affectsEvaluationCompleteness"] = True
+    calls = fake_octopus_http(monkeypatch, payload)
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, OctopusCorpusSearch("http://fixture.invalid"))
+    with monkeypatch.context() as previous:
+        # Reproduce the previous collector when creating an immutable receipt.
+        previous.setattr("lattice.cumulative_work._octopus_issue_blocks_evaluation", lambda issue: False)
+        item = registry.propose(proposal("retained-evaluation-issue"))
+    assert item["coverage"]["complete"] is True
+    assert retained_octopus_exchange(store, item)["response"] == payload
+    with pytest.raises(LatticeConflict, match="coverage is incomplete"):
+        registry.reserve(item["work_id"], reserve_request(item))
+    assert registry.get(item["work_id"])["lease"] is None
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("cap", [50, 200, 274])
