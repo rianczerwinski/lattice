@@ -1,14 +1,19 @@
 """An opt-in read boundary must not silently reinterpret existing routes."""
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 import tomllib
 
 import pytest
+from fastapi.testclient import TestClient
 
 from lattice.contracts import DraftCreate, ProviderRoute, execution_policy
 from lattice.execution import adapters
 from lattice.execution.providers import codex
+from lattice.security import ensure_cli_token
+from lattice.server import create_app
 
 
 def route(**changes):
@@ -63,6 +68,57 @@ def test_unqualified_provider_or_transport_refuses(changes):
 def test_legacy_profile_pin_cannot_authorize_the_confined_variant():
     with pytest.raises(ValueError, match='profile identity disagrees'):
         route(provider_profile_id=route(execution_profile='workspace-agent').provider_profile_id)
+
+
+@pytest.mark.regression
+def test_confined_profile_preflight_is_exact_and_does_not_admit_work(lattice_env, tmp_path):
+    workspace = tmp_path.resolve()
+    selected = route(workspace=str(workspace))
+    legacy = route(workspace=str(workspace), execution_profile='workspace-agent')
+    database = lattice_env['config'].database.as_uri() + '?mode=ro'
+    project_id = lattice_env['project']['project_id']
+    token = ensure_cli_token(lattice_env['config'].operator_token)
+    headers = {'authorization': f'Bearer {token}', 'origin': 'http://testserver'}
+    path = '/api/v1/invocation-batches/preview'
+    tables = ('events', 'context_blocks', 'drafts', 'invocations', 'invocation_batches', 'attempts')
+
+    def counts():
+        with closing(sqlite3.connect(database, uri=True)) as conn:
+            return [conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in tables]
+
+    def preview(client, execution_route):
+        return client.post(path, headers=headers, json={
+            'batch_id': 'batch_0123456789abcdef0123456789abcdef',
+            'specifications': [{
+                'spec_id': 'confined',
+                'assembly': {
+                    'project_id': project_id,
+                    'actor_binding': {'kind': 'direct'},
+                    'prompt': 'Synthetic confined route preflight.',
+                },
+                'route': execution_route,
+            }],
+        })
+
+    request_route = selected.model_dump(mode='json')
+    with TestClient(create_app(lattice_env['config'])) as client:
+        before = counts()
+        positive = preview(client, request_route)
+        wrong_pin = preview(client, {**request_route, 'provider_profile_id': legacy.provider_profile_id})
+        wrong_network = preview(client, {**request_route, 'network_policy': 'provider_managed'})
+        assert counts() == before
+
+    assert positive.status_code == 200, positive.text
+    preflight = positive.json()['members'][0]['preflight']
+    assert preflight['execution'] == request_route
+    expected_policy = execution_policy(request_route)
+    capabilities = preflight['capabilities']
+    assert {key: capabilities[key] for key in expected_policy} == expected_policy
+    assert {'filesystem-root-denied', 'attempt-private-scratch', 'sandbox-network-disabled'} <= set(capabilities['enforcement'])
+    assert wrong_pin.status_code == 422
+    assert 'profile identity disagrees' in wrong_pin.text
+    assert wrong_network.status_code == 409
+    assert 'network disabled' in wrong_network.text
 
 
 def test_confined_route_seals_through_normal_project_boundary(lattice_env, tmp_path):

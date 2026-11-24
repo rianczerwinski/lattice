@@ -72,6 +72,13 @@ Single-operation callers may use the unchanged `ExecutionSubmission/1.0` contrac
 
 The ordinary `LatticeClient` methods mirror these operations. Operator credentials belong in the trusted connector/runtime configuration outside model-readable workspace content, never browser messages, model prompts or source files. G should submit project-owned work and retained artifact references through existing execution/run contracts; no new worker ledger or adapter implementation slice has been transferred to G by this handoff.
 
+### Confined route preview
+
+After the compatible cloud service is available, use its authenticated `POST /api/v1/invocation-batches/preview` for a synthetic direct-actor request in the dedicated qualification project. Independently bind the serving process and runtime manifest. The preview must return the exact confined execution route and provider profile, the canonical workspace, shell-only tools, never approval, disabled networking and the declared private scratch and filesystem rules. The same request carrying the legacy profile pin must refuse with HTTP 422. Enabling provider-managed networking must refuse with HTTP 409. Before and after the previews, compare native row counts for events, context blocks, drafts, invocations, batches and attempts. Expect no admission or provider process.
+
+The local authenticated API regression passed through the real preview endpoint and verified those row counts with a separate read-only SQLite query. All 39 confined-route and invocation-batch tests passed. Removing the network check in memory let the prohibited request reach HTTP 200 and failed the permanent HTTP 409 assertion. The initial fixture failure used an incorrect SQLite context interface. The fixture now reads SQLite directly. The two disposable failed test trees were removed after retaining the results. This establishes the source preview contract. Actual service identity, tool effects and replacement-operator recovery still require the installed test.
+
+
 ## Activation and retained evidence
 
 A's source handoff is Lattice commit `d398f75` or a compatible committed descendant; the documentation and source-binding follow-through are `622bfc8` and `54074a0`. These are source revisions, not an installed qualified runtime ID. There is no new installed-runtime receipt to advertise before A's supervised entry-point qualification. The exercised native executable is official Codex0.169.0, with its launcher/native digests retained in the frozen journey plan.
