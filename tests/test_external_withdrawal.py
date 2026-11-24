@@ -8,9 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from lattice import Lattice, LatticeStore
+from lattice import Lattice, LatticeConfig, LatticeStore, run_budget, store as store_runtime
 from lattice.canonical import canonical_bytes, sha256_json
-from lattice.contracts import ExecutionSubmissionV1
+from lattice.contracts import ExecutionSubmissionV1, ProviderRoute
 from lattice.store import LatticeConflict
 
 
@@ -275,26 +275,47 @@ def _verifier():
     return module
 
 
-def test_independent_verifier_counts_withdrawal_but_rejects_plain_reservation(lattice_env):
+@pytest.fixture
+def schema17_runtime(monkeypatch):
+    # The consolidation verifier consumes the historical schema. Remove only the
+    # later budget DDL, and keep the original grammar fingerprint as the oracle.
+    ddl = store_runtime.DDL.replace(run_budget.DDL, "")
+    assert hashlib.sha256(ddl.encode()).hexdigest() == "a3dcbe8585539911e928747b1977d14f96789a99948b8155bc9ac15232b3d5da"
+    tables = tuple(name for name in store_runtime.CHANGE_TABLES if name not in run_budget.TABLES)
+    monkeypatch.setattr(store_runtime, "DDL", ddl)
+    monkeypatch.setattr(store_runtime, "SCHEMA_VERSION", 17)
+    monkeypatch.setattr(store_runtime, "CHANGE_TABLES", tables)
+    monkeypatch.setattr(LatticeStore._verify_current_views_against_change_ledger.__func__, "__defaults__", (tables,))
+
+
+@pytest.fixture
+def historical_env(tmp_path, schema17_runtime):
+    config = LatticeConfig(data_root=tmp_path / "withdrawal-schema17", axisvi_root=None)
+    store = LatticeStore(config)
+    route = ProviderRoute(provider="openai", harness="codex", model="gpt-5.6-sol")
+    return {"config": config, "store": store, "lattice": Lattice(store), "route": route}
+
+
+def test_independent_verifier_counts_withdrawal_but_rejects_plain_reservation(historical_env):
     verifier = _verifier()
-    value = submission(lattice_env)
-    reserve(lattice_env, value)
+    value = submission(historical_env)
+    reserve(historical_env, value)
     with pytest.raises(verifier.ConsolidationVerificationError, match="not bound"):
-        verifier.verify_database(lattice_env["config"].data_root)
-    withdraw(lattice_env["store"], value)
-    checked = verifier.verify_database(lattice_env["config"].data_root)
+        verifier.verify_database(historical_env["config"].data_root)
+    withdraw(historical_env["store"], value)
+    checked = verifier.verify_database(historical_env["config"].data_root)
     assert checked["withdrawn_external_operations"] == 1
     assert checked["executed_external_operations"] == 0
     assert checked["invocations"] == 0
 
 
 @pytest.mark.parametrize("mutation", ["receipt", "fence", "no-fence", "late-seal", "invocation-evidence", "batch-evidence", "order"])
-def test_independent_verifier_rejects_rebound_lifecycle_lies(lattice_env, mutation):
+def test_independent_verifier_rejects_rebound_lifecycle_lies(historical_env, mutation):
     verifier = _verifier()
-    value = submission(lattice_env)
-    reserve(lattice_env, value)
-    receipt = withdraw(lattice_env["store"], value)["receipt"]
-    store = lattice_env["store"]
+    value = submission(historical_env)
+    reserve(historical_env, value)
+    receipt = withdraw(historical_env["store"], value)["receipt"]
+    store = historical_env["store"]
     with store.transaction() as conn:
         for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='events'").fetchall():
             conn.execute('DROP TRIGGER "' + name + '"')
@@ -314,21 +335,21 @@ def test_independent_verifier_rejects_rebound_lifecycle_lies(lattice_env, mutati
         else:
             conn.execute("UPDATE events SET seq=seq+10000 WHERE event_type='execution-submission.reserved'")
     with pytest.raises(verifier.ConsolidationVerificationError, match="withdrawn operation"):
-        verifier.verify_database(lattice_env["config"].data_root)
+        verifier.verify_database(historical_env["config"].data_root)
 
 
-def test_v16_migration_preserves_rows_history_constraints_and_old_runtime_barrier(tmp_path, monkeypatch):
+def test_v16_migration_preserves_rows_history_constraints_and_old_runtime_barrier(tmp_path, monkeypatch, schema17_runtime):
     from pathlib import Path
     import re
     import lattice.store as module
-    from lattice.config import LatticeConfig
-    from lattice.contracts import ProviderRoute, AttemptState
+    from lattice.contracts import AttemptState
     from lattice.snapshot import pre_migration_snapshot_if_needed
     config = LatticeConfig(data_root=tmp_path / "old-schema", axisvi_root=None)
-    actual_migration = module.LatticeStore._migrate_external_withdrawal
     with monkeypatch.context() as legacy:
         legacy.setattr(module, "SCHEMA_VERSION", 16)
-        legacy.setattr(module, "DDL", module.DDL.replace("'terminal','withdrawn'", "'terminal'"))
+        ddl16 = module.DDL.replace("'terminal','withdrawn'", "'terminal'")
+        assert hashlib.sha256(ddl16.encode()).hexdigest() == "85dd525a95eb42bd355e3adae39dbd856d952982b4723ac9a25c412b200484a0"
+        legacy.setattr(module, "DDL", ddl16)
         legacy.setattr(module.LatticeStore, "_migrate_external_withdrawal", lambda self, conn: None)
         old = LatticeStore(config)
         env = {"store": old, "lattice": Lattice(old), "route": ProviderRoute(provider="openai", harness="codex", model="gpt-5.6-sol")}
@@ -480,14 +501,14 @@ def test_client_and_cli_use_distinct_authenticated_control_contract(monkeypatch,
     assert calls == [("POST", "/api/v1/external-operations/withdraw", value.model_dump(mode="json"))] * 2
 
 
-def test_independent_verifier_refuses_hidden_batch_rows_with_valid_event_hashes(lattice_env, monkeypatch):
+def test_independent_verifier_refuses_hidden_batch_rows_with_valid_event_hashes(historical_env, monkeypatch):
     verifier = _verifier()
-    value = submission(lattice_env)
-    store = lattice_env["store"]
+    value = submission(historical_env)
+    store = historical_env["store"]
     # Construct a real historically unbound batch, then plant a false producer
     # absence decision. Hide subject-level clues so the base-row oracle matters.
     monkeypatch.setattr(store, "_bind_external_in_transaction", lambda *args, **kwargs: None)
-    lattice_env["lattice"].seal_execution_submission(value)
+    historical_env["lattice"].seal_execution_submission(value)
     monkeypatch.setattr(store, "_require_unadmitted", lambda *args: None)
     withdraw(store, value)
     with store.transaction() as conn:
@@ -496,4 +517,4 @@ def test_independent_verifier_refuses_hidden_batch_rows_with_valid_event_hashes(
         conn.execute("UPDATE events SET subject_id='planted-hidden-subject' WHERE event_type IN ('draft.created','invocation.sealed','invocation-batch.sealed')")
         assert all(hashlib.sha256(row["payload_json"].encode()).hexdigest() == row["payload_sha256"] for row in conn.execute("SELECT * FROM events"))
     with pytest.raises(verifier.ConsolidationVerificationError, match="admitted batch or execution evidence"):
-        verifier.verify_database(lattice_env["config"].data_root)
+        verifier.verify_database(historical_env["config"].data_root)

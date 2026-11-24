@@ -305,6 +305,10 @@ On startup, a sealed external operation with no attempt now validates its exact 
 
 Four startup and HTTP cases passed with the real service lifecycle and SQLite, covering both saved prelaunch states and the 191/192-character boundary plus a maximum-length incoming key. A synthetic provider-setup witness observed one attempt with the original invocation identity and exact dispatch state; replay returned the same terminal result. Reverting just the startup selection reproduced the batch-key error for all three recovered cases. Removing the long-key mapping reproduced the validation error for the public request. The broader selection passed 152 tests and failed ten independent withdrawal checks. Those same ten failed with the predecessor dispatcher, API and store methods restored in memory because the current fixture opens schema 18 while the checks require schema 17. The frozen verifier and schema contracts were preserved. The exact disposable test directories were retired. No model call or deployment was made.
 
+The ten withdrawal cases now construct the historical database versions they are meant to verify. The schema-17 fixture removes the later budget DDL and tracked tables and checks the retained grammar fingerprint. The real schema-16-to-17 migration proof checks both grammar fingerprints and still inspects rollback, exact history preservation, and the older-runtime refusal. Current-schema API, execution and budget migration tests retain their normal inputs. The historical verifier bytes still match their committed digest `0a8bcce3add4f901d521372481929e512950fe51c11004197b63e2a93feebcd3`.
+
+The complete connected selection passed 165 tests in 76.16 seconds, including the ten prior failures and the native budget migration module. A planted grammar change failed at the fixture fingerprint before the historical verifier ran. The exact disposable test directories were retired. This clears the historical withdrawal test issue for source qualification. The protected cloud installation and independent recovery proof are still separate open obligations.
+
 
 ## Portable answering preparation and refreshed allowance
 
