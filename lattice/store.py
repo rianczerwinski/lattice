@@ -4626,17 +4626,28 @@ class LatticeStore:
             attempt = self._row(conn.execute("SELECT a.*,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?", (attempt_id,)).fetchone(), attempt_id)
             if attempt["state"] != AttemptState.leased.value:
                 raise AttemptStartRefused("attempt is not leased")
+            expired = False
             if owner_boot_id is not None:
                 lease = conn.execute(
-                    """SELECT 1 FROM leases WHERE lease_id=? AND attempt_id=? AND owner_boot_id=?
-                       AND state='active' AND expires_at>?""",
-                    (attempt["lease_id"], attempt_id, owner_boot_id, time.time()),
+                    """SELECT expires_at FROM leases WHERE lease_id=? AND attempt_id=? AND owner_boot_id=?
+                       AND state='active'""",
+                    (attempt["lease_id"], attempt_id, owner_boot_id),
                 ).fetchone()
                 if attempt["owner_boot_id"] != owner_boot_id or lease is None:
-                    raise AttemptStartRefused("attempt has no live lease for this supervisor")
-            conn.execute("UPDATE attempts SET state='running',journal_path=?,heartbeat_at=? WHERE attempt_id=?", (journal_path, stamp(), attempt_id))
-            conn.execute("UPDATE invocations SET state='running' WHERE invocation_id=?", (attempt["invocation_id"],))
-            self._event(conn, project_id=attempt["project_id"], event_type="attempt.running", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id": attempt["invocation_id"], "journal_path": journal_path})
+                    raise AttemptStartRefused("attempt has no active lease for this supervisor")
+                expired = lease["expires_at"] <= time.time()
+            if expired:
+                self._finish_attempt_in_transaction(
+                    conn, attempt_id, state=AttemptState.failed, failure_kind="timeout",
+                    error_text="attempt lease expired before provider dispatch",
+                )
+            else:
+                conn.execute("UPDATE attempts SET state='running',journal_path=?,heartbeat_at=? WHERE attempt_id=?", (journal_path, stamp(), attempt_id))
+                conn.execute("UPDATE invocations SET state='running' WHERE invocation_id=?", (attempt["invocation_id"],))
+                self._event(conn, project_id=attempt["project_id"], event_type="attempt.running", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id": attempt["invocation_id"], "journal_path": journal_path})
+                return
+        # Refuse only after committing the owned attempt's terminal receipt.
+        raise AttemptStartRefused("attempt lease expired before provider dispatch")
 
     def heartbeat_attempt(self, attempt_id: str, expires_at: int) -> None:
         with self.transaction() as conn:

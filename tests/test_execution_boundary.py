@@ -176,7 +176,7 @@ async def test_replay_does_not_schedule_a_settled_attempt_from_a_stale_read(latt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lease", ["foreign", "expired", "already-running"])
+@pytest.mark.parametrize("lease", ["foreign", "already-running"])
 async def test_native_start_does_not_settle_an_attempt_it_could_not_claim(lattice_env, monkeypatch, lease):
     store = lattice_env["store"]
     operation = lattice_env["lattice"].seal_execution_submission(_submission(lattice_env))
@@ -184,7 +184,7 @@ async def test_native_start_does_not_settle_an_attempt_it_could_not_claim(lattic
     attempt = store.create_attempt(
         operation["invocation_id"], "fixture-native-start",
         "other-live-boot" if lease == "foreign" else supervisor.boot_id,
-        1 if lease == "expired" else 9_999_999_999,
+        9_999_999_999,
     )
     attempt_id = attempt["attempt_id"]
     if lease == "already-running":
@@ -201,6 +201,43 @@ async def test_native_start_does_not_settle_an_attempt_it_could_not_claim(lattic
     after = store.get_attempt(attempt_id)
     assert after == before
     assert crossed_provider_boundary == []
+
+
+@pytest.mark.asyncio
+async def test_owned_expired_lease_finishes_without_starting_or_waiting_for_restart(lattice_env, monkeypatch):
+    store = lattice_env["store"]
+    supervisor = ExecutionSupervisor(store)
+    request = _submission(lattice_env, operation="expired-before-start")
+    operation = lattice_env["lattice"].seal_execution_submission(request)
+    store.mark_external_submission_dispatched(request.external_project_key, request.operation_key)
+    attempt = store.create_attempt(operation["invocation_id"], "fixture-expired", supervisor.boot_id, 1)
+    attempt_id = attempt["attempt_id"]
+
+    def unexpected_provider_setup(_route):
+        pytest.fail("expired native lease reached provider setup")
+
+    monkeypatch.setattr(supervisor, "_adapter", unexpected_provider_setup)
+    await supervisor._run(attempt_id, threading.Event())
+    await supervisor._run(attempt_id, threading.Event())
+
+    result = store.external_execution_result(request.external_project_key, request.operation_key)
+    assert result["state"] == "terminal"
+    assert result["invocation"]["state"] == "failed"
+    assert result["attempt"]["attempt_id"] == attempt_id
+    assert result["attempt"]["state"] == "failed"
+    assert result["attempt"]["failure_kind"] == "timeout"
+    assert result["attempt"]["journal_path"] is None
+    assert len(result["invocation"]["attempts"]) == 1
+    with store._connect() as conn:
+        lease = conn.execute("SELECT state FROM leases WHERE attempt_id=?", (attempt_id,)).fetchone()
+        events = [
+            row[0] for row in conn.execute(
+                "SELECT event_type FROM events WHERE subject_id=? ORDER BY seq", (attempt_id,),
+            )
+        ]
+    assert lease[0] == "released"
+    assert events.count("attempt.failed") == 1
+    assert "attempt.running" not in events
 
 
 @pytest.mark.regression
