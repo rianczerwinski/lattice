@@ -14,7 +14,7 @@ import time
 from pydantic import ValidationError
 
 from .canonical import canonical_bytes, sha256_bytes
-from .contracts import RunBudgetAccountV1, RunBudgetBindingV1, RunBudgetSettlementV1, RunBudgetLiabilitiesV1, RunBudgetLiabilityStateV1
+from .contracts import RunBudgetAccountV1, RunBudgetBindingV1, RunBudgetLiabilitiesV1, RunBudgetLiabilityStateV1, RunBudgetQuoteV1, RunBudgetSettlementV1
 
 TABLES = ("run_budget_accounts", "run_budget_bindings", "run_budget_reservations")
 DDL = """
@@ -88,14 +88,23 @@ def _binding(conn, run_id):
     return row, value
 
 
-def _states(raw):
-    values = json.loads(raw)
+def _states(row):
+    values = json.loads(row["liabilities_json"])
     if not isinstance(values, dict) or set(values) != set(RunBudgetLiabilitiesV1.model_fields):
         raise BudgetRefused("stored liability component coverage changed")
     try:
-        return {key: RunBudgetLiabilityStateV1.model_validate(value) for key, value in values.items()}
+        states = {key: RunBudgetLiabilityStateV1.model_validate(value) for key, value in values.items()}
     except ValidationError as error:
         raise BudgetRefused("stored liability state is malformed") from error
+    try:
+        quote = RunBudgetQuoteV1.model_validate_json(row["quote_json"])
+    except ValidationError as error:
+        raise BudgetRefused("stored reservation quote is malformed") from error
+    # The attempt's quote remains authoritative for its maxima after renewal
+    # or expiration. Settlement may change the charge, never those maxima.
+    if {key: state.maximum_units for key, state in states.items()} != quote.liabilities.model_dump():
+        raise BudgetRefused("stored liability maxima disagree with the reserved quote")
+    return states
 
 
 def _wire_totals(values):
@@ -107,11 +116,11 @@ def _wire_totals(values):
 def _exposure(conn, *, account_key=None, run_id=None) -> dict[str, int]:
     # Python integer addition avoids SQLite SUM overflow when actual bills
     # exceed a reservation/cap. Record overruns rather than losing their facts.
-    query = "SELECT liabilities_json FROM run_budget_reservations WHERE "
+    query = "SELECT quote_json, liabilities_json FROM run_budget_reservations WHERE "
     query += "account_key=?" if account_key is not None else "run_id=?"
     charged = pending = unresolved = 0
     for row in conn.execute(query, (account_key if account_key is not None else run_id,)):
-        for item in _states(row[0]).values():
+        for item in _states(row).values():
             if item.settlement_sha256 is None:
                 pending += item.maximum_units
                 unresolved += 1
@@ -221,7 +230,7 @@ def settle_component(conn, attempt_id: str, value: RunBudgetSettlementV1):
         raise BudgetRefused("billing settlement requires a terminal native attempt; a stop request is insufficient")
     if value.observed_at_unix > int(time.time()):
         raise BudgetRefused("billing settlement observation is in the future")
-    parts = _states(row["liabilities_json"])
+    parts = _states(row)
     part = parts[value.component]
     if part.settlement_sha256 != value.expected_previous_sha256:
         raise BudgetRefused("billing settlement predecessor changed")
@@ -247,10 +256,11 @@ def run_status(conn, run_id: str):
         return {"run_id": run_id, "binding": None, "proof_limit": "unbound host-local run; no paid-route qualification"}
     totals = _exposure(conn, run_id=run_id)
     attempts = [dict(r) for r in conn.execute(
-        "SELECT b.attempt_id,a.state AS process_state,b.account_key,b.binding_sha256,b.liabilities_json "
+        "SELECT b.attempt_id,a.state AS process_state,b.account_key,b.binding_sha256,b.quote_json,b.liabilities_json "
         "FROM run_budget_reservations b JOIN run_attempts a USING(attempt_id) WHERE b.run_id=? ORDER BY a.attempt_number", (run_id,))]
     for attempt in attempts:
-        attempt["liabilities"] = {key: item.model_dump(mode="json") for key, item in _states(attempt.pop("liabilities_json")).items()}
+        attempt["liabilities"] = {key: item.model_dump(mode="json") for key, item in _states(attempt).items()}
+        del attempt["quote_json"], attempt["liabilities_json"]
     return {"run_id": run_id, "binding": value.model_dump(mode="json"), "request_sha256": row["request_sha256"],
             **_wire_totals(totals), "remaining_units": str(value.job_limit_units - totals["exposure_units"]), "attempts": attempts,
             "quote_freshness": "future" if int(time.time()) < value.quote.observed_at_unix else (

@@ -168,10 +168,18 @@ def test_quote_renewal_keeps_prior_reservation_and_stale_predecessors_fail(latti
     assert s.get_run(rid)["attempts"]==[]
     renewed=binding(previous=initial,observed_at_unix=NOW+19,valid_until_unix=NOW+30)
     result=s.bind_run_budget(rid,renewed)
-    s.start_run_attempt(rid,_start("budget-stale-start"))
+    attempt=s.start_run_attempt(rid,_start("budget-stale-start"))
     report=s.get_run_budget(rid)
     assert report["attempts"][0]["binding_sha256"]==result["request_sha256"]
     assert report["exposure_units"]=="70"
+    stop(s, attempt)
+    monkeypatch.setattr(run_budget, "time", SimpleNamespace(time=lambda: NOW+40))
+    cheaper = binding(compute=10, previous=result["request_sha256"],
+                      observed_at_unix=NOW+39, valid_until_unix=NOW+50)
+    s.bind_run_budget(rid, cheaper)
+    report = s.get_run_budget(rid)
+    assert report["exposure_units"] == "70"
+    assert report["attempts"][0]["liabilities"]["compute"]["maximum_units"] == "40"
 
 
 @pytest.mark.contract
@@ -239,6 +247,37 @@ def test_stored_budget_request_corruption_is_failure_not_empty_allowance(lattice
         conn.execute("UPDATE run_budget_accounts SET request_json=? WHERE account_key='shared'", ('{}',))
     with pytest.raises(LatticeConflict,match="identity changed"):
         s.get_run_budget_account("shared")
+
+
+@pytest.mark.oracle
+@pytest.mark.parametrize("operation", ["account", "run", "start"])
+def test_reservation_quote_disagreement_cannot_understate_exposure(lattice_env, operation):
+    store = lattice_env["store"]
+    incumbent = run(lattice_env, "incumbent")
+    candidate = run(lattice_env, "candidate")
+    attempt = store.start_run_attempt(incumbent, _start("budget-incumbent"))
+    assert store.get_run_budget_account("shared")["exposure_units"] == "70"
+
+    # Both JSON documents still validate. Only the liability projection lost
+    # the 40-unit compute hold, enough to allow another 70-unit reservation.
+    with store.transaction() as conn:
+        changed = conn.execute(
+            "UPDATE run_budget_reservations "
+            "SET liabilities_json=json_set(liabilities_json, '$.compute.maximum_units', '0') "
+            "WHERE attempt_id=?",
+            (attempt["attempt_id"],),
+        )
+        assert changed.rowcount == 1
+
+    with pytest.raises(LatticeConflict, match="liability maxima disagree with the reserved quote"):
+        if operation == "account":
+            store.get_run_budget_account("shared")
+        elif operation == "run":
+            store.get_run_budget(incumbent)
+        else:
+            store.start_run_attempt(candidate, _start("budget-candidate"))
+    assert store.get_run(candidate)["attempts"] == []
+    assert store.get_run(candidate)["state"] == "admitted"
 
 
 @pytest.mark.contract
