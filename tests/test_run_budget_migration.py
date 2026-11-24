@@ -9,12 +9,16 @@ from dataclasses import replace
 import hashlib
 import shutil
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from lattice import LatticeConfig, LatticeStore, run_budget, snapshot, store as runtime
 from lattice.contracts import ProjectCreate
+from lattice.store import LatticeNotFound
 from ops.verify_snapshot_v5 import verify_snapshot_v5
+from test_durable_runs import _start
+from test_run_budget import INVOICE_RAW, INVOICE_SHA, NOW, QUOTE_RAW, QUOTE_SHA, run, settlement, stop
 
 DDL17_SHA256="a3dcbe8585539911e928747b1977d14f96789a99948b8155bc9ac15232b3d5da"
 
@@ -44,7 +48,7 @@ def sealed17(tmp_path,monkeypatch):
 
 
 @pytest.mark.oracle
-def test_native17_to18_preserves_sealed_source_rows_and_independent_restore(sealed17,tmp_path):
+def test_native17_to18_preserves_sealed_source_rows_and_independent_restore(sealed17,tmp_path,monkeypatch):
     config,project,sealed=sealed17
     before=rows(sealed/"lattice.sqlite3")
     destination=tmp_path/"migration"
@@ -62,12 +66,44 @@ def test_native17_to18_preserves_sealed_source_rows_and_independent_restore(seal
         else:
             assert after[table][:len(values)]==values,table
     assert set(run_budget.TABLES).issubset(after)
+
+    # Both captures are valid schema 18. Only the later one includes the
+    # accepted budget write, so schema and backup validity alone are insufficient.
+    stale = snapshot.create_online_snapshot(target.data_root, reason="schema18-before-accepted-budget")
+    monkeypatch.setattr(run_budget, "time", SimpleNamespace(time=lambda: NOW))
+    run_id = run({"store": migrated, "project": project}, key="post-migration")
+    attempt = migrated.start_run_attempt(run_id, _start("post-migration-budget"))
+    attempt_id = attempt["attempt_id"]
+    stop(migrated, attempt)
+    bill = settlement(key="post-migration-bill")
+    accepted = migrated.settle_run_budget(attempt_id, bill)
+
     current=snapshot.create_online_snapshot(target.data_root,reason="schema18-post-migration")
-    assert verify_snapshot_v5(current)["schema_version"]==18
+    for capture in (stale, current):
+        result = verify_snapshot_v5(capture)
+        assert result["schema_version"] == 18 and result["capture_verified"]
+    stale_root = tmp_path / "stale-restore"
+    snapshot.restore_snapshot(stale, stale_root)
+    stale_store = LatticeStore(replace(config, data_root=stale_root))
+    assert stale_store.get_project(project["project_id"])["purpose"] == "must survive migration"
+    with pytest.raises(LatticeNotFound):
+        stale_store.get_run_budget(run_id)
+
     restored=tmp_path/"independent-restored"
     snapshot.restore_snapshot(current,restored)
     recovered=LatticeStore(replace(config,data_root=restored))
     assert recovered.get_project(project["project_id"])["purpose"]=="must survive migration"
+    budget = recovered.get_run_budget(run_id)
+    assert budget["exposure_units"] == "60"
+    assert budget["attempts"][0]["attempt_id"] == attempt_id
+    assert budget["attempts"][0]["liabilities"]["storage"]["settlement_sha256"] is None
+    assert recovered.blobs.get(QUOTE_SHA) == QUOTE_RAW
+    assert recovered.blobs.get(INVOICE_SHA) == INVOICE_RAW
+    assert recovered.settle_run_budget(attempt_id, bill) == accepted
+    assert recovered.get_run_budget_account("shared")["exposure_units"] == "60"
+    recovered_rows = rows(recovered.config.database)
+    for table, values in before.items():
+        assert recovered_rows[table][:len(values)] == values, table
     assert rows(sealed/"lattice.sqlite3")==before
     assert verify_snapshot_v5(sealed)["schema_version"]==17
 
