@@ -301,6 +301,10 @@ An exact authenticated execution submission can resume its existing unscheduled 
 
 The execution-boundary, API and conversation-recovery selection passed 84 tests in 45.20 seconds. Suppressing the replay branch reproduced the stuck fresh and expired leases. Removing just the execution-key match made a replay try to acquire a different lease and return HTTP 409. The exact disposable test directories were retired. The repair awaits the compatible cloud release.
 
+On startup, a sealed external operation with no attempt now validates its exact saved request and invocation binding before marking dispatch. It uses the same execution key as the ordinary POST. Previously the batch scan substituted a generic batch key, and a crash before the dispatch marker could leave the operation reporting sealed while its attempt ran. Existing short external keys retain their original spelling. Valid external keys whose prefixed spelling exceeds the internal 200-character limit use a separate SHA-256 key prefix, while the original caller key and request bytes remain available in the native record.
+
+Four startup and HTTP cases passed with the real service lifecycle and SQLite, covering both saved prelaunch states and the 191/192-character boundary plus a maximum-length incoming key. A synthetic provider-setup witness observed one attempt with the original invocation identity and exact dispatch state; replay returned the same terminal result. Reverting just the startup selection reproduced the batch-key error for all three recovered cases. Removing the long-key mapping reproduced the validation error for the public request. The broader selection passed 152 tests and failed ten independent withdrawal checks. Those same ten failed with the predecessor dispatcher, API and store methods restored in memory because the current fixture opens schema 18 while the checks require schema 17. The frozen verifier and schema contracts were preserved. The exact disposable test directories were retired. No model call or deployment was made.
+
 
 ## Portable answering preparation and refreshed allowance
 

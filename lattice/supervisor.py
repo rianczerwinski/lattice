@@ -181,17 +181,31 @@ class ExecutionSupervisor:
         self._set_startup_recovery_state('batch', 'running')
         try:
             from .historical_restore import is_historical
-            pages = self.store._startup_pages('invocation_batch_members', "SELECT m.rowid AS _cursor,b.batch_id,b.project_id,m.spec_id,m.invocation_id FROM invocation_batches b JOIN invocation_batch_members m USING(batch_id) JOIN invocations i USING(invocation_id) WHERE i.state='sealed' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.invocation_id=m.invocation_id)", cursor_column='m.rowid')
+            pages = self.store._startup_pages(
+                'invocation_batch_members',
+                "SELECT m.rowid AS _cursor,b.batch_id,b.project_id,m.spec_id,m.invocation_id,"
+                "o.external_project_key,o.operation_key FROM invocation_batch_members m "
+                "JOIN invocation_batches b USING(batch_id) JOIN invocations i USING(invocation_id) "
+                "LEFT JOIN external_operations o ON o.invocation_id=m.invocation_id "
+                "WHERE i.state='sealed' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.invocation_id=m.invocation_id)",
+                cursor_column='m.rowid',
+            )
             dispatched = 0
             complete = True
             async for member in self._startup_items(pages):
                 if await asyncio.to_thread(is_historical, self.store, 'invocations', member['invocation_id']):
                     continue
                 try:
-                    attempt = await self.execute(
-                        member["invocation_id"],
-                        ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}"),
-                    )
+                    if member["external_project_key"] is None:
+                        request = ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}")
+                    else:
+                        operation = await asyncio.to_thread(
+                            self.store.mark_external_submission_dispatched,
+                            member["external_project_key"], member["operation_key"],
+                            expected_invocation_id=member["invocation_id"],
+                        )
+                        request = ExecuteRequest.for_external_submission(operation["idempotency_key"])
+                    attempt = await self.execute(member["invocation_id"], request)
                     if not attempt or attempt.get('state') != 'deferred':
                         dispatched += 1
                 except MaintenanceDeferred:

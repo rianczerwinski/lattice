@@ -1077,8 +1077,20 @@ class EpisodeMemberCreate(StrictModel):
     object_id: str = Field(min_length=1)
 
 
+_EXECUTE_KEY_LIMIT = 200
+
+
 class ExecuteRequest(StrictModel):
-    idempotency_key: str = Field(min_length=8, max_length=200)
+    idempotency_key: str = Field(min_length=8, max_length=_EXECUTE_KEY_LIMIT)
+
+    @classmethod
+    def for_external_submission(cls, idempotency_key: str) -> ExecuteRequest:
+        key = f"external:{idempotency_key}"
+        if len(key) > _EXECUTE_KEY_LIMIT:
+            # Keep existing keys verbatim. The separate digest namespace
+            # avoids collisions with a literal external key of that spelling.
+            key = f"external-sha256:{sha256_bytes(idempotency_key.encode('utf-8'))}"
+        return cls(idempotency_key=key)
 
 
 class TagRequest(StrictModel):

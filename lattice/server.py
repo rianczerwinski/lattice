@@ -779,7 +779,7 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
         operation = lattice.seal_execution_submission(value)
         invocation = store.get_invocation(operation["invocation_id"])
         attempts = invocation["attempts"]
-        execution_key = f"external:{value.idempotency_key}"
+        execution = ExecuteRequest.for_external_submission(value.idempotency_key)
         dispatch = invocation["state"] == "sealed" and not attempts
         if dispatch:
             store.mark_external_submission_dispatched(value.external_project_key, value.operation_key)
@@ -788,11 +788,11 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
             attempt = attempts[-1]
             dispatch = (
                 attempt["state"] == "leased"
-                and attempt["idempotency_key"] == execution_key
+                and attempt["idempotency_key"] == execution.idempotency_key
                 and attempt["owner_boot_id"] == supervisor.boot_id
             )
         if dispatch:
-            await supervisor.execute(invocation["invocation_id"], ExecuteRequest(idempotency_key=execution_key))
+            await supervisor.execute(invocation["invocation_id"], execution)
         return external_result(value.external_project_key, value.operation_key)
 
     @app.post("/api/v1/external-operations/withdraw")

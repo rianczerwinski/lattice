@@ -3138,13 +3138,15 @@ class LatticeStore:
                 self._bind_external_in_transaction(conn, invocation_id=invocation[0], **external_binding)
         return self.get_invocation_batch(batch_id)
 
-    def mark_external_submission_dispatched(self, external_project_key: str, operation_key: str) -> dict[str, Any]:
+    def mark_external_submission_dispatched(
+        self, external_project_key: str, operation_key: str, *, expected_invocation_id: str | None = None,
+    ) -> dict[str, Any]:
         with self.transaction() as conn:
-            row = self._row(conn.execute(
-                """SELECT o.*,p.project_id FROM external_operations o JOIN external_projects p USING(external_project_key)
-                   WHERE o.external_project_key=? AND o.operation_key=?""",
-                (external_project_key, operation_key),
-            ).fetchone(), f"{external_project_key}:{operation_key}")
+            row = self._external_row(conn, external_project_key, operation_key)
+            if expected_invocation_id is not None:
+                if row["invocation_id"] != expected_invocation_id:
+                    raise LatticeConflict("external dispatch does not match its sealed invocation")
+                self._bind_external_in_transaction(conn, external_project_key, operation_key, expected_invocation_id)
             if row["state"] == "sealed":
                 conn.execute("UPDATE external_operations SET state='dispatched',updated_at=? WHERE external_project_key=? AND operation_key=?", (stamp(), external_project_key, operation_key))
             elif row["state"] not in {"dispatched", "terminal"}:

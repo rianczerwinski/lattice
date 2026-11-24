@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from hashlib import sha256
 import sqlite3
 import threading
 
@@ -194,6 +195,69 @@ def test_public_execution_replay_schedules_only_its_unscheduled_owned_lease(latt
             assert final.json()["state"] == "leased"
             assert store.get_attempt(attempt_id) == attempt
             assert starts == []
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize(("entry", "key_length"), [
+    ("sealed-before-restart", 191),
+    ("dispatched-before-restart", 191),
+    ("dispatched-before-restart", 192),
+    ("fresh-post", 300),
+])
+def test_external_launch_uses_same_identity_after_restart(lattice_env, monkeypatch, entry, key_length):
+    config = lattice_env["config"]
+    idempotency_key = "x" * (key_length - 1) + "y"
+    request = _submission(lattice_env, operation="restart-dispatch").model_copy(update={"idempotency_key": idempotency_key})
+    body = request.model_dump(mode="json")
+    lookup = {"external_project_key": request.external_project_key, "operation_key": request.operation_key}
+    store = lattice_env["store"]
+    if entry != "fresh-post":
+        original = lattice_env["lattice"].seal_execution_submission(request)
+        if entry == "dispatched-before-restart":
+            store.mark_external_submission_dispatched(**lookup)
+        assert store.external_execution_result(**lookup)["attempt"] is None
+
+    app = create_app(config)
+    supervisor = app.state.supervisor
+    setup_states = []
+
+    def observe_at_provider_setup(_route):
+        result = store.external_execution_result(**lookup)
+        setup_states.append((result["state"], result["attempt"]["idempotency_key"]))
+        raise SubscriptionRouteUnavailable("synthetic provider setup")
+
+    monkeypatch.setattr(supervisor, "_adapter", observe_at_provider_setup)
+
+    async def await_dispatch():
+        for task in list(supervisor._tasks.values()):
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+
+    headers = {"authorization": f"Bearer {ensure_cli_token(config.operator_token)}", "origin": "http://testserver"}
+    with TestClient(app) as client:
+        if entry == "fresh-post":
+            reply = client.post("/api/v1/executions", json=body, headers=headers)
+            assert reply.status_code == 202, reply.text
+        client.portal.call(await_dispatch)
+        lookup_reply = client.get("/api/v1/executions", params=lookup, headers=headers)
+        assert lookup_reply.status_code == 200, lookup_reply.text
+        replay = client.post("/api/v1/executions", json=body, headers=headers)
+        assert replay.status_code == 202, replay.text
+
+    if key_length <= 191:
+        execution_key = "external:" + idempotency_key
+    else:
+        execution_key = "external-sha256:" + sha256(idempotency_key.encode("utf-8")).hexdigest()
+    assert setup_states == [("dispatched", execution_key)]
+    assert lookup_reply.json() == replay.json()
+    assert replay.json()["state"] == "failed"
+    result = store.external_execution_result(**lookup)
+    assert result["request"] == body
+    assert result["state"] == "terminal"
+    assert len(result["invocation"]["attempts"]) == 1
+    assert result["attempt"]["idempotency_key"] == execution_key
+    if entry != "fresh-post":
+        assert result["invocation_id"] == original["invocation_id"]
+        assert result["request_sha256"] == original["request_sha256"]
 
 
 @pytest.mark.asyncio
