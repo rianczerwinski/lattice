@@ -321,6 +321,8 @@ The existing routes CLI accepts `lattice routes --local-codex-allowance` for the
 
 The final connected selection passed 134 tests in 39.64 seconds. Nine focused tests exercise the real Lattice CLI and bounded subprocess over a synthetic app-server, including the exact request order, usage unavailable despite credits, absent ordinary-usage evidence, scrubbed output, mismatched response, an account change and late process failure. Removing only the ChatGPT-account guard made the fake API-key process receive a quota-read request and failed the permanent no-dispatch assertion. The temporary schema and test trees were retired. This qualifies the command in source. The old cloud release still uses the earlier operator read, whose actual result and private trace are retained above.
 
+The OVH Codex executable still reported 0.169.0 and advertised the stdio and configuration options used by the command. C checked the saved post-reset trace against SHA-256 `fa358f412b622116e3c6e900dfd9b649c5a20ceaf938ffd3003d93c4f1e35dc9`, then replayed only its non-identifying allowance fields through the ordinary CLI and bounded subprocess. The CLI reproduced the original 20261124T000104Z+00 observation: ordinary usage allowed, 0% used in the 10,080-minute Codex window, reset epoch `1796083088`, no secondary window and credits unavailable. The replay sent exactly initialization, account identity read and quota read to a local fixture. It did not refresh the observation or invoke a provider. The exact temporary replay directory was retired. A live installed run of the new command remains pending.
+
 
 ## Grouped restore portability assurance
 
