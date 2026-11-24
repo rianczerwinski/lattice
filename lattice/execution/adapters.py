@@ -66,12 +66,14 @@ class SubscriptionRouteUnavailable(RuntimeError):
 class SubscriptionInvocationFailed(RuntimeError):
     """A subscription CLI invocation ended without a valid structured response."""
 
-    def __init__(self, kind: str, message: str, *, journal: Path | None = None) -> None:
+    def __init__(self, kind: str, message: str, *, journal: Path | None = None,
+                 diagnostic_code: str | None = None) -> None:
         if kind not in FAILURE_KINDS:
             raise ValueError(f"unsupported provider failure kind: {kind}")
         super().__init__(message)
         self.kind = kind
         self.journal = journal
+        self.diagnostic_code = diagnostic_code
 
 
 @dataclass(frozen=True)
@@ -1038,6 +1040,40 @@ def _subscription_usage_limit(text: str) -> bool:
     return 'usage_limit_reached' in text or 'usage limit reached' in text
 
 
+def _claude_included_usage_rejected(stdout: str) -> bool:
+    """Only a current included-window refusal can refine Claude's generic 429."""
+    if '"rate_limit_event"' not in stdout:
+        return False
+    terminal = _provider_terminal_result(stdout)
+    if terminal is None or terminal.get("is_error") is not True:
+        return False
+    status = terminal.get("api_error_status")
+    if type(status) is not int or status != 429:
+        return False
+    session = terminal.get("session_id")
+    if not isinstance(session, str) or not session:
+        return False
+
+    latest = None
+    try:
+        for line in stdout.split("\n"):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if record.get("type") == "result":
+                break
+            if record.get("type") == "rate_limit_event" and record.get("session_id") == session:
+                latest = record.get("rate_limit_info")
+    except (ValueError, RecursionError):
+        return False
+    # Native overage state describes a separate billing path.
+    return (
+        isinstance(latest, dict)
+        and latest.get("status") == "rejected"
+        and latest.get("rateLimitType") in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+    )
+
+
 def provider_failure_diagnostic_code(stdout: str, stderr: str) -> str | None:
     """Expose only a bounded provider cause, never untrusted provider prose."""
 
@@ -1048,7 +1084,7 @@ def provider_failure_diagnostic_code(stdout: str, stderr: str) -> str | None:
         return 'model_capacity'
     if "monthly spend limit" in text:
         return "monthly_spend_limit"
-    if _subscription_usage_limit(text):
+    if _subscription_usage_limit(text) or _claude_included_usage_rejected(stdout):
         return 'subscription_usage_limit'
     if "enotfound" in text or "eai_again" in text:
         return "dns_resolution_failed"
@@ -1091,7 +1127,11 @@ def classify_provider_failure(returncode: int, stdout: str, stderr: str) -> str:
         )
     ):
         return "authentication"
-    if _subscription_usage_limit(text) or any(marker in text for marker in ("usage balance exhausted", "payment required", "insufficient balance", "insufficient credits", "monthly spend limit")):
+    if (
+        _subscription_usage_limit(text)
+        or _claude_included_usage_rejected(stdout)
+        or any(marker in text for marker in ("usage balance exhausted", "payment required", "insufficient balance", "insufficient credits", "monthly spend limit"))
+    ):
         return "subscription_exhausted"
     if "structured_output_retry_exhausted" in text or "failed to provide valid structured output after" in text:
         return "malformed_output"
@@ -1301,8 +1341,14 @@ def parse_claude_sdk_response(stdout: str, schema: dict[str, Any], *, required_t
         if any(message.get("type") != "system" or message.get("subtype") != "session_state_changed" for message in trailing):
             raise ValueError("native conversation continued after its result")
         if terminal.get("is_error") is not False or terminal.get("subtype") != "success":
-            kind = classify_provider_failure(0, json.dumps(terminal.get("errors", [])), str(terminal.get("result", "")))
-            raise SubscriptionInvocationFailed(kind, "Claude native result was not successful")
+            kind = classify_provider_failure(0, stdout, "")
+            diagnostic = provider_failure_diagnostic_code(stdout, "") if kind in {
+                "outage", "subscription_exhausted", "rate_limit", "context_limit",
+            } else None
+            message = "Claude native result was not successful"
+            if diagnostic:
+                message += f" ({diagnostic})"
+            raise SubscriptionInvocationFailed(kind, message, diagnostic_code=diagnostic)
         if terminal.get("terminal_reason") not in {None, "completed"} or terminal.get("origin") not in (None, {"kind": "human"}):
             raise ValueError("native result was interrupted or belonged to an injected turn")
         _check_claude_research_permissions(terminal, required_tools)
@@ -1597,6 +1643,7 @@ def invoke_subscription(
                 f"{adapter.provider_code} CLI exited {result.returncode}"
                 + (f" ({diagnostic})" if diagnostic else ""),
                 journal=journal.root,
+                diagnostic_code=diagnostic,
             )
         try:
             if streaming_input is not None:
@@ -1645,7 +1692,10 @@ def invoke_subscription(
         except (SubscriptionInvocationFailed, antigravity.AntigravityBoundaryError, grok.GrokBoundaryError, muse.MuseBoundaryError) as error:
             if not isinstance(error, SubscriptionInvocationFailed):
                 error = SubscriptionInvocationFailed(getattr(error, 'kind', 'malformed_output'), str(error))
-            finish_run_journal(journal, "failed", failure_kind=error.kind)
+            finish_run_journal(
+                journal, "failed", failure_kind=error.kind,
+                **({"diagnostic_code": error.diagnostic_code} if error.diagnostic_code else {}),
+            )
             error.journal = journal.root
             raise error
         finish_run_journal(journal, "success")

@@ -1271,6 +1271,88 @@ def test_claude_unlabeled_http_429_remains_a_rate_limit() -> None:
     assert classify_provider_failure(1, json.dumps(terminal), "") == "rate_limit"
 
 
+@pytest.mark.parametrize(("evidence", "expected"), [
+    ("matching", "subscription_exhausted"),
+    ("other-session", "rate_limit"),
+    ("recovered", "rate_limit"),
+    ("overage", "rate_limit"),
+    ("malformed", "rate_limit"),
+    ("after-terminal", "rate_limit"),
+    ("different-failure", "outage"),
+    ("malformed-terminal", "outage"),
+])
+def test_claude_included_window_refusal_must_bind_the_failed_session(evidence, expected):
+    event = {
+        "type": "rate_limit_event",
+        "session_id": "current-claude-session",
+        "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "seven_day",
+            "resetsAt": 1796083088, "overageStatus": "allowed",
+        },
+    }
+    terminal = {
+        "type": "result", "is_error": True, "session_id": "current-claude-session",
+        "terminal_reason": "api_error", "api_error_status": 429, "result": "Request failed",
+    }
+    records = [event, terminal]
+    if evidence == "other-session":
+        event["session_id"] = "unrelated-claude-session"
+    elif evidence == "recovered":
+        records.insert(1, {**event, "rate_limit_info": {"status": "allowed", "rateLimitType": "seven_day"}})
+    elif evidence == "overage":
+        event["rate_limit_info"]["rateLimitType"] = "overage"
+    elif evidence == "malformed":
+        event["rate_limit_info"]["rateLimitType"] = ["seven_day"]
+    elif evidence == "after-terminal":
+        records.reverse()
+    elif evidence == "different-failure":
+        terminal.update(api_error_status=503, result="Can't reach the API server")
+    elif evidence == "malformed-terminal":
+        terminal["api_error_status"] = 429.0
+    stream = "\n".join(json.dumps(record) for record in records)
+    assert classify_provider_failure(1, stream, "") == expected
+    diagnostic = "subscription_usage_limit" if expected == "subscription_exhausted" else None
+    assert adapters.provider_failure_diagnostic_code(stream, "") == diagnostic
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_claude_included_window_failure_is_retained_with_either_process_exit(tmp_path, returncode):
+    adapter = next(item for item in DEFAULT_ADAPTERS if item.provider_code == "anthropic")
+    session = "private-claude-session"
+    native = "\n".join(json.dumps(record) for record in [
+        {"type": "rate_limit_event", "session_id": session,
+         "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"}},
+        {"type": "result", "subtype": "error_during_execution", "is_error": True,
+         "session_id": session, "terminal_reason": "api_error",
+         "api_error_status": 429, "result": "Request failed"},
+    ])
+
+    def fake_run(_command, **kwargs):
+        kwargs["stdout_journal"].write_text(native, encoding="utf-8")
+        return SimpleNamespace(returncode=returncode, stdout=native, stderr="")
+
+    with patch("lattice.execution.adapters._binary_sha256", return_value="f" * 64), patch(
+        "lattice.execution.adapters.shutil.which", return_value="/fixture/claude"
+    ), patch("lattice.execution.adapters._cli_version", return_value="Claude Code fixture"), patch(
+        "lattice.execution.adapters.run_bounded", side_effect=fake_run
+    ):
+        with pytest.raises(SubscriptionInvocationFailed) as raised:
+            invoke_subscription(
+                adapter, prompt="bounded task", schema={"type": "object"},
+                runs_dir=tmp_path / "runs", subject="included-window-failure",
+            )
+
+    failure = raised.value
+    assert failure.kind == "subscription_exhausted"
+    assert failure.diagnostic_code == "subscription_usage_limit"
+    assert "subscription_usage_limit" in str(failure) and session not in str(failure)
+    terminal = json.loads((failure.journal / "terminal.json").read_text(encoding="utf-8"))
+    assert terminal["failure_kind"] == "subscription_exhausted"
+    assert terminal["diagnostic_code"] == "subscription_usage_limit"
+    assert session not in json.dumps(terminal)
+    assert (failure.journal / "stdout.log").read_text(encoding="utf-8") == native
+
+
 @pytest.mark.regression
 def test_claude_spend_limit_has_bounded_diagnostic_in_failure_and_journal(tmp_path: Path) -> None:
     adapter = next(item for item in DEFAULT_ADAPTERS if item.provider_code == "anthropic")
