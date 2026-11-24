@@ -280,6 +280,42 @@ def test_reservation_quote_disagreement_cannot_understate_exposure(lattice_env, 
     assert store.get_run(candidate)["state"] == "admitted"
 
 
+@pytest.mark.oracle
+@pytest.mark.parametrize("billing_history", ["no_receipt", "corrected_receipt"])
+@pytest.mark.parametrize("operation", ["account", "start"])
+def test_budget_cannot_release_a_hold_from_an_unconfirmed_charge(lattice_env, billing_history, operation):
+    store = lattice_env["store"]
+    incumbent = run(lattice_env, "billed")
+    candidate = run(lattice_env, "next")
+    attempt = store.start_run_attempt(incumbent, _start("budget-billed"))
+    stop(store, attempt)
+    attempt_id = attempt["attempt_id"]
+
+    erroneous_receipt = "1" * 64
+    if billing_history == "corrected_receipt":
+        original = store.settle_run_budget(attempt_id, settlement(charged=0))
+        erroneous_receipt = original["settlement_sha256"]
+        correction = settlement(charged=40, previous=erroneous_receipt, key="actual-correction")
+        store.settle_run_budget(attempt_id, correction)
+    assert store.get_run_budget_account("shared")["exposure_units"] == "70"
+
+    with store.transaction() as conn:
+        changed = conn.execute(
+            "UPDATE run_budget_reservations SET liabilities_json=json_set(liabilities_json, "
+            "'$.compute.charged_units', '0', '$.compute.settlement_sha256', ?) WHERE attempt_id=?",
+            (erroneous_receipt, attempt_id),
+        )
+        assert changed.rowcount == 1
+
+    with pytest.raises(LatticeConflict, match="liability charges disagree with accepted settlement history"):
+        if operation == "account":
+            store.get_run_budget_account("shared")
+        else:
+            store.start_run_attempt(candidate, _start("budget-next"))
+    assert store.get_run(candidate)["attempts"] == []
+    assert store.get_run(candidate)["state"] == "admitted"
+
+
 @pytest.mark.contract
 def test_operator_api_budget_paths_keep_auth_and_native_records(lattice_env):
     from fastapi.testclient import TestClient
