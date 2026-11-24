@@ -680,6 +680,10 @@ class LatticeConflict(RuntimeError):
     pass
 
 
+class AttemptStartRefused(LatticeConflict):
+    """The caller did not acquire the transition from leased to running."""
+
+
 class LatticeNotFound(KeyError):
     pass
 
@@ -4615,11 +4619,21 @@ class LatticeStore:
             self._event(conn, project_id=invocation["project_id"], event_type="attempt.leased", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id": invocation_id, "lease_id": lease_id, "attempt_number": number})
             return dict(conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone())
 
-    def mark_attempt_running(self, attempt_id: str, journal_path: str | None = None) -> None:
+    def mark_attempt_running(
+        self, attempt_id: str, journal_path: str | None = None, *, owner_boot_id: str | None = None,
+    ) -> None:
         with self.transaction() as conn:
             attempt = self._row(conn.execute("SELECT a.*,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?", (attempt_id,)).fetchone(), attempt_id)
             if attempt["state"] != AttemptState.leased.value:
-                raise LatticeConflict("attempt is not leased")
+                raise AttemptStartRefused("attempt is not leased")
+            if owner_boot_id is not None:
+                lease = conn.execute(
+                    """SELECT 1 FROM leases WHERE lease_id=? AND attempt_id=? AND owner_boot_id=?
+                       AND state='active' AND expires_at>?""",
+                    (attempt["lease_id"], attempt_id, owner_boot_id, time.time()),
+                ).fetchone()
+                if attempt["owner_boot_id"] != owner_boot_id or lease is None:
+                    raise AttemptStartRefused("attempt has no live lease for this supervisor")
             conn.execute("UPDATE attempts SET state='running',journal_path=?,heartbeat_at=? WHERE attempt_id=?", (journal_path, stamp(), attempt_id))
             conn.execute("UPDATE invocations SET state='running' WHERE invocation_id=?", (attempt["invocation_id"],))
             self._event(conn, project_id=attempt["project_id"], event_type="attempt.running", subject_type="attempt", subject_id=attempt_id, payload={"invocation_id": attempt["invocation_id"], "journal_path": journal_path})

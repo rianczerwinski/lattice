@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 import sqlite3
+import threading
 
 import pytest
 
 from lattice.canonical import sha256_json
-from lattice.contracts import AttemptState, ExecutionSubmissionV1, HistoricalExecutionImportV1, OutputContractV2, ProviderRoute
+from lattice.contracts import AttemptState, ExecuteRequest, ExecutionSubmissionV1, HistoricalExecutionImportV1, OutputContractV2, ProviderRoute
 from lattice.store import LatticeConflict
 from lattice.execution import SubscriptionRouteUnavailable
 from lattice.execution import adapters as adapter_module
@@ -121,6 +123,84 @@ def test_external_execution_result_reads_one_snapshot_during_settlement(lattice_
     assert after["attempt"]["runtime_receipt"]["observed"]["model"] == "gpt-5.6-sol"
     assert len(after["artifacts"]) == 1
     assert after["artifacts"][0]["artifact_id"] == after["invocation"]["artifacts"][0]["artifact_id"]
+
+
+@pytest.mark.asyncio
+async def test_external_replay_does_not_schedule_another_boots_attempt(lattice_env, monkeypatch):
+    store = lattice_env["store"]
+    operation = lattice_env["lattice"].seal_execution_submission(_submission(lattice_env))
+    key = "fixture-foreign-replay"
+    attempt = store.create_attempt(operation["invocation_id"], key, "other-live-boot", 9_999_999_999)
+    supervisor = ExecutionSupervisor(store)
+    started = []
+
+    async def record_dispatch(attempt_id, _cancel):
+        started.append(attempt_id)
+
+    monkeypatch.setattr(supervisor, "_run", record_dispatch)
+    monkeypatch.setattr(supervisor, "_complete_task", lambda _attempt_id: None)
+    replay = await supervisor.execute(operation["invocation_id"], ExecuteRequest(idempotency_key=key))
+    await asyncio.gather(*supervisor._tasks.values())
+    assert replay["attempt_id"] == attempt["attempt_id"]
+    assert replay["owner_boot_id"] == "other-live-boot"
+    assert replay["state"] == "leased"
+    assert started == []
+
+
+@pytest.mark.asyncio
+async def test_replay_does_not_schedule_a_settled_attempt_from_a_stale_read(lattice_env, monkeypatch):
+    store = lattice_env["store"]
+    supervisor = ExecutionSupervisor(store)
+    operation = lattice_env["lattice"].seal_execution_submission(_submission(lattice_env))
+    key = "fixture-stale-replay"
+    attempt = store.create_attempt(operation["invocation_id"], key, supervisor.boot_id, 9_999_999_999)
+    previous_cursor = store.latest_event_seq
+    started = []
+
+    def settle_then_read_cursor():
+        store.finish_attempt(attempt["attempt_id"], state=AttemptState.failed, failure_kind="timeout")
+        return previous_cursor()
+
+    async def record_dispatch(attempt_id, _cancel):
+        started.append(attempt_id)
+
+    monkeypatch.setattr(store, "latest_event_seq", settle_then_read_cursor)
+    monkeypatch.setattr(supervisor, "_run", record_dispatch)
+    monkeypatch.setattr(supervisor, "_complete_task", lambda _attempt_id: None)
+    replay = await supervisor.execute(operation["invocation_id"], ExecuteRequest(idempotency_key=key))
+    await asyncio.gather(*supervisor._tasks.values())
+    assert replay["attempt_id"] == attempt["attempt_id"]
+    assert replay["state"] == "failed"
+    assert replay["failure_kind"] == "timeout"
+    assert started == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lease", ["foreign", "expired", "already-running"])
+async def test_native_start_does_not_settle_an_attempt_it_could_not_claim(lattice_env, monkeypatch, lease):
+    store = lattice_env["store"]
+    operation = lattice_env["lattice"].seal_execution_submission(_submission(lattice_env))
+    supervisor = ExecutionSupervisor(store)
+    attempt = store.create_attempt(
+        operation["invocation_id"], "fixture-native-start",
+        "other-live-boot" if lease == "foreign" else supervisor.boot_id,
+        1 if lease == "expired" else 9_999_999_999,
+    )
+    attempt_id = attempt["attempt_id"]
+    if lease == "already-running":
+        store.mark_attempt_running(attempt_id)
+    before = store.get_attempt(attempt_id)
+    crossed_provider_boundary = []
+
+    def reject_provider_setup(_route):
+        crossed_provider_boundary.append(attempt_id)
+        raise SubscriptionRouteUnavailable("fixture must not start provider setup")
+
+    monkeypatch.setattr(supervisor, "_adapter", reject_provider_setup)
+    await supervisor._run(attempt_id, threading.Event())
+    after = store.get_attempt(attempt_id)
+    assert after == before
+    assert crossed_provider_boundary == []
 
 
 @pytest.mark.regression

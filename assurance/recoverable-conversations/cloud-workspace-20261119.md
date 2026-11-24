@@ -291,6 +291,10 @@ The external execution reader now uses one SQLite read transaction for the saved
 
 The connected execution-boundary, API, client and execution-kernel cases passed 166 tests in 124.77 seconds. Removing the read transaction in memory again returned the mixed state and failed the same assertion. The owned disposable test homes were retired. The source repair remains pending installation.
 
+The execution supervisor now rereads the attempt after collecting its event cursor and schedules only a leased attempt it owns. The native leased-to-running transaction checks the same boot identity and a live lease. A task that fails this transition leaves the existing attempt untouched. A replay previously scheduled another boot's attempt, and a losing start on an already-running attempt could mark it failed. Tests also reproduced provider setup from an expired lease and stale scheduling after settlement. No provider call was made in these controls.
+
+The connected execution, API, conversation recovery and batch selection passed 205 tests in 80.44 seconds. Bypassing the scheduling ownership and freshness checks, and bypassing the atomic lease check, reproduced the expected dispatch and state errors. Existing operation keys, lease schema and accepted terminal records are preserved. Exact disposable test homes were retired. This source repair awaits the compatible cloud release.
+
 
 ## Portable answering preparation and refreshed allowance
 

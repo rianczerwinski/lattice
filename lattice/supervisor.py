@@ -24,7 +24,7 @@ from .execution import (
 from .canonical import canonical_bytes
 from .contracts import AttemptState, ExecuteRequest, OutputContractV2, execution_policy
 from .manifest_reader import verify_and_reconstruct
-from .store import LatticeConflict, LatticeStore
+from .store import AttemptStartRefused, LatticeConflict, LatticeStore
 from .observations import ObservationStore
 from . import native_approvals
 from .execution.native_approval import NativeApprovalCallback
@@ -598,14 +598,18 @@ class ExecutionSupervisor:
         # Capture the replay cursor before scheduling provider work so the cockpit
         # cannot miss a chunk emitted between the HTTP response and EventSource.
         event_cursor = await asyncio.to_thread(self.store.latest_event_seq)
-        if attempt["state"] == AttemptState.leased.value and attempt["attempt_id"] not in self._tasks:
+        result = self.store.get_attempt(attempt["attempt_id"])
+        if (
+            result["state"] == AttemptState.leased.value
+            and result["owner_boot_id"] == self.boot_id
+            and result["attempt_id"] not in self._tasks
+        ):
             cancel = threading.Event()
             self._cancellations[attempt["attempt_id"]] = cancel
             task = self.store.publication_owners.start('provider-task:' + attempt['attempt_id'],
                 lambda: asyncio.create_task(self._run(attempt["attempt_id"], cancel), name=f"lattice-{attempt['attempt_id']}"))
             self._tasks[attempt["attempt_id"]] = task
             task.add_done_callback(lambda _task, attempt_id=attempt["attempt_id"]: self._complete_task(attempt_id))
-        result = self.store.get_attempt(attempt["attempt_id"])
         result["event_cursor"] = event_cursor
         return result
 
@@ -679,7 +683,11 @@ class ExecutionSupervisor:
 
 
         try:
-            self.store.mark_attempt_running(attempt_id)
+            self.store.mark_attempt_running(attempt_id, owner_boot_id=self.boot_id)
+        except AttemptStartRefused:
+            # A replay that never acquired this transition cannot settle it.
+            return
+        try:
             if invocation["manifest"].get("contract_version") not in {"LatticeContextManifest/2.0", "LatticeContextManifest/3.0", "LatticeContextManifest/4.0", "LatticeContextManifest/5.0", "LatticeContextManifest/6.0", "LatticeContextManifest/7.0", "LatticeContextManifest/8.0", "LatticeContextManifest/9.0", "LatticeContextManifest/10.0", "LatticeContextManifest/11.0", "LoomContextManifest/2.0", "LoomContextManifest/3.0"} or invocation["manifest"].get("response_contract") != invocation["response_schema"]:
                 raise LatticeConflict("invocation response contract is not execution-bound by an executable context manifest")
             prompt = verify_and_reconstruct(self.store, invocation["manifest"]).decode("utf-8")
