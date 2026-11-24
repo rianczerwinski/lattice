@@ -184,7 +184,7 @@ class ExecutionSupervisor:
             pages = self.store._startup_pages(
                 'invocation_batch_members',
                 "SELECT m.rowid AS _cursor,b.batch_id,b.project_id,m.spec_id,m.invocation_id,"
-                "o.external_project_key,o.operation_key FROM invocation_batch_members m "
+                "b.idempotency_key AS batch_key,o.external_project_key,o.operation_key FROM invocation_batch_members m "
                 "JOIN invocation_batches b USING(batch_id) JOIN invocations i USING(invocation_id) "
                 "LEFT JOIN external_operations o ON o.invocation_id=m.invocation_id "
                 "WHERE i.state='sealed' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.invocation_id=m.invocation_id)",
@@ -196,13 +196,23 @@ class ExecutionSupervisor:
                 if await asyncio.to_thread(is_historical, self.store, 'invocations', member['invocation_id']):
                     continue
                 try:
-                    if member["external_project_key"] is None:
+                    external_project_key = member["external_project_key"]
+                    operation_key = member["operation_key"]
+                    if external_project_key is None and member["batch_key"].startswith("external:"):
+                        recovered = await asyncio.to_thread(
+                            self.store.recover_unbound_external_batch,
+                            project_id=member["project_id"], batch_id=member["batch_id"],
+                            batch_key=member["batch_key"], invocation_id=member["invocation_id"],
+                        )
+                        if recovered is not None:
+                            external_project_key = recovered["external_project_key"]
+                            operation_key = recovered["operation_key"]
+                    if external_project_key is None:
                         request = ExecuteRequest(idempotency_key=f"batch:{member['batch_id']}:{member['spec_id']}")
                     else:
                         operation = await asyncio.to_thread(
                             self.store.mark_external_submission_dispatched,
-                            member["external_project_key"], member["operation_key"],
-                            expected_invocation_id=member["invocation_id"],
+                            external_project_key, operation_key, expected_invocation_id=member["invocation_id"],
                         )
                         request = ExecuteRequest.for_external_submission(operation["idempotency_key"])
                     attempt = await self.execute(member["invocation_id"], request)

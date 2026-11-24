@@ -151,6 +151,68 @@ def test_historical_hidden_batch_is_recovery_obligation(lattice_env, monkeypatch
     assert recovered["state"] == ("terminal" if admitted_attempt else "sealed")
 
 
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_restart_resolves_an_unbound_external_batch_before_dispatch(lattice_env, monkeypatch, withdrawn):
+    import asyncio
+
+    from fastapi.testclient import TestClient
+    from lattice.execution import SubscriptionRouteUnavailable
+    from lattice.security import ensure_cli_token
+    from lattice.server import create_app
+
+    store = lattice_env["store"]
+    value = submission(lattice_env, "historically-unbound")
+    keys = (value.external_project_key, value.operation_key)
+    request_digest, _, _, _, invocation_id = identity(value)
+    with monkeypatch.context() as plant:
+        plant.setattr(store, "_bind_external_in_transaction", lambda *args, **kwargs: None)
+        lattice_env["lattice"].seal_execution_submission(value)
+        if withdrawn:
+            plant.setattr(store, "_require_unadmitted", lambda *args: None)
+            withdraw(store, value)
+    before = store.get_external_submission(*keys)
+    assert before["invocation_id"] is None
+    assert store.get_invocation(invocation_id)["attempts"] == []
+
+    app = create_app(lattice_env["config"])
+    supervisor = app.state.supervisor
+    starts = []
+
+    def stop_at_provider_setup(_route):
+        result = store.external_execution_result(*keys)
+        attempt = result["attempt"]
+        starts.append((result["state"], attempt["idempotency_key"] if attempt else None))
+        raise SubscriptionRouteUnavailable("synthetic setup boundary")
+
+    async def wait_for_dispatch():
+        for task in list(supervisor._tasks.values()):
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+
+    monkeypatch.setattr(supervisor, "_adapter", stop_at_provider_setup)
+    with TestClient(app) as client:
+        client.portal.call(wait_for_dispatch)
+        actual = store.get_external_submission(*keys)
+        invocation = store.get_invocation(invocation_id)
+        if withdrawn:
+            assert starts == []
+            assert actual == before
+            assert invocation["attempts"] == []
+            assert any("withdrawn" in error["error"] for error in supervisor.startup_recovery_failures)
+        else:
+            assert starts == [("dispatched", "external:" + value.idempotency_key)]
+            assert actual["state"] == "terminal"
+            assert actual["invocation_id"] == invocation_id
+            assert actual["request_sha256"] == request_digest
+            attempt, = invocation["attempts"]
+            token = ensure_cli_token(lattice_env["config"].operator_token)
+            replay = client.post("/api/v1/executions", json=value.model_dump(mode="json"),
+                                 headers={"authorization": f"Bearer {token}"})
+            assert replay.status_code == 202, replay.text
+            assert replay.json()["attempt_id"] == attempt["attempt_id"]
+            assert len(starts) == 1
+            assert len(store.get_invocation(invocation_id)["attempts"]) == 1
+
+
 @pytest.mark.parametrize("entrypoint", ["admit_existing_invocation_batch", "insert_invocation_batch"])
 def test_external_batch_without_members_refuses_before_binding(lattice_env, monkeypatch, entrypoint):
     value = submission(lattice_env)

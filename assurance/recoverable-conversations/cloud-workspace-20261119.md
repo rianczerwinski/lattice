@@ -309,6 +309,10 @@ The ten withdrawal cases now construct the historical database versions they are
 
 The complete connected selection passed 165 tests in 76.16 seconds, including the ten prior failures and the native budget migration module. A planted grammar change failed at the fixture fingerprint before the historical verifier ran. The exact disposable test directories were retired. This clears the historical withdrawal test issue for source qualification. The protected cloud installation and independent recovery proof are still separate open obligations.
 
+Older external admissions could retain a batch and invocation while the operation row still lacked its invocation link. Startup now looks for the exact full batch identity among unbound reservations belonging to that project's native external identity. It then uses the existing binding transaction to validate the original request, invocation and withdrawal fence before dispatch. A valid split admission gets its original invocation and execution key. An inconsistent withdrawn admission records a startup refusal and creates no attempt. Already attempted invocations are outside this startup selection.
+
+Both synthetic native restart cases reproduced the bug before repair. The normal split admission reached the provider-setup boundary while the operation still reported reserved. The deliberately contradictory withdrawal also reached provider setup. After repair the normal case kept one exact attempt across authenticated HTTP replay and the contradictory case kept its original withdrawal with zero attempts. The connected selection passed 156 tests in 70.47 seconds. Suppressing only the old-binding lookup in memory reproduced both failures. No real provider ran, and the exact disposable test directories were retired. This repair is ready for the compatible source candidate.
+
 
 ## Portable answering preparation and refreshed allowance
 

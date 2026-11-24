@@ -3124,6 +3124,36 @@ class LatticeStore:
             self._bind_external_in_transaction(conn, external_project_key, operation_key, invocation_id)
         return self.get_external_submission(external_project_key, operation_key)
 
+    def recover_unbound_external_batch(
+        self, *, project_id: str, batch_id: str, batch_key: str, invocation_id: str,
+    ) -> dict[str, Any] | None:
+        """Recover an older split admission only from its exact saved reservation."""
+        identity = batch_key.removeprefix("external:")
+        if not batch_key.startswith("external:") or len(identity) != 64 or batch_id != f"batch_{identity[:32]}":
+            return None
+        with self._connect() as conn:
+            candidates = conn.execute(
+                """SELECT o.external_project_key,o.operation_key,o.request_sha256
+                   FROM external_projects p JOIN external_operations o USING(external_project_key)
+                   WHERE p.project_id=? AND o.invocation_id IS NULL""",
+                (project_id,),
+            )
+            matches = [
+                (row["external_project_key"], row["operation_key"])
+                for row in candidates
+                if self.external_submission_identity(
+                    row["external_project_key"], row["operation_key"], row["request_sha256"],
+                )["batch_idempotency_key"] == batch_key
+            ]
+        if len(matches) > 1:
+            raise LatticeConflict("external batch has conflicting saved reservations")
+        if not matches:
+            return None
+        external_project_key, operation_key = matches[0]
+        # Binding revalidates the entire invocation and the withdrawal fence
+        # under the writer transaction before any provider-visible action.
+        return self.bind_external_submission(external_project_key, operation_key, invocation_id)
+
     def admit_existing_invocation_batch(self, *, batch_id: str, idempotency_key: str, create_request_sha256: str, external_binding: dict | None = None) -> dict[str, Any]:
         with self.transaction() as conn:
             maintenance.gate(conn, execution=True)
