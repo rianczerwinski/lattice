@@ -3149,22 +3149,26 @@ class LatticeStore:
 
     def get_external_submission(self, external_project_key: str, operation_key: str) -> dict[str, Any]:
         with self._connect() as conn:
-            row = self._row(conn.execute(
-                """SELECT o.*,p.project_id FROM external_operations o JOIN external_projects p USING(external_project_key)
-                   WHERE o.external_project_key=? AND o.operation_key=?""",
-                (external_project_key, operation_key),
-            ).fetchone(), f"{external_project_key}:{operation_key}")
+            return self._get_external_submission(conn, external_project_key, operation_key)
+
+    def _get_external_submission(self, conn: sqlite3.Connection, external_project_key: str, operation_key: str) -> dict[str, Any]:
+        row = self._row(conn.execute(
+            """SELECT o.*,p.project_id FROM external_operations o JOIN external_projects p USING(external_project_key)
+               WHERE o.external_project_key=? AND o.operation_key=?""",
+            (external_project_key, operation_key),
+        ).fetchone(), f"{external_project_key}:{operation_key}")
         row["request"] = json.loads(row.pop("request_json"))
         return row
 
     def external_execution_result(self, external_project_key: str, operation_key: str) -> dict[str, Any]:
-        operation = self.get_external_submission(external_project_key, operation_key)
-        invocation_id = operation.get("invocation_id")
-        if invocation_id is None:
-            return {**operation, "invocation": None, "attempt": None, "artifacts": []}
-        invocation = self.get_invocation(invocation_id)
-        attempt = invocation["attempts"][-1] if invocation["attempts"] else None
         with self._connect() as conn:
+            conn.execute("BEGIN")
+            operation = self._get_external_submission(conn, external_project_key, operation_key)
+            invocation_id = operation.get("invocation_id")
+            if invocation_id is None:
+                return {**operation, "invocation": None, "attempt": None, "artifacts": []}
+            invocation = self._get_invocation(conn, invocation_id)
+            attempt = invocation["attempts"][-1] if invocation["attempts"] else None
             artifacts = [dict(row) for row in conn.execute(
                 """SELECT a.artifact_id,a.content_sha256,a.generated_json FROM artifacts a JOIN edges e
                    ON e.target_type='artifact' AND e.target_id=a.artifact_id
@@ -3686,9 +3690,12 @@ class LatticeStore:
 
     def get_block(self, block_id: str, *, include_content: bool = True) -> dict[str, Any]:
         with self._connect() as conn:
-            row = self._row(conn.execute(
-                """SELECT b.*,s.status,s.revision AS status_revision FROM context_blocks b
-                   JOIN block_status s USING(block_id) WHERE block_id=?""", (block_id,)).fetchone(), block_id)
+            return self._get_block(conn, block_id, include_content=include_content)
+
+    def _get_block(self, conn: sqlite3.Connection, block_id: str, *, include_content: bool = True) -> dict[str, Any]:
+        row = self._row(conn.execute(
+            """SELECT b.*,s.status,s.revision AS status_revision FROM context_blocks b
+               JOIN block_status s USING(block_id) WHERE block_id=?""", (block_id,)).fetchone(), block_id)
         if include_content:
             row["content"] = self.blobs.get(row["content_sha256"]).decode("utf-8")
         return row
@@ -4259,16 +4266,19 @@ class LatticeStore:
     def get_invocation(self, invocation_id: str) -> dict[str, Any]:
         with self._connect() as conn:
             conn.execute("BEGIN")
-            row = self._row(conn.execute("SELECT * FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone(), invocation_id)
-            row["attempts"] = [dict(item) for item in conn.execute("SELECT * FROM attempts WHERE invocation_id=? ORDER BY attempt_number", (invocation_id,))]
-            for attempt in row["attempts"]:
-                attempt["native_approvals"] = native_approvals.state(conn, attempt["attempt_id"])
-            row["edges"] = [dict(item) for item in conn.execute("SELECT * FROM edges WHERE source_id=? OR target_id=? ORDER BY created_at", (invocation_id, invocation_id))]
-            row["artifacts"] = [dict(item) for item in conn.execute(
-                """SELECT a.* FROM edges e JOIN artifacts a ON a.artifact_id=e.target_id
-                   WHERE e.relation='produced' AND e.source_type='invocation' AND e.source_id=? AND e.target_type='artifact'
-                   ORDER BY a.created_at,a.artifact_id""", (invocation_id,)
-            )]
+            return self._get_invocation(conn, invocation_id)
+
+    def _get_invocation(self, conn: sqlite3.Connection, invocation_id: str) -> dict[str, Any]:
+        row = self._row(conn.execute("SELECT * FROM invocations WHERE invocation_id=?", (invocation_id,)).fetchone(), invocation_id)
+        row["attempts"] = [dict(item) for item in conn.execute("SELECT * FROM attempts WHERE invocation_id=? ORDER BY attempt_number", (invocation_id,))]
+        for attempt in row["attempts"]:
+            attempt["native_approvals"] = native_approvals.state(conn, attempt["attempt_id"])
+        row["edges"] = [dict(item) for item in conn.execute("SELECT * FROM edges WHERE source_id=? OR target_id=? ORDER BY created_at", (invocation_id, invocation_id))]
+        row["artifacts"] = [dict(item) for item in conn.execute(
+            """SELECT a.* FROM edges e JOIN artifacts a ON a.artifact_id=e.target_id
+               WHERE e.relation='produced' AND e.source_type='invocation' AND e.source_id=? AND e.target_type='artifact'
+               ORDER BY a.created_at,a.artifact_id""", (invocation_id,)
+        )]
         row["manifest"] = json.loads(row.pop("manifest_json"))
         row["route"] = json.loads(row.pop("route_json"))
         row["response_schema"] = json.loads(row.pop("response_schema_json"))
@@ -4282,7 +4292,7 @@ class LatticeStore:
         for attempt in row["attempts"]:
             attempt["runtime_receipt"] = json.loads(attempt.pop("runtime_receipt_json")) if attempt.get("runtime_receipt_json") else None
         if row["output_block_id"]:
-            row["output_block"] = self.get_block(row["output_block_id"])
+            row["output_block"] = self._get_block(conn, row["output_block_id"])
         return row
 
     def finish_successful_attempt(self, attempt_id: str, *, response: str, artifacts: list[dict[str, str]], journal_path: str, runtime_receipt: dict[str, Any]) -> dict[str, Any]:

@@ -287,6 +287,10 @@ The installed 077f3563 execution result contract supplies the exact attempt's `t
 
 B owns the connector change. The handoff identifies the existing fixed-message `AttentionError` boundary for the two known terminal codes. Its regression must preserve the same saved operation and needs-attention state, with the generic message for unknown data. C will consume B's verified successor before counting end-to-end limit visibility.
 
+The external execution reader now uses one SQLite read transaction for the saved operation, invocation, attempts, output-block metadata and artifact identities. A real fixture committed a successful attempt precisely between the operation and invocation reads. The predecessor returned the old dispatched operation together with a succeeded invocation. The fixed read returns the coherent running state and no artifacts, and the next read returns the terminal operation with the exact output, attempt receipt and artifact. This preserves the existing execution result contract, with no schema change or repeat dispatch.
+
+The connected execution-boundary, API, client and execution-kernel cases passed 166 tests in 124.77 seconds. Removing the read transaction in memory again returned the mixed state and failed the same assertion. The owned disposable test homes were retired. The source repair remains pending installation.
+
 
 ## Portable answering preparation and refreshed allowance
 

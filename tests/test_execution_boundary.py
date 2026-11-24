@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import sqlite3
 
 import pytest
@@ -69,6 +70,57 @@ def test_external_operation_is_exactly_once_and_terminalizes_with_attempt(lattic
     changed = request.model_copy(update={"prompt": "different bytes"})
     with pytest.raises(LatticeConflict, match="different bytes"):
         lattice_env["lattice"].seal_execution_submission(changed)
+
+
+@pytest.mark.regression
+def test_external_execution_result_reads_one_snapshot_during_settlement(lattice_env, monkeypatch):
+    store = lattice_env["store"]
+    request = _submission(lattice_env, operation="settle-during-read")
+    operation = lattice_env["lattice"].seal_execution_submission(request)
+    store.mark_external_submission_dispatched(request.external_project_key, request.operation_key)
+    attempt = store.create_attempt(operation["invocation_id"], "fixture-snapshot-attempt", "fixture-boot", 9_999_999_999)
+    store.mark_attempt_running(attempt["attempt_id"])
+
+    connect = store._connect
+    finishing = False
+    settled = []
+
+    def settle_before_invocation_read(statement):
+        nonlocal finishing
+        if finishing or not statement.startswith("SELECT * FROM invocations WHERE invocation_id="):
+            return
+        finishing = True
+        settled.append(store.finish_successful_attempt(
+            attempt["attempt_id"],
+            response="settled output",
+            artifacts=[{"name": "result.txt", "media_type": "text/plain", "content": "one artifact"}],
+            journal_path="fixture:journal",
+            runtime_receipt={"observed": {"model": "gpt-5.6-sol"}},
+        ))
+
+    @contextmanager
+    def connect_with_writer(**options):
+        with connect(**options) as conn:
+            conn.set_trace_callback(settle_before_invocation_read)
+            yield conn
+
+    with monkeypatch.context() as context:
+        context.setattr(store, "_connect", connect_with_writer)
+        before = store.external_execution_result(request.external_project_key, request.operation_key)
+    assert len(settled) == 1
+    assert before["state"] == "dispatched"
+    assert before["invocation"]["state"] == "running"
+    assert before["attempt"]["state"] == "running"
+    assert before["artifacts"] == []
+
+    after = store.external_execution_result(request.external_project_key, request.operation_key)
+    assert after["state"] == "terminal"
+    assert after["invocation"]["state"] == "succeeded"
+    assert after["invocation"]["output_block"]["content"] == "settled output"
+    assert after["attempt"]["state"] == "succeeded"
+    assert after["attempt"]["runtime_receipt"]["observed"]["model"] == "gpt-5.6-sol"
+    assert len(after["artifacts"]) == 1
+    assert after["artifacts"][0]["artifact_id"] == after["invocation"]["artifacts"][0]["artifact_id"]
 
 
 @pytest.mark.regression
