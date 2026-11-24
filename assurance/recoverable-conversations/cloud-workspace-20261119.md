@@ -279,6 +279,10 @@ The next bounded answering qualification unit is B's dedicated synthetic owner-s
 
 The initial compatibility check found a concrete preparation incompatibility, distinct from Lattice: `scripts/runtime-check.ts` hardcoded the Mac operator-token path. B's committed portable entry below resolves that source requirement without copying a credential; native Linux preparation qualification remains a separate observed boundary. The source-binding list must retain the adapted entry and exact route observation. No actual cloud connector is qualified yet. The fresh ordinary-allowance observation below governs capacity. This contract finding clears an unrelated whole-runtime/backup-observer dependency for answering preparation while preserving real device/disclosure, capacity and live-recovery prerequisites.
 
+The installed 077f3563 execution result contract supplies the exact attempt's `typed_failure`. Both the current Room source `821d97d2a26ed8708b61fed751dd83789919748a` and staged source `ecf0de5f72f5cccc5d94dc2cbe96f005f3ce4179` discard that field at the connector's terminal branch. C checked the staged adapter, runner and error helper against their Git files and ran the real runner with a private synthetic SQLite journal. An initial successful HTTP response carrying terminal `subscription_exhausted` and a terminal `rate_limit` after polling both resulted in the same generic needs-attention message. Each kept one exact saved operation, and neither attempted publication or another submission. An unknown fixture diagnostic stayed private. The synthetic fixture made no network or provider request and was retired.
+
+B owns the connector change. The handoff identifies the existing fixed-message `AttentionError` boundary for the two known terminal codes. Its regression must preserve the same saved operation and needs-attention state, with the generic message for unknown data. C will consume B's verified successor before counting end-to-end limit visibility.
+
 
 ## Portable answering preparation and refreshed allowance
 
