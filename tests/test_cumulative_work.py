@@ -869,6 +869,37 @@ def test_declared_octopus_http_false_success_refused(lattice_env, monkeypatch, f
     assert registry.get(item["work_id"])["lease"] is None
 
 
+@pytest.mark.parametrize("repeat_within_response", [False, True])
+def test_octopus_conversation_identity_is_unique_per_response(lattice_env, monkeypatch, repeat_within_response):
+    from lattice.cumulative_work import OctopusCorpusSearch
+
+    payload = declared_octopus_payload()
+    if repeat_within_response:
+        payload["results"][-1] = {"conversation_id": payload["results"][0]["id"]}
+    calls = fake_octopus_http(monkeypatch, payload)
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, OctopusCorpusSearch("http://fixture.invalid"))
+    value = proposal(f"conversation-result-identity-{repeat_within_response}")
+    if not repeat_within_response:
+        value.search_queries.append("a distinct query for the same conversations")
+    item = registry.propose(value)
+    assert retained_octopus_exchange(store, item)["response"] == payload
+    candidates = item["coverage_receipt"]["candidates"]
+    if repeat_within_response:
+        assert len(candidates) == 199
+        assert item["coverage"]["complete"] is False
+        assert any(issue["code"] == "DUPLICATE_CONVERSATION_RESULT" for issue in item["coverage"]["issues"])
+        with pytest.raises(LatticeConflict, match="coverage is incomplete"):
+            registry.reserve(item["work_id"], reserve_request(item))
+        assert registry.get(item["work_id"])["lease"] is None
+    else:
+        assert len(candidates) == 200
+        assert item["coverage"]["complete"] is True
+        assert all(candidate["queries"] == value.search_queries for candidate in candidates)
+        assert registry.reserve(item["work_id"], reserve_request(item))["state"] == "active"
+    assert len(calls) == len(value.search_queries)
+
+
 def test_retained_octopus_evaluation_issue_blocks_reservation(lattice_env, monkeypatch):
     from lattice.cumulative_work import OctopusCorpusSearch
 

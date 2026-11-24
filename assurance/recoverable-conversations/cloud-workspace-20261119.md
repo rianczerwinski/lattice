@@ -648,6 +648,10 @@ Octopus publishes separate membership and evaluation flags on query issues. The 
 
 Three synthetic HTTP replies previously appeared complete despite the evaluation issue, and a previously published complete receipt admitted a reservation with the same issue. All four focused checks reproduced the original errors. The connected cumulative-work and material-corpus suites passed 106 cases in 56.83 seconds after the repair. Removing only the reservation check in memory again let the historical receipt reserve, so its permanent test failed at the expected refusal. The intentional semantic top-selection cases still reserve, and raw search observations preserve the original issue flags. This is source assurance. The installed cloud corpus and admission path still require qualification.
 
+The Octopus query engine ranks a set of conversation identities. Lattice now checks that each response contains distinct references before declaring full delivery. A response with 200 rows for 199 distinct conversations previously passed every count check and could be used to reserve work. The regression repeats one identity using both of the supported ID field spellings. The fixed collector retains the exact response and its 199 candidates, records `DUPLICATE_CONVERSATION_RESULT`, and refuses a reservation. Matching identities across distinct queries still collapse to one candidate with both query references.
+
+The duplicate fixture failed before the repair and when only the new comparison was disabled in memory. The same run accepted overlap between distinct queries. The connected cumulative-work and material-corpus selection passed 108 tests in 49.97 seconds. This check applies to new and refreshed collections and preserves prior receipt bytes. The exact disposable test homes were retired. This is source evidence for the cloud admission candidate.
+
 
 ### Custody directory order and native journal checkpoint order
 

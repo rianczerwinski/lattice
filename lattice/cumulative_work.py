@@ -527,12 +527,20 @@ class CumulativeWorkRegistry:
             if len(parsed.results) > max_results:
                 response_complete = False
                 issues.append({"query": search["query"], "code": "QUERY_CANDIDATE_CAPACITY_EXCEEDED", "affectsCompleteness": True, "reason": f"{len(parsed.results)} delivered candidates exceed proposal max_results_per_query {max_results}; refine the query or raise the proposal cap. All delivered candidates are retained."})
+            result_refs = [_octopus_ref(result) for result in parsed.results]
+            distinct_count = len(set(result_refs))
+            if distinct_count != len(result_refs):
+                response_complete = False
+                issues.append({
+                    "query": search["query"],
+                    "code": "DUPLICATE_CONVERSATION_RESULT",
+                    "affectsCompleteness": True,
+                    "reason": f"{len(result_refs)} Octopus rows identify {distinct_count} distinct conversations; inspect the retained response.",
+                })
             complete = complete and response_complete
             for issue in parsed.issues:
                 issues.append({"query": search["query"], **issue.model_dump(mode="json")})
-            results = parsed.results
-            for result in results:
-                ref = _octopus_ref(result)
+            for ref, result in zip(result_refs, parsed.results, strict=True):
                 candidate = by_ref.setdefault(ref, {
                     "candidate_ref": ref,
                     "source": "octopus",
