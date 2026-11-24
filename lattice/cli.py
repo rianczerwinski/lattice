@@ -605,7 +605,12 @@ def command_blob(args: argparse.Namespace) -> int:
 
 
 def command_routes(args: argparse.Namespace) -> int:
-    _emit(LatticeClient.from_environment().routes(probe=args.probe), as_json=True)
+    if args.local_codex_allowance:
+        from .execution.providers.codex import read_subscription_allowance
+
+        _emit(read_subscription_allowance(), as_json=True)
+    else:
+        _emit(LatticeClient.from_environment().routes(probe=args.probe), as_json=True)
     return 0
 
 
@@ -840,7 +845,10 @@ def parser() -> argparse.ArgumentParser:
     blob.set_defaults(handler=command_blob)
 
     routes = subparsers.add_parser("routes", help="read Lattice provider profiles and qualification state")
-    routes.add_argument("--probe", action="store_true", help="run the bounded official-CLI capability probes")
+    route_action = routes.add_mutually_exclusive_group()
+    route_action.add_argument("--probe", action="store_true", help="run the bounded official-CLI capability probes")
+    route_action.add_argument("--local-codex-allowance", action="store_true",
+                              help="read included usage for the Codex account on this machine")
     routes.set_defaults(handler=command_routes)
 
     workflow_create = subparsers.add_parser("workflow-project-create", help="create one pack-bound workflow project")

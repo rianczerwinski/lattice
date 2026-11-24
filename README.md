@@ -33,6 +33,8 @@ lattice result <external-project-key> <operation-key>
 
 Python consumers use `lattice.client.LatticeClient`; local services may submit the same `ExecutionSubmission/1.0` contract to the authenticated execution endpoint. Reusing an external operation key with identical bytes returns the existing invocation, while different bytes fail rather than purchasing a second or ambiguous execution.
 
+Run `lattice routes --local-codex-allowance` on the host whose Codex subscription you want to check. It reports the provider's ordinary-usage decision, any reported Codex windows and separate credit availability. `null` means the provider supplied no decision. This command reads the local official account on demand and sends no model request. The result is an observation at the reported time.
+
 [Durable-run monetary budgets](RUN-BUDGETS.md) provide native per-job and shared exposure reservations, exact source-backed accounting and retained billing liabilities. This source feature requires schema 18 and separately qualified installation; it does not activate a paid executor or alter old declaration serialization.
 
 Outport owns Lattice's `lattice.axisvi.test` identity and current port allocation; launchd keeps the installed, version-pinned runtime alive across crashes and login. `lattice` works from any shell directory. Canonical private state and verified backups live under `~/Library/Application Support/Lattice/`; logs live under `~/Library/Logs/Lattice/`. The former repository-local store is not active; it remains byte-preserved only as the pre-cutover recovery source. The source layout is:
