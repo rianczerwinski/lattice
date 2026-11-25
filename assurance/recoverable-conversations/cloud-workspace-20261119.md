@@ -873,6 +873,14 @@ The ordinary loose restore command reads the bounded snapshot header to select t
 
 An actual loose Backup/4 CLI fixture recorded two verifier entries on the predecessor and one on the repaired source. Changing a canonical header after dispatch failed at the exact header check. Substituting same-length file bytes after full source verification reached the staged inventory refusal and left the destination absent. Observation used the real CLI, native file mutation in a disposable fixture and Python call profiling. The 24 connected checks passed across loose, typed and Backup/5 dispatch, including actual detached output verification. The test homes were removed. The frozen history94 source and installed releases retain their original identities. No production restore was run to measure the wall-time change.
 
+
+### October 28 checkpoint continuation
+
+The independently checked October 28 Drive readback advanced from 46 to 54 and then 62 of 320 units. The latest progress covers 163,207 files and 2,052,719,321 logical bytes. C recomputed the admitted checkpoint hashes and ordinals against the exact plans, compared every inherited record and its original file hash with the preceding run, and checked the 16 new observations against their sealed unit counts and archive identity. The last run's plan SHA-256 is `a3292fc209a46eb53c9f087e5e95635f753a2137cd5a16ce41d1644ec9390ef8`, progress SHA-256 is `fbc3e6b039e448dfc2070e2c85e149be2d44df5d1c1f6e8273a0b3f98d8b9a6b`, and pause result SHA-256 is `379b4a0048075a4af3eadfda040bb44d4a6a0d3b083cb1800fe9882a6f9cca08`. The last two runs are under `/Users/rian/Library/Application Support/AXISVI/custody/backup4-readers/oct28-selective-run-06` and `oct28-selective-run-07`; their workspace states report settled reads, and both disposable images and mount paths are absent.
+
+This records partial byte coverage from retained evidence. Application recovery and installed original-address restoration still await the remaining units. No archive read was restarted and the original was left in place.
+
+
 ### September 23 application recovery from retained Drive bytes
 
 The September 23 Backup/4 retrieval timed out in its final native read. The preserved image independently matched 30,675 files, 1,830 directories and 634,631,323 bytes. That completed byte proof became the input to the isolated native filesystem restore. Application result `d3df12d22d87f2af2f2f9e79d89fdf4996071e72f18a515220e27c70f583c484` binds the exact retained-byte proof `50b8342a56166243840c0a8193a8ab3d8c115f9dcea49169f416f2aae348ac32` and native request `57c992b3517bf1d663cc83fb2d05ca4730e4ba90ddc999d076dbbb46dec5491e`. That operation closed the read-only image attachment and reported completion in 1,062 seconds.
