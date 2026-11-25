@@ -127,3 +127,75 @@ def test_old_round_activity_cannot_authorize_new_interruption(tmp_path, monkeypa
     monkeypatch.setattr(cloud, 'client', Client)
     with pytest.raises(RuntimeError, match='current-round'):
         cloud.operate(tmp_path, 'interrupt')
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    (None, None),
+    ("old-source", "does not match"),
+    ("restart", "restarted during"),
+    ("project-write", "project changed"),
+    ("wrong-manifest", "differs from"),
+])
+def test_installed_preflight_preserves_service_and_project_identity(
+    tmp_path, monkeypatch, fault, reason,
+):
+    from fastapi.testclient import TestClient
+    from lattice.config import LatticeConfig
+    from lattice.contracts import ProjectCreate, ProviderRoute
+    from lattice.security import ensure_cli_token
+    from lattice.server import create_app
+
+    config = LatticeConfig(data_root=tmp_path / 'data', axisvi_root=None)
+    app = create_app(config)
+    store = app.state.store
+    project_id = store.create_project(ProjectCreate(title='Synthetic preflight', purpose='Preview authority checks'))['project_id']
+    workspace = tmp_path / 'approved-synthetic-workspace'
+    workspace.mkdir()
+    compiled = ProviderRoute(
+        provider='openai', harness='codex', model='gpt-6.1-sol', effort='low',
+        execution_profile='workspace-confined', tools=['shell'], workspace=str(workspace),
+        sandbox='workspace-write',
+    )
+    installed = {'runtime_id': 'isolated-release', 'runtime_artifact_id': 'artifact:installed',
+                 'runtime_tree_digest': '2' * 64, 'provider_attestation_digest': '3' * 64,
+                 'runtime_manifest_sha256': '4' * 64}
+    monkeypatch.setattr(cloud, '_runtime_status', lambda: installed)
+    monkeypatch.setenv('LATTICE_DATA_DIR', str(config.data_root))
+    token = ensure_cli_token(config.operator_token)
+    headers = {'authorization': f'Bearer {token}', 'origin': 'http://testserver'}
+    requests = []
+
+    with TestClient(app) as client:
+        class LoopbackFixture:
+            base_url = f'http://127.0.0.1:{config.port}'
+
+            def _request(self, method, path, body=None):
+                requests.append((method, path))
+                response = client.request(method, path, json=body, headers=headers)
+                if response.status_code != 200:
+                    raise cloud.LatticeClientError(f'Lattice returned HTTP {response.status_code}: {response.text}')
+                result = response.json()
+                if path == '/api/health' and fault != 'old-source':
+                    result.update({key: value for key, value in installed.items() if key != 'runtime_manifest_sha256'})
+                    if fault == 'restart' and len(requests) > 1:
+                        result['boot_id'] = 'changed-boot'
+                if path.endswith('/preview') and fault == 'project-write':
+                    store.record_event(project_id=project_id, event_type='fixture.side-effect',
+                                       subject_type='project', subject_id=project_id, payload={})
+                return result
+
+        monkeypatch.setattr(cloud, 'client', LoopbackFixture)
+        manifest = 'a' * 64 if fault == 'wrong-manifest' else installed['runtime_manifest_sha256']
+        if reason is None:
+            result = cloud.installed_preflight(workspace, project_id, manifest, compiled.provider_profile_id)
+            assert result['boot_id'] == app.state.supervisor.boot_id
+            assert result['route'] == compiled.model_dump(mode='json')
+            assert result['refused_http_statuses'] == [422, 409]
+            assert result['project_counts']['attempts'] == 0
+            assert requests == [('GET', '/api/health'), *[('POST', '/api/v1/invocation-batches/preview')] * 3,
+                                ('GET', '/api/health')]
+        else:
+            with pytest.raises(RuntimeError, match=reason):
+                cloud.installed_preflight(workspace, project_id, manifest, compiled.provider_profile_id)
+            if fault in {'wrong-manifest', 'old-source'}:
+                assert all(method == 'GET' for method, _ in requests)

@@ -82,6 +82,10 @@ Confined Codex readiness now follows the native executable behind the npm launch
 
 Two source regressions replaced a real fixture file behind a fixed launcher, first after a stable cached pass and then during a capability probe. The prior source accepted both. The repaired route reran the intended check after replacement and refused drift during probing. A launcher-only cache mutation reproduced both errors. The connected confined-profile, provider-readiness, execution and qualification-controller selection passed 163 tests in 39.59 seconds. The disposable test directories were retired. The installed route still needs its independent executable-byte and sandbox-effect proof.
 
+The existing controller's `installed-preflight` action checks the versioned package before a supervised confined journey. Run it with the selected installed Python and the service's existing data-root environment. Pass `--workspace` for the existing synthetic workspace, `--project` for its dedicated project, `--runtime-manifest-sha256` for the release selected by A, and `--profile-id` for the exact confined Codex profile. The check matches the package attestation to loopback health, brackets the real preview and both deliberate refusals with the same service boot, and compares independent read-only project row counts. It prints a bounded observation and dispatches no provider work. Native process and sandbox effects remain part of the later live qualification.
+
+The connected qualification, profile, provider readiness and batch selection passed 63 tests in 52.11 seconds. The preflight cases used the real preview handlers and SQLite with a synthetic installed identity. They rejected source health, an unexpected manifest, a changed boot and an intervening project write. Skipping only the second boot comparison made the restart case fail its refusal assertion. The executable command also refused an actual editable checkout before service access. The old cloud runtime remains in service, and the preflight has not been run against a new cloud release.
+
 
 ## Activation and retained evidence
 
