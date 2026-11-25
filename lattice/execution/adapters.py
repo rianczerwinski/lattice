@@ -593,21 +593,39 @@ def installed_adapter_status(
     return result
 
 
-_RUNTIME_QUALIFICATION_CACHE: dict[tuple[str, str, int, int, int], tuple[bool, str]] = {}
+_ExecutableIdentity = tuple[str, int, int, int, int, int]
+_QualificationKey = tuple[str, _ExecutableIdentity, _ExecutableIdentity | None]
+_RUNTIME_QUALIFICATION_CACHE: dict[_QualificationKey, tuple[bool, str]] = {}
+
+
+def _executable_identity(path: Path) -> _ExecutableIdentity:
+    metadata = path.stat()
+    return (str(path), metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def _runtime_qualification_key(adapter: SubscriptionAdapter) -> _QualificationKey:
+    binary = shutil.which(adapter.executable)
+    if binary is None:
+        raise SubscriptionRouteUnavailable(f"{adapter.provider_code} official CLI is unavailable")
+    try:
+        launcher = _executable_identity(Path(binary))
+        native = None
+        if 'workspace-confined' in adapter.qualified_profiles:
+            native = _executable_identity(codex.confined_native_executable(binary))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise SubscriptionRouteUnavailable(f'{adapter.provider_code} executable identity is unavailable: {error}') from error
+    return adapter.profile_id, launcher, native
 
 
 def require_current_adapter_qualification(adapter: SubscriptionAdapter) -> None:
     """Fail closed when the executable or qualified control surface has drifted."""
-
-    binary = shutil.which(adapter.executable)
-    if binary is None:
-        raise SubscriptionRouteUnavailable(f"{adapter.provider_code} official CLI is unavailable")
-    path = Path(binary)
-    metadata = path.stat()
-    cache_key = (adapter.profile_id, str(path), metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+    cache_key = _runtime_qualification_key(adapter)
     cached = _RUNTIME_QUALIFICATION_CACHE.get(cache_key)
     if cached is None:
         status = installed_adapter_status((adapter,), probe_versions=True)[0]
+        if cache_key[2] is not None and _runtime_qualification_key(adapter) != cache_key:
+            raise SubscriptionRouteUnavailable('workspace-confined executable changed during qualification')
         qualified = bool(status["qualified"] and status["operational"] is True and status["control_surface_qualified"] is not False)
         detail = str(status.get("control_surface_detail") or status.get("version") or "provider qualification failed")
         cached = (qualified, detail)

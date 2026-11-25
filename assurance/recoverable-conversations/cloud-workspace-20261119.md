@@ -78,6 +78,10 @@ After the compatible cloud service is available, use its authenticated `POST /ap
 
 The local authenticated API regression passed through the real preview endpoint and verified those row counts with a separate read-only SQLite query. All 39 confined-route and invocation-batch tests passed. Removing the network check in memory let the prohibited request reach HTTP 200 and failed the permanent HTTP 409 assertion. The initial fixture failure used an incorrect SQLite context interface. The fixture now reads SQLite directly. The two disposable failed test trees were removed after retaining the results. This establishes the source preview contract. Actual service identity, tool effects and replacement-operator recovery still require the installed test.
 
+Confined Codex readiness now follows the native executable behind the npm launcher. The qualification cache binds the launcher and the resolved executable's path and file identity. Native target replacement invalidates a prior pass even when the launcher bytes stay the same. Drift observed across the capability probe is refused before the result enters the cache. The sandbox compiler and readiness check use the same existing native resolver.
+
+Two source regressions replaced a real fixture file behind a fixed launcher, first after a stable cached pass and then during a capability probe. The prior source accepted both. The repaired route reran the intended check after replacement and refused drift during probing. A launcher-only cache mutation reproduced both errors. The connected confined-profile, provider-readiness, execution and qualification-controller selection passed 163 tests in 39.59 seconds. The disposable test directories were retired. The installed route still needs its independent executable-byte and sandbox-effect proof.
+
 
 ## Activation and retained evidence
 

@@ -139,13 +139,8 @@ def read_subscription_allowance() -> dict[str, Any]:
     return summary
 
 
-def confined_workspace_configuration(binary: str, isolated: Path) -> list[str]:
-    """Compile the exercised Linux profile, without editing user configuration.
-
-    The CLI must re-enter its native executable inside the sandbox. Grant that
-    exact program file, not its home or credentials. Shared temp directories are
-    denied; the executor supplies the one attempt's private scratch directory.
-    """
+def confined_native_executable(binary: str) -> Path:
+    """Resolve the exact executable that the qualified Linux launcher re-enters."""
     if sys.platform != 'linux' or platform.machine() != 'x86_64':
         raise RuntimeError('workspace-confined requires the qualified Linux x86_64 route')
     native = Path(binary).resolve(strict=True)
@@ -161,6 +156,16 @@ def confined_workspace_configuration(binary: str, isolated: Path) -> list[str]:
         native = Path(resolved.stdout.strip()).resolve(strict=True)
     if not native.is_file():
         raise RuntimeError('workspace-confined requires a concrete native Codex executable')
+    return native
+
+
+def confined_workspace_configuration(binary: str, isolated: Path) -> list[str]:
+    """Compile the exercised Linux profile, without editing user configuration.
+
+    The sandbox grants the exact native program file and attempt scratch. The
+    provider home, credentials and shared temporary directories stay outside it.
+    """
+    native = confined_native_executable(binary)
     # TMPDIR is rebound by the executor to isolated/tmp before CLI startup.
     # Denying :tmpdir here would deny that very private scratch directory too.
     filesystem = {':root': 'deny', ':minimal': 'read', ':tmpdir': 'write', ':slash_tmp': 'deny',

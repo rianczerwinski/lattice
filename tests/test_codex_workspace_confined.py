@@ -224,3 +224,47 @@ def test_executor_rebinds_temp_before_native_launch(tmp_path, monkeypatch):
             runs_dir=tmp_path / 'runs', subject='confined-fixture',
             **execution_policy(value.model_dump()))
     assert len(seen) == 1
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("replacement_during_probe", [False, True])
+def test_confined_readiness_binds_the_native_executable_behind_the_launcher(
+    tmp_path, monkeypatch, replacement_during_probe,
+):
+    launcher = tmp_path / "codex.js"
+    launcher.write_text("fixed npm launcher")
+    native = tmp_path / "codex-native"
+    native.write_text("qualified native bytes")
+    replacement = tmp_path / "codex-replacement"
+    replacement.write_text("different native CLI!")
+    selected = adapters.route_adapter(route(workspace=str(tmp_path)).model_dump())
+    monkeypatch.setattr(codex, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(codex.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(adapters.shutil, "which", lambda name: str(launcher) if name == "codex" else None)
+    monkeypatch.setattr(codex.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(stdout=str(native)))
+    monkeypatch.setattr(adapters, "_RUNTIME_QUALIFICATION_CACHE", {})
+    calls = []
+
+    def probe(chosen, *, probe_versions):
+        assert chosen == (selected,) and probe_versions
+        observed = native.read_text()
+        calls.append(observed)
+        if replacement_during_probe:
+            replacement.replace(native)
+        qualified = observed == "qualified native bytes"
+        return [{"qualified": qualified, "operational": qualified,
+                 "control_surface_qualified": qualified, "control_surface_detail": "incompatible native CLI"}]
+
+    monkeypatch.setattr(adapters, "installed_adapter_status", probe)
+    if replacement_during_probe:
+        with pytest.raises(adapters.SubscriptionRouteUnavailable, match="changed during qualification"):
+            adapters.require_current_adapter_qualification(selected)
+        assert adapters._RUNTIME_QUALIFICATION_CACHE == {}
+    else:
+        adapters.require_current_adapter_qualification(selected)
+        adapters.require_current_adapter_qualification(selected)
+        assert calls == ["qualified native bytes"]
+        replacement.replace(native)
+        with pytest.raises(adapters.SubscriptionRouteUnavailable, match="incompatible native CLI"):
+            adapters.require_current_adapter_qualification(selected)
+        assert calls == ["qualified native bytes", "different native CLI!"]
