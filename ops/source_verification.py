@@ -3,6 +3,8 @@
 This is a local cache, not a release attestation. Every invocation recollects
 the full suite. Only completed setup/call/teardown outcomes under the same
 source/environment binding may be deselected; failures are always retried.
+Launch receipts retain replayable parent settings and name withheld controls
+without exposing their credential-bearing values or weakening cache identity.
 """
 from __future__ import annotations
 
@@ -33,10 +35,34 @@ else:
 
 CHECKPOINT_ENV = "LATTICE_SOURCE_CHECKPOINT"
 ACTIVE_ROOTS_ENV = "LATTICE_SOURCE_CHECK_ROOTS"
+REPLAYABLE_ENVIRONMENT_KEYS = frozenset({"PATH", "PYTHONPATH", "LANG", "LC_ALL", "TZ"})
 
 
 def _json(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _verification_environment() -> dict[str, str]:
+    selected = {key: value for key, value in os.environ.items()
+                if key.startswith(("PYTEST_", "LATTICE_", "UV_"))
+                or key in REPLAYABLE_ENVIRONMENT_KEYS}
+    selected.pop(CHECKPOINT_ENV, None)
+    return selected
+
+
+def _environment_observation(selected: dict[str, str]) -> dict:
+    # Prefix-selected controls may carry credentials. Keep their names, never
+    # their values; an incomplete replay must remain visible as incomplete.
+    withheld = sorted(set(selected) - REPLAYABLE_ENVIRONMENT_KEYS)
+    return {
+        "contract": "LatticeSourceCheckEnvironment/1",
+        "sha256": hashlib.sha256(_json(selected)).hexdigest(),
+        "values": {key: value for key, value in selected.items()
+                   if key in REPLAYABLE_ENVIRONMENT_KEYS},
+        "withheld_keys": withheld,
+        "replay_complete": not withheld,
+        "scope": "Selected parent source-check controls before pytest adds its internal paths; not the complete process environment",
+    }
 
 
 def _atomic(path: Path, value: object) -> None:
@@ -113,10 +139,7 @@ def verification_binding(root: Path, release_inputs: tuple[str, ...]) -> dict:
     entries = subprocess.check_output(
         ["git", "ls-files", "-s", "-z", "--", *release_inputs], cwd=root,
     )
-    environment = {key: value for key, value in os.environ.items()
-                   if key.startswith(("PYTEST_", "LATTICE_", "UV_"))
-                   or key in {"PATH", "PYTHONPATH", "LANG", "LC_ALL", "TZ"}}
-    environment.pop(CHECKPOINT_ENV, None)
+    environment = _verification_environment()
     return {
         "contract": "LatticeSourceCheckCache/1",
         "source": hashlib.sha256(entries).hexdigest(),
@@ -177,6 +200,8 @@ def run_pytest(root: Path, python: Path, binding: dict, *, arguments: tuple[str,
                "--basetemp", str(temporary), *arguments]
     _atomic(home / f"launch-{attempt}.json", {
         "command": command, "binding": identity, "temporary": str(temporary),
+        "recorded_at": time.strftime('%Y%m%dT%H%M%S', time.gmtime()), "clock": "UTC",
+        "source_environment": _environment_observation(_verification_environment()),
         "retention": "keep failed/interrupted originals; copy failed fixtures to check bank; passed fixtures disposable after completion",
     })
     result = subprocess.run(command, cwd=root, env=environment, check=False)

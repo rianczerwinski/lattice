@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -25,6 +26,57 @@ def environment(monkeypatch):
     # Child tests run ordinary pytest, with this source plugin on its import path.
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[1]))
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+
+def test_native_launch_retains_parent_environment_without_credential_values(tmp_path, monkeypatch):
+    environment(monkeypatch)
+    marker = 'synthetic-private-source-control-62f8'
+    private_keys = {'LATTICE_DIAGNOSTIC_TEST_SECRET', 'PYTEST_DIAGNOSTIC_TEST_SECRET',
+                    'UV_DIAGNOSTIC_TEST_SECRET'}
+    for key in private_keys:
+        monkeypatch.setenv(key, marker)
+    monkeypatch.setenv('PATH', os.environ['PATH'] + os.pathsep + str(tmp_path/'tool directory'))
+    monkeypatch.setenv('LANG', 'C')
+    monkeypatch.setenv('LC_ALL', 'C')
+    monkeypatch.setenv('TZ', 'Etc/UTC')
+    expected_values = {key: os.environ[key] for key in ('PATH', 'PYTHONPATH', 'LANG', 'LC_ALL', 'TZ')}
+    selected = {key: value for key, value in os.environ.items()
+                if key.startswith(('PYTEST_', 'LATTICE_', 'UV_')) or key in expected_values}
+    selected.pop(CHECKPOINT_ENV, None)
+    expected_digest = hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    root = fixture(tmp_path, '''import os
+def test_native_environment():
+    assert os.environ['LATTICE_DIAGNOSTIC_TEST_SECRET'] == 'synthetic-private-source-control-62f8'
+    assert os.environ['TZ'] == 'Etc/UTC'
+''')
+    home = run_pytest(root, Path(sys.executable), {'fixture': 'source-environment-observation'})
+    raw = next(home.glob('launch-*.json')).read_bytes()
+    launch = json.loads(raw)
+    observed = launch['source_environment']
+    assert marker.encode() not in raw, 'source launch receipt exposed a credential-bearing control'
+    assert observed['values'] == expected_values
+    assert observed['sha256'] == expected_digest
+    assert private_keys <= set(observed['withheld_keys'])
+    assert observed['replay_complete'] is False
+    assert launch['clock'] == 'UTC' and len(launch['recorded_at']) == 15
+    assert json.loads((home/'summary.json').read_bytes())['completed'] == 1
+
+
+def test_environment_observation_distinguishes_absent_empty_and_withheld_controls():
+    from ops.source_verification import _environment_observation
+
+    absent = _environment_observation({'PATH': '/usr/bin'})
+    empty = _environment_observation({'PATH': '/usr/bin', 'PYTHONPATH': ''})
+    assert absent['values'] == {'PATH': '/usr/bin'}
+    assert empty['values'] == {'PATH': '/usr/bin', 'PYTHONPATH': ''}
+    assert absent['sha256'] != empty['sha256']
+    assert absent['replay_complete'] is empty['replay_complete'] is True
+    assert absent['withheld_keys'] == empty['withheld_keys'] == []
+    withheld = _environment_observation({'PATH': '/usr/bin', 'UV_PRIVATE_CONTROL': 'private'})
+    assert withheld['values'] == absent['values']
+    assert withheld['sha256'] != absent['sha256']
+    assert withheld['withheld_keys'] == ['UV_PRIVATE_CONTROL']
+    assert withheld['replay_complete'] is False
 
 
 @pytest.mark.parametrize('alias', [False, True])
