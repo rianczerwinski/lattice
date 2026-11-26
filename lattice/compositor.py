@@ -15,6 +15,7 @@ from .store import LatticeConflict, LatticeStore
 
 PLANE_ORDER = {"instruction": 0, "knowledge": 1, "state": 2, "ancestry": 3, "current_prompt": 4}
 MAX_COMPILED_CONTEXT_BYTES = 64 * 1024 * 1024
+MAX_OPERATOR_INSTRUCTIONS_BYTES = 4096
 CONTEXT_PROTOCOL_V10 = (
     b"LATTICE-CONVERSATION/10\n"
     b"The user sent this message through their local Lattice conversation-routing client. Each "
@@ -44,6 +45,30 @@ def _segment_bytes(segment: dict[str, Any], content: str) -> bytes:
 class ContextCompositor:
     def __init__(self, store: LatticeStore) -> None:
         self.store = store
+
+    def _operator_instructions(self) -> dict[str, Any] | None:
+        source = self.store.config.operator_instructions_file
+        if source is None:
+            return None
+        try:
+            with source.open("rb") as file:
+                raw = file.read(MAX_OPERATOR_INSTRUCTIONS_BYTES + 1)
+            if len(raw) > MAX_OPERATOR_INSTRUCTIONS_BYTES:
+                raise ValueError("operator instructions exceed their byte limit")
+            lines = raw.decode("utf-8").splitlines(keepends=True)
+        except (OSError, ValueError) as error:
+            raise LatticeConflict(f"operator instructions unavailable: {error}") from error
+        # Generated native rules may include local source metadata in leading HTML comments.
+        first = next((index for index, line in enumerate(lines) if not (line.isspace() or line.startswith("<!-- ") and line.rstrip().endswith(" -->"))), len(lines))
+        content = "".join(lines[first:])
+        if not content.strip():
+            raise LatticeConflict("operator instructions contain no text")
+        return {
+            "source": source.as_uri(),
+            "source_sha256": sha256_bytes(raw),
+            "sha256": sha256_bytes(content.encode("utf-8")),
+            "content": content,
+        }
 
     def _implicit_selections(self, draft: dict[str, Any]) -> list[ContextSelection]:
         selections: list[ContextSelection] = []
@@ -213,8 +238,16 @@ class ContextCompositor:
         protocol = b"" if claude_documents else CONTEXT_PROTOCOL_V10
         prompt_parts: list[bytes] = [protocol]
         prompt_byte_count = len(protocol)
+        operator = self._operator_instructions() if route.get("route_kind") != "historical-import" else None
+        if operator is not None:
+            segment = {"ordinal": -1, "plane": "instruction", "label": "Standing operating instructions", "derived_from_block_ids": [], "status": "active", "disposition": "selected"}
+            rendered = claude_document_bytes(segment, operator["content"], sole_request=False) if claude_documents else _segment_bytes(segment, operator["content"])
+            prompt_parts.append(rendered)
+            prompt_byte_count += len(rendered)
         sources: list[dict[str, str | None]] = []
         source_identities: set[tuple[str, str | None, str]] = set()
+        if operator is not None:
+            sources.append({"ref": operator["source"], "revision": None, "sha256": operator["source_sha256"]})
         for ordinal, (_selection_index, selection, block) in enumerate(entries):
             source = {"ref": f"lattice:block/{block['block_id']}", "revision": str(block["status_revision"]), "sha256": block["content_sha256"]}
             source_identity = (source["ref"], source["revision"], source["sha256"])
@@ -332,6 +365,7 @@ class ContextCompositor:
                     if native_text and route['provider'] == 'xai' else "compiled prompt over stdin plus declared CLI flags")
                     + (" plus exact system instructions through the official file surface" if system_instructions else ""),
                 "system_instructions": system_instructions,
+                **({"operator_instructions": operator} if operator is not None else {}),
                 "opaque_contexts": opaque_contexts,
                 "proof_limits": proof_limits,
             },

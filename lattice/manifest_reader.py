@@ -193,6 +193,26 @@ def _independent_segment_bytes(segment: dict[str, Any], content: bytes, compilat
     return canonical_bytes(record) + b"\n"
 
 
+def _operator_instruction_bytes(boundary: dict[str, Any], compilation_format: str) -> bytes:
+    if "operator_instructions" not in boundary:
+        return b""
+    fact = boundary["operator_instructions"]
+    if not isinstance(fact, dict) or set(fact) != {"source", "source_sha256", "sha256", "content"}:
+        raise ManifestVerificationError("operator instructions lack exact source and content")
+    if not isinstance(fact["source"], str) or not fact["source"].startswith("file:///"):
+        raise ManifestVerificationError("operator instructions source is not a local file")
+    if not isinstance(fact["source_sha256"], str) or re.fullmatch(r"[0-9a-f]{64}", fact["source_sha256"]) is None:
+        raise ManifestVerificationError("operator instructions source fingerprint is invalid")
+    content = fact["content"]
+    if not isinstance(content, str) or not content.strip():
+        raise ManifestVerificationError("operator instructions are empty")
+    raw = content.encode("utf-8")
+    if len(raw) > 4096 or sha256_bytes(raw) != fact["sha256"]:
+        raise ManifestVerificationError("operator instructions differ from recorded content")
+    segment = {"ordinal": -1, "plane": "instruction", "label": "Standing operating instructions", "derived_from_block_ids": [], "status": "active", "disposition": "selected"}
+    return _independent_segment_bytes(segment, raw, compilation_format, sole_request=False)
+
+
 def verify_preview_rendering(preflight: dict[str, Any], compiled: bytes, contents: dict[str, bytes]) -> None:
     """Check a stateless preview before any source or prompt blobs are written."""
 
@@ -201,7 +221,8 @@ def verify_preview_rendering(preflight: dict[str, Any], compiled: bytes, content
         raise ManifestVerificationError("unsupported new context preview format")
     prefix = INDEPENDENT_CONTEXT_PROTOCOL_V10 if format_name.endswith("-v10") else b""
     sole_request = sum(item["plane"] == "current_prompt" for item in preflight["segments"]) == 1
-    reconstructed = prefix + b"".join(_independent_segment_bytes(item, contents[item["block_id"]], format_name, sole_request=sole_request) for item in preflight["segments"])
+    operator = _operator_instruction_bytes(preflight["provider_boundary"], format_name)
+    reconstructed = prefix + operator + b"".join(_independent_segment_bytes(item, contents[item["block_id"]], format_name, sole_request=sole_request) for item in preflight["segments"])
     if compiled != reconstructed or sha256_bytes(compiled) != preflight["compilation"]["compiled_prompt_sha256"]:
         raise ManifestVerificationError("shared context assembly rendering does not reconstruct independently")
 
@@ -299,9 +320,15 @@ def verify_and_reconstruct(
     route = manifest["execution"]
     if route != draft["route"]:
         raise ManifestVerificationError("manifest execution route does not match its sealed draft")
+    operator = b""
     if compilation_format in {f"{slug}-context-jsonl-v9", f"{slug}-context-jsonl-v10", "lattice-context-documents-v11"}:
         boundary = manifest.get("provider_boundary")
         expected_boundary_keys = {"observable_request", "system_instructions", "proof_limits"} | ({"opaque_contexts"} if compilation_format in {f"{slug}-context-jsonl-v10", "lattice-context-documents-v11"} else set())
+        if isinstance(boundary, dict) and "operator_instructions" in boundary:
+            if compilation_format not in {f"{slug}-context-jsonl-v10", "lattice-context-documents-v11"} or route.get("route_kind") == "historical-import":
+                raise ManifestVerificationError("operator instructions cannot enter this execution format")
+            expected_boundary_keys.add("operator_instructions")
+            operator = _operator_instruction_bytes(boundary, compilation_format)
         if not isinstance(boundary, dict) or set(boundary) != expected_boundary_keys:
             raise ManifestVerificationError("provider boundary is incomplete or carries undeclared fields")
         system_instructions = boundary["system_instructions"]
@@ -404,7 +431,7 @@ def verify_and_reconstruct(
         if invocation["project_id"] != manifest["project_id"] or invocation["manifest_sha256"] != parent["manifest_sha256"]:
             raise ManifestVerificationError(f"manifest ancestry does not resolve exactly: {parent['invocation_id']}")
         ancestry_invocations[parent["invocation_id"]] = invocation
-    output: list[bytes] = []
+    output: list[bytes] = [operator] if operator else []
     expected_contract = {f"{slug}-segment-stream-v1": (f"{title}ContextManifest/1.0", 1), f"{slug}-context-jsonl-v2": (f"{title}ContextManifest/2.0", 2), f"{slug}-context-jsonl-v3": (f"{title}ContextManifest/3.0", 3), f"{slug}-context-jsonl-v4": (f"{title}ContextManifest/4.0", 4), f"{slug}-context-jsonl-v5": (f"{title}ContextManifest/5.0", 5), f"{slug}-context-jsonl-v6": (f"{title}ContextManifest/6.0", 6), f"{slug}-context-jsonl-v7": (f"{title}ContextManifest/7.0", 7), f"{slug}-context-jsonl-v8": (f"{title}ContextManifest/8.0", 8), f"{slug}-context-jsonl-v9": (f"{title}ContextManifest/9.0", 9), f"{slug}-context-jsonl-v10": (f"{title}ContextManifest/10.0", 10), "lattice-context-documents-v11": ("LatticeContextManifest/11.0", 11)}.get(compilation_format)
     if expected_contract is None or manifest.get("contract_version") != expected_contract[0] or schema_version != expected_contract[1]:
         raise ManifestVerificationError("context format, manifest contract, and generated-object schema disagree")
@@ -415,6 +442,12 @@ def verify_and_reconstruct(
     if sorted(ordinals) != list(range(len(all_entries))):
         raise ManifestVerificationError("context segment ordering is ambiguous")
     expected_source_refs: set[str] = set()
+    if operator:
+        operator_fact = manifest["provider_boundary"]["operator_instructions"]
+        operator_source = operator_fact["source"]
+        if generated_sources.get(operator_source) != {"ref": operator_source, "revision": None, "sha256": operator_fact["source_sha256"]}:
+            raise ManifestVerificationError("operator instructions source binding disagrees with manifest lineage")
+        expected_source_refs.add(operator_source)
     for segment in all_entries:
         block = get_block(segment["block_id"], include_content=False)
         content = store.blobs.get(block["content_sha256"])

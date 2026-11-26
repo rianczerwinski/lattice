@@ -77,11 +77,14 @@ class LatticeConfig:
     retirement_configuration: Path | None = None
     # Provider wall-clock execution is independent of renewable ownership.
     provider_execution_seconds: float = 900.0
+    operator_instructions_file: Path | None = None
 
     def __post_init__(self) -> None:
         value = self.provider_execution_seconds
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError("provider_execution_seconds must be a finite positive number")
+        if self.operator_instructions_file is not None and not self.operator_instructions_file.is_absolute():
+            raise ValueError("operator_instructions_file must be an absolute path")
 
     @classmethod
     def from_environment(cls) -> "LatticeConfig":
@@ -91,9 +94,12 @@ class LatticeConfig:
             raise ValueError("LATTICE_PROVIDER_EXECUTION_SECONDS must be a finite positive number") from error
         axisvi_root = discover_axisvi_root()
         default_data = user_data_root()
+        data_root = Path(os.environ.get("LATTICE_DATA_DIR", default_data)).expanduser()
+        instructions = os.environ.get("LATTICE_OPERATOR_INSTRUCTIONS_FILE")
+        native_instructions = data_root.absolute() / "operator-instructions.md"
         extra_pack_roots = tuple(Path(value).expanduser().resolve() for value in os.environ.get("LATTICE_WORKFLOW_PACK_ROOTS", "").split(os.pathsep) if value)
         return cls(
-            data_root=Path(os.environ.get("LATTICE_DATA_DIR", default_data)).expanduser(),
+            data_root=data_root,
             host=os.environ.get("LATTICE_HOST", "127.0.0.1"),
             port=int(os.environ.get("LATTICE_PORT", "9010")),
             octopus_base_url=os.environ.get("LATTICE_OCTOPUS_URL", "http://127.0.0.1:8000"),
@@ -104,6 +110,9 @@ class LatticeConfig:
             frame_origins=tuple(value.rstrip("/") for value in os.environ.get("LATTICE_FRAME_ORIGINS", "").split(",") if value),
             runtime_id=os.environ.get("LATTICE_RUNTIME_ID", "source"),
             provider_execution_seconds=execution_seconds,
+            operator_instructions_file=Path(instructions).expanduser() if instructions else (
+                native_instructions if native_instructions.is_symlink() or native_instructions.exists() else None
+            ),
         )
 
     @property
