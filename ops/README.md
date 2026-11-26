@@ -197,6 +197,8 @@ The verifier reconstructs expected evidence from base ledger rows and content-ad
 
 Restore writes an independent destination and retains sibling work checkpoints for interrupted copies. A retry of the same Backup/5 source and destination can validate its existing publication; a different existing destination is not overwritten. Before publication, restore verifies copied bytes, preserves historical records and records an explicit detached-history boundary. Captured running executions become historical; their saved process identities do not authorize signals, input replay or automatic provider continuation. Continuation requires a new explicit action under current authority. Legacy snapshot formats remain readable through their existing restore path.
 
+Private historical CLI deliveries can bind [`historical_cli_process.run`](../lattice/historical_cli_process.py) when an ordinary noninteractive caller shares its parent's process group. It launches a genuine child group with inherited standard streams, forwards termination signals and preserves signal exits. An owner-pipe watcher ends remaining members if the caller disappears. Already-foreground entries and genuine enclosing restore custody retain their direct route; the helper does not create guardian authority or implement shared-terminal job control. Source support does not select or qualify an installed historical CLI delivery.
+
 Local snapshots do not establish off-machine protection. Service health alone does not prove either backup freshness or restored-history completeness.
 
 ## Recover interrupted maintenance
