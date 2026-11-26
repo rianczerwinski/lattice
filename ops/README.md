@@ -199,6 +199,8 @@ Restore writes an independent destination and retains sibling work checkpoints f
 
 Private historical CLI deliveries can bind [`historical_cli_process.run`](../lattice/historical_cli_process.py) when an ordinary noninteractive caller shares its parent's process group. It launches a genuine child group with inherited standard streams, forwards termination signals and preserves signal exits. An owner-pipe watcher ends remaining members if the caller disappears. Already-foreground entries and genuine enclosing restore custody retain their direct route; the helper does not create guardian authority or implement shared-terminal job control. Source support does not select or qualify an installed historical CLI delivery.
 
+[`historical_cli_publication.py`](historical_cli_publication.py) prepares a CLI-only transition against the exact published dispatcher, independently of a delivery's source-lineage predecessor. It uses the existing delivery verifier, native maintenance lock and synchronized atomic writer, preserving the ordinary fallback and runtime selectors. Exact old/new bytes identify interrupted publication and retry; retry finishes a pending directory synchronization. Rollback verifies the healthy retained predecessor without depending on broken successor code. It restores only the command: the data owner must first settle alias or original-source dispositions that require the newer reader. Private qualification and a prepared transition do not publish the shared command.
+
 Local snapshots do not establish off-machine protection. Service health alone does not prove either backup freshness or restored-history completeness.
 
 ## Recover interrupted maintenance
