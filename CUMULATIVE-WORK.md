@@ -232,14 +232,14 @@ Start with a short phrase from the work's purpose or its registered scope. The q
 
 ```text
 lattice work list --query 'distinctive purpose terms' --state completed --json
-lattice work show WORK_ID --json
+lattice work result WORK_ID --json
 ```
 
-When the work owns its result, find the `generated_object.sources` entry whose `ref` is `lattice:block/` followed by `result_block_id`. Pass that entry's `sha256` to `lattice blob SHA256`. Verify the returned bytes against the digest. The result JSON carries the originating `work_id`, `outcome`, `result_kind` and `evidence_refs`. A completed `negative-result` is usable evidence within the bounds it states. A failure records what happened and can inform a continuation.
+If `lattice work --help` lists `result`, this command opens the digest-bound original result and reports each resolved work revision. It follows a single reviewed work target and checks its saved generation. A joined target may still be active or may have finished unsuccessfully. Multiple reviewed candidates and references owned by another source are returned for inspection. A completed `negative-result` is usable evidence within the bounds it states. A failure records what happened and can inform a continuation.
 
-A completed work item can have `resolution.mode` set to `reuse` and no `result_block_id`. Follow its `resolution.candidate_refs`. For a `work:WORK_ID` target that was already complete, match the target's revision, artifact and result block against the corresponding `coverage_receipt.candidates` entry before opening its result. Follow further explicit reuse links when needed. A joined target may still be active, may have advanced, or may have finished unsuccessfully. Read its actual status and retained outcome. Unavailable or mismatched evidence remains unresolved. Preserve that state and the original work identity.
+With an older installed CLI, open `lattice work show WORK_ID --json`. When the work owns a result, find the `generated_object.sources` entry whose ref is `lattice:block/` followed by `result_block_id` and pass its SHA-256 to `lattice blob SHA256`. A completed item may instead have `resolution.mode` set to `reuse` and an empty result block. Follow its saved `candidate_refs`. Match any completed work target's revision, artifact and result block against the corresponding `coverage_receipt.candidates` entry before opening its bytes. Unavailable or mismatched evidence remains unresolved.
 
-For an `octopus:material:VERSION` reference, use the original coverage receipt to recover the digest and scope when it contains that candidate. If the result cites material added later, use its retained evidence declaration. Open the exact version with `octopus-materials show VERSION --scope SCOPE` and `octopus-materials open VERSION --scope SCOPE --output NEW_FILE`, using a currently authorized scope. Compare the bytes with the saved digest when one was recorded. The material reader checks current access. These reads require no new proposal, reservation or coverage query.
+For an `octopus:material:VERSION` citation, `work result` includes the scope and digest from its original coverage when available. With an older CLI, find that binding in the original coverage receipt. If the result cites material added later, check its retained evidence declaration. Open the exact version with `octopus-materials show VERSION --scope SCOPE` and `octopus-materials open VERSION --scope SCOPE --output NEW_FILE`, using a currently authorized scope. Compare the bytes with the saved digest when one was recorded. The material reader checks current access. These reads require no new proposal, reservation or coverage query.
 
 ## Deliberately invalid fixture
 

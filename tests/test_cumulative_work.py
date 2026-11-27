@@ -253,6 +253,130 @@ def test_satisfying_candidate_reuses_work_without_second_lease(lattice_env):
     assert registry.get(first["work_id"])["lease_status"] == "active"
 
 
+def test_normal_result_command_follows_join_then_reuse_through_native_reads(lattice_env, monkeypatch, capsys):
+    from lattice.cli import main
+    from lattice.client import LatticeClient
+
+    registry = CumulativeWorkRegistry(lattice_env["store"], successful_search())
+    origin = registry.propose(proposal("result-origin"))
+    origin = registry.reserve(origin["work_id"], reserve_request(origin))
+    ref = f"work:{origin['work_id']}"
+    joined = registry.propose(proposal("result-joined", subject="agent research evidence"))
+    joined = registry.reserve(joined["work_id"], reserve_request(joined, relations={ref: WorkRelation.satisfies}))
+    token = ensure_cli_token(lattice_env["config"].operator_token)
+    headers = {"Authorization": f"Bearer {token}", "Host": "127.0.0.1:9010"}
+    reads = []
+
+    with TestClient(create_app(lattice_env["config"]), base_url="http://127.0.0.1:9010", headers=headers) as http:
+        client = LatticeClient("http://127.0.0.1:9010", token, "127.0.0.1:9010")
+
+        def only_existing_authority(*, provision_token):
+            assert provision_token is False
+            return client
+
+        def request(_self, method, path, **_options):
+            assert method == "GET"
+            reads.append(path)
+            response = http.get(path)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        payload_fault = False
+
+        def blob_bytes(_self, path, **_options):
+            reads.append(path)
+            response = http.get(path)
+            assert response.status_code == 200, response.text
+            return response.content + (b" " if payload_fault else b"")
+
+        monkeypatch.setattr(LatticeClient, "from_environment", staticmethod(only_existing_authority))
+        monkeypatch.setattr(LatticeClient, "_request", request)
+        monkeypatch.setattr(LatticeClient, "_request_bytes", blob_bytes)
+
+        def read(item):
+            with pytest.raises(SystemExit) as exit_code:
+                main(["work", "result", item["work_id"], "--json"])
+            assert exit_code.value.code == 0
+            observed = capsys.readouterr()
+            assert not observed.err
+            return json.loads(observed.out)
+
+        pending = read(joined)
+        assert pending["state"] == "no-retained-result" and pending["work_state"] == "active"
+        assert [hop["work_id"] for hop in pending["path"]] == [joined["work_id"], origin["work_id"]]
+        assert len(reads) == 2 and all(path.startswith("/api/v1/work/") for path in reads)
+
+        finished = registry.finish(origin["work_id"], WorkFinishV1(expected_revision=origin["revision"],
+            lease_id=origin["lease"]["lease_id"], outcome="completed", result_kind="negative-result",
+            summary="No match within the scope.", content="These searched sources yielded no match.",
+            evidence_refs=["octopus:material:later-source"]))
+        reuse = registry.propose(proposal("result-reused"))
+        reuse = registry.reserve(reuse["work_id"], reserve_request(reuse, relations={ref: WorkRelation.satisfies}))
+        assert reuse["state"] == "completed"
+        before = registry.list()
+        joined_result = read(joined)
+        reused_result = read(reuse)
+        assert joined_result["result"] == reused_result["result"] == read(finished)["result"]
+        assert reused_result["result"]["work_id"] == origin["work_id"]
+        assert reused_result["result"]["result_kind"] == "negative-result"
+        assert reused_result["material_evidence"] == [{"ref": "octopus:material:later-source",
+            "version_id": "later-source", "binding": "not-in-original-coverage"}]
+        assert reused_result["result_source"]["block_id"] == finished["result_block_id"]
+        assert registry.list() == before
+
+        payload_fault = True
+        with pytest.raises(SystemExit) as exit_code:
+            main(["work", "result", reuse["work_id"], "--json"])
+        assert exit_code.value.code == 1
+        assert "bytes disagree" in capsys.readouterr().err
+
+
+def test_result_reader_refuses_generation_substitution_and_retains_multiple_choices(lattice_env):
+    from lattice.cumulative_work_result import read_result
+
+    registry = CumulativeWorkRegistry(lattice_env["store"], successful_search())
+
+    def finished(key, subject):
+        item = registry.propose(proposal(key, subject=subject))
+        item = registry.reserve(item["work_id"], reserve_request(item))
+        return registry.finish(item["work_id"], WorkFinishV1(expected_revision=item["revision"],
+            lease_id=item["lease"]["lease_id"], outcome="completed", result_kind="result",
+            summary="One result", content=subject))
+
+    origin = finished("qualified-result-a", "agent research")
+    ref = f"work:{origin['work_id']}"
+    single = registry.propose(proposal("qualified-result-reuse"))
+    single = registry.reserve(single["work_id"], reserve_request(single, relations={ref: WorkRelation.satisfies}))
+
+    class SubstitutedTarget:
+        def work_get(self, work_id):
+            item = registry.get(work_id)
+            if work_id == origin["work_id"]:
+                item["current_content_sha256"] = "0" * 64
+            return item
+
+        def blob(self, _digest):
+            pytest.fail("substituted generation reached blob read")
+
+    with pytest.raises(ValueError, match="reviewed generation"):
+        read_result(SubstitutedTarget(), single["work_id"])
+
+    second = finished("qualified-result-b", "independent field survey")
+    draft = registry.propose(proposal("qualified-result-two-candidates", subject="joint synthesis"))
+    targets = {ref, f"work:{second['work_id']}"}
+    observed = {row["candidate_ref"] for row in draft["coverage_receipt"]["candidates"]}
+    assert targets <= observed
+    both = registry.reserve(draft["work_id"], reserve_request(draft, relations={ref: WorkRelation.satisfies for ref in targets}))
+    class MultipleCandidates:
+        def work_get(self, work_id):
+            assert work_id == both["work_id"], "reader selected among multiple reviewed candidates"
+            return registry.get(work_id)
+
+    report = read_result(MultipleCandidates(), both["work_id"])
+    assert report["state"] == "retained-references"
+    assert {row["candidate_ref"] for row in report["candidates"]} == targets
+
+
 def test_new_prior_work_invalidates_a_reviewed_registry_snapshot(lattice_env):
     registry = CumulativeWorkRegistry(lattice_env["store"], successful_search())
     first = registry.propose(proposal("race-first", subject="shared study"))

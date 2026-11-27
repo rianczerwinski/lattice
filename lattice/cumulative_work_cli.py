@@ -54,6 +54,29 @@ def _display(value, *, as_json: bool) -> None:
         if value["expired_lease_work_ids"]:
             print("Expired leases: " + ", ".join(value["expired_lease_work_ids"]))
         return
+    if isinstance(value, dict) and value.get("contract_version") == "CumulativeWorkResultRead/1.0":
+        work = value["path"][-1]
+        print(f"{work['work_id']} · {work['state']} · revision {work['revision']}")
+        if value["state"] == "retained-result":
+            result = value["result"]
+            print(f"{result['result_kind']}: {result['summary']}")
+            print(result["content"])
+            materials = {row["ref"]: row for row in value["material_evidence"]}
+            for ref in result["evidence_refs"]:
+                binding = materials.get(ref)
+                if binding and binding["binding"] == "retained-coverage":
+                    print(f"Evidence: {ref} · scope {binding['scope']} · SHA-256 {binding['sha256']}")
+                else:
+                    print(f"Evidence: {ref}")
+        elif value["state"] == "retained-references":
+            print("The saved review points to these candidates:")
+            for row in value["candidates"]:
+                print(row["candidate_ref"])
+        else:
+            print("No retained result for the current work revision.")
+            if value["latest_checkpoint_block_id"]:
+                print(f"Latest checkpoint: {value['latest_checkpoint_block_id']}")
+        return
     if isinstance(value, dict) and "work_id" in value:
         print(f"{value['work_id']} — {value['title']}")
         print(f"State: {value['state']} · revision {value['revision']}")
@@ -73,8 +96,13 @@ def _display(value, *, as_json: bool) -> None:
 
 
 def command(args) -> int:
-    client = LatticeClient.from_environment()
     action = args.work_action
+    if action == "result":
+        from .cumulative_work_result import read_result
+        result = read_result(LatticeClient.from_environment(provision_token=False), args.work_id)
+        _display(result, as_json=args.json)
+        return 0
+    client = LatticeClient.from_environment()
     if action == "status":
         result = client.work_status()
     elif action == "list":
@@ -111,6 +139,11 @@ def add_parser(subparsers) -> None:
     show.add_argument("work_id")
     show.add_argument("--json", action="store_true")
     show.set_defaults(handler=command)
+
+    result = actions.add_parser("result", help="open retained result bytes through the saved work resolution")
+    result.add_argument("work_id")
+    result.add_argument("--json", action="store_true")
+    result.set_defaults(handler=command)
 
     propose = actions.add_parser("propose", help="persist intent and resolve it against prior work and Octopus")
     propose.add_argument("--request", required=True, help="CumulativeWorkProposal/1.0 JSON file")
