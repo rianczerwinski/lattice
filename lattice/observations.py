@@ -62,6 +62,68 @@ def _claude_metadata(message: dict) -> bool:
     return fields is not None and set(message) == common | fields and valid
 
 
+def _claude_thinking_delta(message: dict) -> str | None:
+    common = {'type', 'event', 'session_id', 'uuid', 'api_message_id', 'parent_tool_use_id'}
+    event = message.get('event')
+    if (message.get('type') != 'stream_event' or set(message) - common - {'thinking_display'}
+            or not common <= set(message) or message['parent_tool_use_id'] is not None
+            or not all(isinstance(message.get(key), str) for key in ('session_id', 'uuid', 'api_message_id'))
+            or message.get('thinking_display', 'updates') != 'updates'
+            or not isinstance(event, dict) or set(event) != {'type', 'index', 'delta'}
+            or event['type'] != 'content_block_delta' or type(event['index']) is not int or event['index'] < 0):
+        return None
+    delta = event['delta']
+    if not isinstance(delta, dict):
+        return None
+    kind = delta.get('type')
+    if (kind == 'thinking_delta' and set(delta) == {'type', 'thinking', 'estimated_tokens'}
+            and delta['thinking'] == '' and type(delta['estimated_tokens']) is int and delta['estimated_tokens'] >= 0):
+        return kind
+    if kind == 'signature_delta' and set(delta) == {'type', 'signature'} and isinstance(delta['signature'], str):
+        return kind
+    return None
+
+
+def claude_retry_output(raw: bytes) -> tuple[bytes, dict]:
+    """Project known transport-only thinking records from portable retry text."""
+    kept = []
+    counts = {}
+    peak = None
+    *lines, tail = raw.split(b'\n')
+    for line in lines:
+        try:
+            message = strict_json_loads(line)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            kept.append(line)
+            continue
+        if not isinstance(message, dict):
+            kept.append(line)
+            continue
+        if message.get('subtype') == 'thinking_tokens' and _claude_metadata(message):
+            kind = 'thinking_tokens'
+            peak = max(peak or 0, message['estimated_tokens'])
+        else:
+            kind = _claude_thinking_delta(message)
+        if kind is not None:
+            counts[kind] = counts.get(kind, 0) + 1
+            continue
+        native = message.get('message')
+        if (message.get('type') == 'assistant' and isinstance(native, dict)
+                and native.get('role') == 'assistant' and isinstance(native.get('content'), list)):
+            stripped = 0
+            for block in native['content']:
+                if (isinstance(block, dict) and set(block) == {'type', 'thinking', 'signature'}
+                        and block['type'] == 'thinking' and block['thinking'] == ''
+                        and isinstance(block['signature'], str)):
+                    del block['signature']
+                    stripped += 1
+            if stripped:
+                counts['thinking_signatures'] = counts.get('thinking_signatures', 0) + stripped
+                line = json.dumps(message, separators=(',', ':')).encode()
+        kept.append(line)
+    return b'\n'.join([*kept, tail]), {'records': counts, 'peak_reported_thinking_tokens': peak}
+
+
 def normalize(message: dict) -> list[dict]:
     """Extract exposed protocol facts, without promoting their content to authority."""
     if 'payload_type' in message:
