@@ -25,6 +25,7 @@ export type InquiryGroup = {
     state: string;
     phase: string;
     inquiry_id: string | null;
+    event_cursor?: number | null;
     respondent_conversation_id: string;
     operator_conversation_id: string | null;
     report: string | null;
@@ -51,7 +52,9 @@ export function parseInquiryGroups(value: unknown): InquiryGroup[] {
       Array.isArray(group.members) && group.members.every(member => record(member) &&
         typeof member.key === 'string' && typeof member.state === 'string' && typeof member.phase === 'string' &&
         typeof member.respondent_conversation_id === 'string' && text(member.operator_conversation_id) &&
-        text(member.inquiry_id) && text(member.report) && checkpoint(member.working_checkpoint)))) {
+        text(member.inquiry_id) && (member.event_cursor == null ||
+          (Number.isSafeInteger(member.event_cursor) && Number(member.event_cursor) > 0)) &&
+        text(member.report) && checkpoint(member.working_checkpoint)))) {
     throw new Error('Response has no valid supervision list');
   }
   return value.items as InquiryGroup[];

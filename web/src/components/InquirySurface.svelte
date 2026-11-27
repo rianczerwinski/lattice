@@ -8,6 +8,7 @@
   export let projectId: string;
   export let selectedConversationId: string | null = null;
   type Inquiry = { inquiry_id: string; state: string; phase: string; event_cursor: number; operator_conversation_id: string; respondent_conversation_id: string; report: string | null; request: { assignment: string; owning_task_ref: string }; last_event: { kind: string; action?: { rationale: string } } | null };
+  type AskerControlTarget = Pick<Inquiry, 'inquiry_id' | 'state' | 'event_cursor'>;
   type Saved = { assignment: string; authorization: string; pending: Record<string, unknown> | null; groupControls?: Record<string, GroupControlIntent>; inquiryControls?: Record<string, GroupControlIntent> };
   const storageKey = `lattice.inquiries.v1:${projectId}`;
   let items: Inquiry[] = [];
@@ -22,7 +23,8 @@
   let error = '';
   let liveError = '';
   let persistenceError = '';
-  let busy = '';
+  let inquiryBusy = new Set<string>();
+  let creating = false;
   let assignment = '';
   let authorization = 'Conduct this consultation within the respondent’s existing declared source and tool scope. Sol may inspect and operate this conversation. No new destinations, publication, developer API billing or unrelated private material.';
   let pending: Record<string, unknown> | null = null;
@@ -60,12 +62,7 @@
         if (destroyed) return;
         if (inquiries.status === 'fulfilled' && Array.isArray(inquiries.value.items)) {
           items = inquiries.value.items; error = '';
-          let reconciled = false;
-          for (const item of items) {
-            const intent = inquiryControls[item.inquiry_id];
-            if (intent && controlStateObserved(item, intent)) { delete inquiryControls[item.inquiry_id]; reconciled = true; }
-          }
-          if (reconciled) { inquiryControls = { ...inquiryControls }; save(); }
+          reconcileAskerControls(items);
         } else error = `Inquiries unavailable: ${inquiries.status === 'rejected' ? failure(inquiries.reason) : 'response has no item list'}`;
         if (supervision.status === 'fulfilled') {
           groups = supervision.value; groupError = '';
@@ -75,14 +72,27 @@
             if (intent && controlStateObserved(group, intent)) { delete groupControls[group.group_id]; reconciled = true; }
           }
           if (reconciled) { groupControls = { ...groupControls }; save(); }
+          reconcileAskerControls(groups.flatMap(group => group.members));
         } else groupError = `Supervision unavailable: ${failure(supervision.reason)}`;
       } while (refreshAgain && !destroyed);
     })();
     try { await refreshing; } finally { refreshing = null; loading = false; }
   }
 
-  async function control(item: Inquiry, action: 'pause' | 'resume' | 'stop') {
-    busy = item.inquiry_id;
+  function reconcileAskerControls(targets: Array<{ inquiry_id: string | null; state: string }>) {
+    let reconciled = false;
+    for (const { inquiry_id: id, state } of targets) {
+      const intent = id && inquiryControls[id];
+      if (id && intent && controlStateObserved({ state }, intent)) {
+        delete inquiryControls[id];
+        reconciled = true;
+      }
+    }
+    if (reconciled) { inquiryControls = { ...inquiryControls }; save(); }
+  }
+
+  async function control(item: AskerControlTarget, action: GroupControlAction) {
+    inquiryBusy = new Set([...inquiryBusy, item.inquiry_id]);
     delete inquiryControlErrors[item.inquiry_id]; inquiryControlErrors = { ...inquiryControlErrors };
     const intent = controlIntent(inquiryControls[item.inquiry_id], { revision: item.event_cursor }, action);
     inquiryControls = { ...inquiryControls, [item.inquiry_id]: intent };
@@ -99,7 +109,10 @@
         delete inquiryControls[item.inquiry_id]; inquiryControls = { ...inquiryControls }; save();
       }
       inquiryControlErrors = { ...inquiryControlErrors, [item.inquiry_id]: `Could not confirm ${action}: ${failure(cause)}` };
-    } finally { await refresh(); busy = ''; }
+    } finally {
+      await refresh();
+      inquiryBusy.delete(item.inquiry_id); inquiryBusy = new Set(inquiryBusy);
+    }
   }
 
   async function controlGroup(group: InquiryGroup, action: GroupControlAction) {
@@ -128,7 +141,7 @@
 
   async function create() {
     if (!selectedConversationId) return;
-    busy = 'create';
+    creating = true;
     try {
       const target = await api<{ owning_task_ref: string }>(`/api/v1/conversations/${encodeURIComponent(selectedConversationId)}?limit=1`);
       const request = { project_id: projectId, owning_task_ref: target.owning_task_ref, respondent_conversation_id: selectedConversationId, assignment: assignment.trim(), authorization: authorization.trim() };
@@ -140,7 +153,7 @@
       pending = null; assignment = ''; save();
       await refresh();
     } catch (cause: unknown) { error = `Could not start the asker: ${failure(cause)}`; }
-    finally { busy = ''; }
+    finally { creating = false; }
   }
 
   onMount(() => {
@@ -170,6 +183,16 @@
   });
   onDestroy(() => { destroyed = true; stream?.close(); });
 </script>
+
+{#snippet askerControls(item: AskerControlTarget, allowStop: boolean)}
+  {@const id = item.inquiry_id}
+  {#if inquiryControlErrors[id]}<p role="alert" class="surface-failure">{inquiryControlErrors[id]}</p>{/if}
+  <div class="actions">
+    {#if item.state === 'active'}<button disabled={inquiryBusy.has(id)} on:click={() => control(item, 'pause')}>{inquiryControls[id]?.action === 'pause' ? 'Retry pause request' : 'Pause asker'}</button>{/if}
+    {#if item.state === 'paused' || item.state === 'needs_attention'}<button disabled={inquiryBusy.has(id)} on:click={() => control(item, 'resume')}>{inquiryControls[id]?.action === 'resume' ? 'Retry resume request' : 'Resume asker'}</button>{/if}
+    {#if allowStop && !['completed', 'stopped'].includes(item.state)}<button disabled={inquiryBusy.has(id)} on:click={() => control(item, 'stop')}>{inquiryControls[id]?.action === 'stop' ? 'Retry stop request' : 'Stop inquiry'}</button>{/if}
+  </div>
+{/snippet}
 
 <section class="inquiry-surface" aria-label="Delegated inquiries">
   <header><h2>Delegated inquiries</h2><button class="quiet" disabled={loading} on:click={refresh}>Refresh inquiries</button></header>
@@ -202,6 +225,9 @@
         <section class="member" aria-label={`Participant ${member.key}`}>
           <header><strong>{group.request.children?.find(child => child.key === member.key)?.title ?? member.key}</strong><span>{member.phase === 'unassigned' ? 'Not delegated yet' : label(member.phase)}</span></header>
           <nav aria-label={`${member.key} conversations`}><a href={link(member.respondent_conversation_id)}>Respondent conversation</a>{#if member.operator_conversation_id}<a href={link(member.operator_conversation_id)}>Asker conversation</a>{/if}</nav>
+          {#if group.state === 'active' && member.inquiry_id && member.event_cursor != null}
+            {@render askerControls({ inquiry_id: member.inquiry_id, event_cursor: member.event_cursor, state: member.state }, false)}
+          {/if}
           {#if member.working_checkpoint?.content}<details><summary>Asker working checkpoint</summary><div class="markdown">{@html renderMarkdown(member.working_checkpoint.content)}</div></details>{/if}
           {#if member.report}<details><summary>Participant report</summary><div class="markdown">{@html renderMarkdown(member.report)}</div></details>{/if}
         </section>
@@ -214,12 +240,7 @@
       <p class="assignment">{item.request.assignment}</p>
       <nav aria-label="Inquiry conversations"><a href={link(item.respondent_conversation_id)}>Respondent conversation</a><a href={link(item.operator_conversation_id)}>Asker conversation</a></nav>
       {#if item.last_event?.action?.rationale}<p>{item.last_event.action.rationale}</p>{/if}
-      {#if inquiryControlErrors[item.inquiry_id]}<p role="alert" class="surface-failure">{inquiryControlErrors[item.inquiry_id]}</p>{/if}
-      <div class="actions">
-        {#if item.state === 'active'}<button disabled={Boolean(busy)} on:click={() => control(item, 'pause')}>{inquiryControls[item.inquiry_id]?.action === 'pause' ? 'Retry pause request' : 'Pause asker'}</button>{/if}
-        {#if item.state === 'paused' || item.state === 'needs_attention'}<button disabled={Boolean(busy)} on:click={() => control(item, 'resume')}>{inquiryControls[item.inquiry_id]?.action === 'resume' ? 'Retry resume request' : 'Resume asker'}</button>{/if}
-        {#if !['completed', 'stopped'].includes(item.state)}<button disabled={Boolean(busy)} on:click={() => control(item, 'stop')}>{inquiryControls[item.inquiry_id]?.action === 'stop' ? 'Retry stop request' : 'Stop inquiry'}</button>{/if}
-      </div>
+      {@render askerControls(item, true)}
       {#if item.report}<details open={item.state === 'needs_attention'}><summary>{item.state === 'completed' ? 'Result' : 'Latest report'}</summary><div class="markdown">{@html renderMarkdown(item.report)}</div></details>{/if}
     </article>
   {/each}
@@ -230,7 +251,7 @@
       <form on:submit|preventDefault={create} aria-label="Delegate selected conversation">
         <label>Inquiry assignment<textarea rows="4" bind:value={assignment} on:input={event => { assignment = event.currentTarget.value; save(); }} required></textarea></label>
         <label>Source and action boundaries<textarea rows="3" bind:value={authorization} on:input={event => { authorization = event.currentTarget.value; save(); }} required></textarea></label>
-        <button disabled={Boolean(busy) || !assignment.trim() || !authorization.trim()}>{busy === 'create' ? 'Starting asker…' : 'Start Sol asker'}</button>
+        <button disabled={creating || !assignment.trim() || !authorization.trim()}>{creating ? 'Starting asker…' : 'Start Sol asker'}</button>
       </form>
     </details>
   {/if}

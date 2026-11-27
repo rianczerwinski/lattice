@@ -889,6 +889,66 @@ test('supervision: a slow control does not disable another inquiry group', async
   await expect(a).toContainText('Supervision paused');
 });
 
+test('supervised asker: pause and resume retain participant scope after a lost acknowledgment', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const group = supervisionFixture();
+  const target = group.members[0];
+  target.event_cursor = 87;
+  group.members.push({ ...target, key: 'astra', inquiry_id: 'inquiry_sibling', event_cursor: 130,
+    respondent_conversation_id: 'conversation_sibling' });
+  const requests: Array<{ action: string; idempotency_key: string; expected_event_cursor: number }> = [];
+  const admitted = new Set<string>();
+  await page.route('**/api/v1/inquiry-groups**', async route => {
+    expect(route.request().method()).toBe('GET');
+    return json(route, { items: [group] });
+  });
+  await page.route('**/api/v1/inquiries/*/control', async route => {
+    expect(new URL(route.request().url()).pathname).toBe(`/api/v1/inquiries/${target.inquiry_id}/control`);
+    const request = route.request().postDataJSON();
+    requests.push(request);
+    if (!admitted.has(request.idempotency_key)) {
+      expect(request.expected_event_cursor).toBe(target.event_cursor);
+      admitted.add(request.idempotency_key);
+      target.state = request.action === 'pause' ? 'paused' : 'active';
+      target.phase = request.action === 'pause' ? 'paused' : 'respondent_running';
+      target.event_cursor = Number(target.event_cursor) + 1;
+    }
+    if (requests.length === 1) {
+      // A second operator resumes after admission, before this browser learns
+      // the pause was accepted. The retry must return the existing receipt.
+      target.state = 'active'; target.phase = 'respondent_running'; target.event_cursor = 89;
+      return route.abort('connectionreset');
+    }
+    return json(route, target);
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Scoped asker control');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const lane = page.getByRole('region', { name: 'Participant opus', exact: true });
+  const sibling = page.getByRole('region', { name: 'Participant astra', exact: true });
+  await lane.getByRole('button', { name: 'Pause asker', exact: true }).click();
+  await expect(lane.getByRole('alert')).toContainText('Could not confirm pause');
+  await expect(sibling.getByRole('button', { name: 'Pause asker' })).toBeEnabled();
+  await page.reload();
+  await lane.getByRole('button', { name: 'Retry pause request', exact: true }).click();
+  await expect(lane.getByRole('alert')).toContainText('original pause request was handled');
+  expect(requests[1]).toEqual(requests[0]);
+  expect(requests[0].expected_event_cursor).toBe(87);
+  expect(admitted.size).toBe(1);
+  await lane.getByRole('button', { name: 'Pause asker', exact: true }).click();
+  await expect(lane.getByRole('button', { name: 'Resume asker', exact: true })).toBeVisible();
+  await expect(lane.getByRole('link', { name: 'Respondent conversation' }))
+    .toHaveAttribute('href', /conversation=group_planted_respondent/);
+  await expect(sibling).toContainText('Respondent working');
+  await lane.getByRole('button', { name: 'Resume asker', exact: true }).click();
+  await expect(lane.getByRole('button', { name: 'Pause asker', exact: true })).toBeVisible();
+  expect(requests).toHaveLength(4);
+  expect(requests[2].expected_event_cursor).toBe(89);
+  expect(requests[2].idempotency_key).not.toBe(requests[0].idempotency_key);
+  expect(requests[3].action).toBe('resume');
+  expect(requests[3].expected_event_cursor).toBe(90);
+});
+
 test('inquiry creation browser: saved roster, lost acknowledgment and false receipt reuse one admission', async ({ page }, testInfo) => {
   await installDeterministicLattice(page);
   const requests: Record<string, unknown>[] = [];
