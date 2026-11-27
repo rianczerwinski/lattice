@@ -222,3 +222,52 @@ def test_non_diagnostic_literals_and_population_remain_exact(predecessor, fault)
             replace_trigger(db, name, changed)
         with pytest.raises(install.RollbackSnapshotStale, match='trigger'):
             install.database_change_token(db)
+
+
+def test_native_analyze_statistics_qualify_without_rewriting(predecessor):
+    database, snapshot, target = predecessor
+    paths = (database, snapshot / 'lattice.sqlite3')
+    for path in paths:
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('ANALYZE')
+            assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1'").fetchone()
+    before = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    install.preflight_upgrade_schema(snapshot)
+    with install.qualified_cutover_identity(target, snapshot) as identity:
+        identity.bind_snapshot(snapshot)
+        identity.qualified = True
+        identity.verify()
+    assert {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths} == before
+
+
+@pytest.mark.parametrize('name', ['untracked_records', 'sqlite_stat9'])
+def test_statistics_exception_never_hides_unknown_tables(predecessor, name):
+    database, _snapshot, _target = predecessor
+    with closing(sqlite3.connect(database)) as db:
+        db.execute('CREATE TABLE untracked_records(value TEXT)')
+        if name != 'untracked_records':
+            # Only this disposable fixture uses writable_schema to plant an
+            # unknown reserved name; a prefix is not a classification.
+            db.execute('PRAGMA writable_schema=ON')
+            db.execute("UPDATE sqlite_master SET name=?,tbl_name=?,sql=? WHERE name='untracked_records'",
+                       (name, name, f'CREATE TABLE {name}(value TEXT)'))
+        db.commit()
+        with pytest.raises(install.RollbackSnapshotStale, match='unclassified'):
+            install.database_change_token(db)
+
+
+@pytest.mark.parametrize('name', ['sqlite_stat1', 'sqlite_stat4'])
+def test_statistics_table_definition_must_remain_native(predecessor, name):
+    database, _snapshot, _target = predecessor
+    with closing(sqlite3.connect(database)) as db:
+        db.execute('ANALYZE')
+        row = db.execute('SELECT sql FROM sqlite_master WHERE name=?', (name,)).fetchone()
+        if row is None:
+            pytest.skip('This SQLite build does not generate STAT4')
+        sql = row[0]
+        changed = sql[:-1] + ',private_payload)'
+        db.execute('PRAGMA writable_schema=ON')
+        db.execute('UPDATE sqlite_master SET sql=? WHERE name=?', (changed, name))
+        db.commit()
+        with pytest.raises(install.RollbackSnapshotStale, match='statistics'):
+            install.database_change_token(db)

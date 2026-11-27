@@ -798,7 +798,14 @@ def _compatible_database_schema(connection: sqlite3.Connection) -> list[tuple]:
     schema = [tuple(row) for row in connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name")]
     tables = {row[1] for row in schema if row[0] == "table"}
     streams = {"events", "ledger_changes", "append_integrity", "schema_migrations"}
-    if not streams <= tables or tables - set(CHANGE_TABLES) - streams - {"sqlite_sequence"}:
+    # ANALYZE/PRAGMA optimize create planner metadata outside the application
+    # ledger. Recognize only SQLite's documented definitions, not a prefix.
+    # https://sqlite.org/fileformat.html#the_sqlite_stat1_table
+    statistics = {
+        'sqlite_stat1': 'CREATE TABLE sqlite_stat1(tbl,idx,stat)',
+        'sqlite_stat4': 'CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)',
+    }
+    if not streams <= tables or tables - set(CHANGE_TABLES) - streams - {"sqlite_sequence"} - statistics.keys():
         raise RollbackSnapshotStale("database has missing streams or unclassified tables")
     # No live-store initialization: build only schema in a private memory DB.
     reference = sqlite3.connect(":memory:")
@@ -833,6 +840,10 @@ def _compatible_database_schema(connection: sqlite3.Connection) -> list[tuple]:
         if offset != len(sql):
             raise RollbackSnapshotStale("database trigger contains unsupported SQL spelling")
         return tuple(tokens)
+
+    for kind, name, _table, sql in schema:
+        if kind == 'table' and name in statistics and normalized(sql) != normalized(statistics[name]):
+            raise RollbackSnapshotStale('database optimizer statistics definition changed: ' + name)
 
     # Only these four fixed immutability templates classify their one
     # RAISE(ABORT, <literal>) argument as diagnostic. Every other token remains
