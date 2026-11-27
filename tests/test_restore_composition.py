@@ -3,13 +3,16 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
+import time
 
 import pytest
 
 from lattice import snapshot_repository as repository
 from lattice.allocation_retirement import _ACTIVE
 from lattice.production_writer_boundary import MARKER
+from lattice.snapshot_index import SnapshotResourceRefusal
 
 
 def test_initialization_forwards_description_at_every_native_launch(tmp_path, monkeypatch):
@@ -78,3 +81,61 @@ def test_marked_control_without_route_coverage_refuses_before_native_effects(tmp
         assert sorted(control.iterdir()) == before, 'protected native control allocated before refusal'
     finally:
         _ACTIVE.reset(token)
+
+
+@pytest.mark.parametrize(('foreground', 'keep_output_pipes'), [
+    (False, True), (False, False), (True, True),
+], ids=['inherited-pipes', 'closed-pipes', 'foreground'])
+def test_native_settlement_requires_quiet_owned_scope(tmp_path, foreground, keep_output_pipes):
+    ready, release, finished = (tmp_path / name for name in ('ready', 'release', 'finished'))
+    script = tmp_path / 'native.py'
+    script.write_text(f'''
+import os, time
+from pathlib import Path
+if os.fork():
+    while not Path({str(ready)!r}).exists():
+        time.sleep(.01)
+    os._exit(0)
+if not {keep_output_pipes!r}:
+    os.close(1)
+    os.close(2)
+Path({str(ready)!r}).touch()
+deadline = time.monotonic() + 6
+while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+Path({str(finished)!r}).touch()
+''')
+    producer = tmp_path / 'native'
+    producer.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, '-I', '-B', str(script)]) + '\n')
+    producer.chmod(0o700)
+    item = object.__new__(repository.Repository)
+    item.path, item.kit, item.control = tmp_path / 'repo', tmp_path / 'kit', tmp_path
+    item.commands = 0
+    item.limits = repository.RepositoryLimits(command_seconds=1, min_free_bytes=1)
+    item.binary, item.cancel, item.inherited_fds = producer, None, ()
+    item.native_route_required = False
+    item.restore_foreground = foreground
+    try:
+        refused = False
+        try:
+            item.run(['snapshots', '--json'])
+        except (OSError, SnapshotResourceRefusal, ExceptionGroup):
+            refused = True
+        assert ready.exists() and not finished.exists(), 'fixture descendant must outlive the runner'
+        operation, = tmp_path.glob('native-*')
+        result = json.loads((operation / 'result.json').read_bytes())
+        assert result['returncode'] == 0
+        assert result['settled'] is False
+        assert refused
+        if foreground:
+            assert result['settlement_error'] is None  # The enclosing owner retains the process group.
+        else:
+            assert 'ownership retained' in result['settlement_error']['message']
+        if keep_output_pipes:
+            assert result['command_error']['type'] == 'SnapshotResourceRefusal'
+    finally:
+        release.touch()
+        cleanup_deadline = time.monotonic() + 3
+        while ready.exists() and not finished.exists() and time.monotonic() < cleanup_deadline:
+            time.sleep(.01)
+        assert not ready.exists() or finished.exists(), 'private test descendant did not settle'

@@ -26,6 +26,7 @@ import time
 import uuid
 
 from .backup_allocation import current as allocation_observer
+from .backup_allocation import native_group_absent
 from .repository_operation import operation
 from .canonical import canonical_bytes, strict_json_loads
 from .durability import sync_checkpoint, sync_directory, sync_file
@@ -451,6 +452,7 @@ class Repository:
             os.fstat(fd)
         out = err = None
         execution_error = None
+        owns_process_group = native is None and not getattr(self, 'restore_foreground', False)
         try:
             with stdout.open('xb', buffering=0) as out, stderr.open('xb', buffering=0) as err:
                 if payload is not None:
@@ -458,8 +460,9 @@ class Repository:
                 launch = native.launch if native is not None and hasattr(native, 'launch') else subprocess.Popen
                 process = launch(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-                                           start_new_session=native is None and not getattr(self, "restore_foreground", False), pass_fds=descriptors)
+                                           start_new_session=owns_process_group, pass_fds=descriptors)
                 command_error = settlement_error = None
+                streams_drained = False
                 try:
                     if native is not None:
                         native.started(process)
@@ -472,17 +475,18 @@ class Repository:
                             pgid = process.pid
                         observer.native_started(process.pid, home, pgid=pgid)
                     self._drain_output(process, home, started, observer, out, err, limit)
+                    streams_drained = True
                     if process.returncode != 0:
                         raise NativeCommandFailure(arguments[0], process.returncode, home)
                 except BaseException as error:
                     command_error = error
                     try:
                         if process.poll() is None:
-                            process.terminate() if native is not None or getattr(self, "restore_foreground", False) else os.killpg(process.pid, signal.SIGTERM)
+                            os.killpg(process.pid, signal.SIGTERM) if owns_process_group else process.terminate()
                             try:
                                 process.wait(timeout=2)
                             except subprocess.TimeoutExpired:
-                                process.kill() if native is not None or getattr(self, "restore_foreground", False) else os.killpg(process.pid, signal.SIGKILL)
+                                os.killpg(process.pid, signal.SIGKILL) if owns_process_group else process.kill()
                                 process.wait(timeout=2)
                     except BaseException as termination:
                         command_error = BaseExceptionGroup('native command and termination failed', [error, termination])
@@ -494,17 +498,21 @@ class Repository:
                             native.finish(process)
                         elif observer is not None:
                             observer.native_finished(process.pid, home)
+                        elif owns_process_group:
+                            # A reaped leader and EOF do not prove its group is gone.
+                            native_group_absent(process.pid)
                     except BaseException as error:
                         settlement_error = error
                     elapsed = time.monotonic()-started
                     self.command_seconds = getattr(self, 'command_seconds', 0.0) + elapsed
                     errors = [error for error in (command_error, settlement_error) if error is not None]
+                    scope_settled = (native is not None or observer is not None or owns_process_group or streams_drained)
                     try:
                         atomic(home / 'result.json', {'returncode': process.poll(), 'elapsed_seconds': elapsed,
                             'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size,
                             'command_error': native_error_record(command_error),
                             'settlement_error': native_error_record(settlement_error),
-                            'settled': settlement_error is None and process.poll() is not None and not hasattr(native, 'completed'),
+                            'settled': scope_settled and settlement_error is None and process.poll() is not None and not hasattr(native, 'completed'),
                             'scope_completion_authority': 'allocation-ledger' if hasattr(native, 'completed') else 'runner'})
                     except BaseException as reporting:
                         errors.append(reporting)
