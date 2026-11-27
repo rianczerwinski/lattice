@@ -48,7 +48,7 @@ async function installDeterministicLattice(page: Page, options: { secondaryUnava
   let nativeDecisionUnavailable = false;
 
   const routes = [
-    { provider_code: 'anthropic', harness: 'claude', supported_models: ['opus', 'claude-sonnet-4-6'], model_code: 'claude-sonnet-4-6', official_cli: 'claude', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
+    { provider_code: 'anthropic', harness: 'claude', supported_models: ['opus', 'claude-sonnet-4-6', 'claude-opus-5-5'], listed_family_models: { opus: 'claude-opus-5-5' }, model_code: 'claude-sonnet-4-6', official_cli: 'claude', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
     { provider_code: 'openai', harness: 'codex', supported_models: ['gpt-6.1-sol', 'gpt-6-astra'], available_models: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra'], model_code: 'gpt-5.6-sol', official_cli: 'codex', installed: true, qualified: true, operational: true, proof_limits: ['provider-owned system context remains opaque'], qualified_profiles: ['compiled-fresh', 'workspace-agent', 'native-continuation'] },
   ];
 
@@ -1030,7 +1030,8 @@ test('inquiry creation browser: provider failure is recoverable and storage refu
   await page.route('**/api/v1/routes', async route => {
     if (unavailable) return json(route, { detail: 'planted model catalogue outage' }, 503);
     return json(route, [{ provider_code: 'anthropic', harness: 'claude', installed: true,
-      supported_models: ['opus'], model_code: 'opus', qualified: true, qualified_profiles: ['compiled-fresh'], proof_limits: [] }]);
+      supported_models: ['opus', 'claude-opus-5-5'], listed_family_models: { opus: 'claude-opus-5-5' },
+      model_code: 'opus', qualified: true, qualified_profiles: ['compiled-fresh'], proof_limits: [] }]);
   });
   await page.route('**/api/v1/inquiry-groups', async route => {
     if (route.request().method() === 'GET') return json(route, { items: [] });
@@ -1058,6 +1059,52 @@ test('inquiry creation browser: provider failure is recoverable and storage refu
   await form.getByRole('button', { name: 'Start supervised inquiry', exact: true }).click();
   await expect(surface.getByRole('alert')).toContainText('draft could not be saved');
   expect(submissions).toBe(0);
+});
+
+test('inquiry creation browser: family resolution is exact and survives a catalog change after admission', async ({ page }) => {
+  await installDeterministicLattice(page);
+  let offer = 'claude-opus-5-5';
+  const requests: Record<string, unknown>[] = [];
+  await page.route('**/api/v1/routes', route => json(route, [
+    { provider_code: 'anthropic', harness: 'claude', installed: true,
+      supported_models: ['opus', 'claude-opus-5-5', offer], listed_family_models: { opus: offer } },
+    { provider_code: 'openai', harness: 'codex', installed: true,
+      supported_models: ['gpt-6.1-sol', 'gpt-6.2-sol'], listed_family_models: { sol: 'gpt-6.2-sol' } },
+  ]));
+  await page.route('**/api/v1/inquiry-groups', route => {
+    if (route.request().method() === 'GET') return json(route, { items: [] });
+    requests.push(route.request().postDataJSON() as Record<string, unknown>);
+    if (requests.length === 1) return route.abort('connectionreset');
+    return json(route, { ...supervisionFixture('inquiry_group_family'), request: requests[0], members: [] });
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Family selection fixture');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  await page.getByText('Start a supervised inquiry', { exact: true }).click();
+  const form = page.getByRole('form', { name: 'New supervised inquiry' });
+  const participant = form.getByRole('group', { name: 'Participant 1', exact: true });
+  await expect(participant.getByLabel('Model', { exact: true })).toHaveValue('latest:opus');
+  await expect(participant).toContainText('Model to pin: claude-opus-5-5');
+  await participant.getByLabel('Model', { exact: true }).fill('latest:unknown');
+  await form.getByLabel('Lieutenant model').fill('latest:sol');
+  await expect(form).toContainText('Model to pin: gpt-6.2-sol');
+  await form.getByLabel('Assignment', { exact: true }).fill('Research the disclosed engineering premise.');
+  await form.getByRole('button', { name: 'Start supervised inquiry', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Model family latest:unknown is unavailable');
+  expect(requests).toHaveLength(0);
+  await participant.getByLabel('Model', { exact: true }).fill('latest:opus');
+  await form.getByRole('button', { name: 'Start supervised inquiry', exact: true }).click();
+  await expect(form.getByRole('button', { name: 'Retry creation confirmation' })).toBeVisible();
+  offer = 'claude-opus-5-6';
+  await page.reload();
+  await form.getByRole('button', { name: 'Retry creation confirmation' }).click();
+  await expect(form).not.toBeVisible();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toEqual(requests[0]);
+  expect(requests[0]).toMatchObject({
+    operator_route: { model: 'gpt-6.2-sol' },
+    children: [{ route: { model: 'claude-opus-5-5' } }],
+  });
 });
 
 test('inquiry creation browser: provider-specific research routes retain the selected models', async ({ page }, testInfo) => {

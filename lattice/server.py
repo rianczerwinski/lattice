@@ -523,9 +523,13 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     @app.get("/api/v1/routes")
     async def routes(probe: bool = Query(default=False)) -> list[dict[str, Any]]:
         from .execution import installed_adapter_status
+        from .execution.model_families import listed_family_models
         if probe:
             raise HTTPException(status_code=405, detail="provider probes require an authenticated POST")
         statuses = await asyncio.to_thread(installed_adapter_status, probe_versions=False)
+        for status in statuses:
+            status["listed_family_models"] = listed_family_models(status["provider_code"],
+                status.get("available_models", status.get("supported_models", [])))
         return bind_current_provider_qualifications(statuses)
 
     @app.post("/api/v1/routes/probe")

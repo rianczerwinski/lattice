@@ -6,12 +6,12 @@
   export let selectedConversationId: string | null;
   export let onCreated: () => Promise<void>;
 
-  type Provider = { provider_code: string; harness: string; installed: boolean; supported_models: string[]; available_models?: string[] };
+  type Provider = { provider_code: string; harness: string; installed: boolean; supported_models: string[]; available_models?: string[]; listed_family_models?: Record<string, string> };
   type Participant = { key: string; provider: string; model: string; effort: string; assignment: string };
   type Draft = { assignment: string; authorization: string; lieutenant: string; participants: Participant[]; includeSelected: boolean; web: boolean; pending: Record<string, unknown> | null };
   const storageKey = `lattice.inquiry-creation.v1:${projectId}`;
   let draft: Draft = { assignment: '', authorization: 'Consult the selected models about this assignment using supplied material and, when enabled, public web research. Preserve independent opinions and retained evidence. No unrelated private material, new destinations, publication or developer API billing.',
-    lieutenant: 'gpt-6.2-sol', participants: [{ key: 'participant-1', provider: 'anthropic', model: 'opus', effort: 'high', assignment: '' }],
+    lieutenant: 'gpt-6.2-sol', participants: [{ key: 'participant-1', provider: 'anthropic', model: 'latest:opus', effort: 'high', assignment: '' }],
     includeSelected: false, web: true, pending: null };
   let providers: Provider[] = [];
   let routeError = '';
@@ -21,6 +21,22 @@
   let open = false;
   let ready = false;
   const failure = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
+  const familyPrefix = 'latest:';
+  const selectedID = (provider: Provider | undefined, selection: string) => {
+    const candidate = selection.trim();
+    if (!candidate.startsWith(familyPrefix)) return candidate;
+    const families = provider?.listed_family_models;
+    const family = candidate.slice(familyPrefix.length);
+    return families && Object.hasOwn(families, family) ? families[family] : undefined;
+  };
+  const googleEffort = (provider: string, model: string | undefined) =>
+    provider === 'google' ? model?.match(/-(low|medium|high|xhigh)$/)?.[1] : undefined;
+  const validFamilyChoices = (route: Provider) => {
+    const families = route.listed_family_models;
+    return families === undefined || (families !== null && typeof families === 'object' && !Array.isArray(families)
+      && Object.entries(families).every(([family, model]) => /^[a-z][a-z0-9-]*$/.test(family)
+        && typeof model === 'string' && (route.available_models ?? route.supported_models).includes(model)));
+  };
 
   function save(): boolean {
     try { localStorage.setItem(storageKey, JSON.stringify(draft)); storageError = ''; return true; }
@@ -32,7 +48,7 @@
       if (n !== index) return p;
       const next = { ...p, [field]: value,
         ...(field === 'provider' ? { model: providers.find(route => route.provider_code === value)?.supported_models[0] ?? '' } : {}) };
-      const suffix = next.provider === 'google' ? next.model.match(/-(low|medium|high|xhigh)$/)?.[1] : null;
+      const suffix = googleEffort(next.provider, selectedID(providers.find(route => route.provider_code === next.provider), next.model));
       if (suffix) next.effort = suffix;
       return next;
     });
@@ -51,7 +67,8 @@
       if (!Array.isArray(routes) || !routes.every(route => route && typeof route.provider_code === 'string' &&
           typeof route.harness === 'string' && typeof route.installed === 'boolean' &&
           Array.isArray(route.supported_models) && route.supported_models.every(model => typeof model === 'string') &&
-          (route.available_models === undefined || (Array.isArray(route.available_models) && route.available_models.every(model => typeof model === 'string'))))) throw new Error('Response has no valid provider list');
+          (route.available_models === undefined || (Array.isArray(route.available_models) && route.available_models.every(model => typeof model === 'string'))) &&
+          validFamilyChoices(route))) throw new Error('Response has no valid provider list');
       providers = routes.filter(route => route.installed).map(route => ({ ...route,
         supported_models: route.available_models ?? route.supported_models }));
     } catch (cause: unknown) { routeError = `Model choices unavailable: ${failure(cause)}`; }
@@ -67,9 +84,12 @@
         const children = draft.participants.map(participant => {
           const provider = providers.find(route => route.provider_code === participant.provider);
           if (!provider) throw new Error(`Provider ${participant.provider} is unavailable. Choose another provider or retry model choices.`);
-          return { key: participant.key, title: participant.model.trim() + ' / inquiry',
+          const model = selectedID(provider, participant.model);
+          if (!model) throw new Error(`Model family ${participant.model} is unavailable for ${participant.provider}.`);
+          return { key: participant.key, title: model + ' / inquiry',
             assignment: participant.assignment.trim() || draft.assignment.trim(), route: {
-              provider: provider.provider_code, harness: provider.harness, model: participant.model.trim(), effort: participant.effort,
+              provider: provider.provider_code, harness: provider.harness, model,
+              effort: googleEffort(provider.provider_code, model) ?? participant.effort,
               execution_profile: draft.web ? 'research-fresh' : 'compiled-fresh',
               network_policy: draft.web ? 'provider_managed' : 'disabled',
               response_transport: ['openai', 'xai'].includes(provider.provider_code) ? 'native-text' : 'structured',
@@ -78,9 +98,11 @@
                 provider.provider_code === 'google' ? ['read_url'] : ['web_search']) : [],
             } };
         });
+        const lieutenant = selectedID(providers.find(route => route.provider_code === 'openai'), draft.lieutenant);
+        if (!lieutenant) throw new Error(`Lieutenant model family ${draft.lieutenant} is unavailable.`);
         draft.pending = { project_id: projectId, owning_task_ref: target?.owning_task_ref ?? 'task:inquiry:' + id,
           assignment: draft.assignment.trim(), authorization: draft.authorization.trim(), idempotency_key: id,
-          operator_route: { provider: 'openai', harness: 'codex', model: draft.lieutenant.trim(), effort: 'high',
+          operator_route: { provider: 'openai', harness: 'codex', model: lieutenant, effort: 'high',
             execution_profile: 'conversation-operator', response_transport: 'native-text', tools: ['lattice_inquiry'] },
           members: target ? [{ key: 'selected', respondent_conversation_id: selectedConversationId, assignment: draft.assignment.trim() }] : [], children };
         if (!save()) { draft.pending = null; return; }
@@ -133,21 +155,30 @@
   <form on:submit|preventDefault={create} aria-label="New supervised inquiry">
     <fieldset disabled={busy || Boolean(draft.pending) || !ready}>
       <label>Assignment<textarea rows="4" value={draft.assignment} on:input={event => { draft.assignment = event.currentTarget.value; save(); }} required></textarea></label>
-      <label>Lieutenant model<input value={draft.lieutenant} on:input={event => { draft.lieutenant = event.currentTarget.value; save(); }} required /></label>
+      <label>Lieutenant model<input value={draft.lieutenant} list="inquiry-lieutenant-models" on:input={event => { draft.lieutenant = event.currentTarget.value; save(); }} required /></label>
+      <datalist id="inquiry-lieutenant-models">{#each Object.keys(providers.find(p => p.provider_code === 'openai')?.listed_family_models ?? {}) as family}<option value={familyPrefix + family}></option>{/each}</datalist>
+      {#if draft.lieutenant.trim().startsWith(familyPrefix)}<p>Model to pin: {selectedID(providers.find(p => p.provider_code === 'openai'), draft.lieutenant) ?? 'Family unavailable'}</p>{/if}
       <small>The lieutenant and askers use the isolated Codex subscription route.</small>
       {#if selectedConversationId}<label class="check"><input type="checkbox" bind:checked={draft.includeSelected} on:change={event => { draft.includeSelected = event.currentTarget.checked; save(); }} />Include the selected conversation with its existing history</label>{/if}
       <h3>Participants</h3>
       {#each draft.participants as participant, index (participant.key)}
+        {@const provider = providers.find(p => p.provider_code === participant.provider)}
+        {@const selected = selectedID(provider, participant.model)}
+        {@const effort = googleEffort(participant.provider, selected)}
         <fieldset class="participant"><legend>Participant {index + 1}</legend>
           <div class="model-choice">
             <label>Provider<select value={participant.provider} on:change={event => edit(index, 'provider', event.currentTarget.value)} required>
               <option value="" disabled>Choose provider</option>{#each providers as provider}<option value={provider.provider_code}>{provider.provider_code}</option>{/each}
             </select></label>
             <label>Model<input value={participant.model} list={`inquiry-models-${participant.key}`} on:input={event => edit(index, 'model', event.currentTarget.value)} required /></label>
-            <datalist id={`inquiry-models-${participant.key}`}>{#each providers.find(p => p.provider_code === participant.provider)?.supported_models ?? [] as model}<option value={model}></option>{/each}</datalist>
+            <datalist id={`inquiry-models-${participant.key}`}>
+              {#each Object.keys(provider?.listed_family_models ?? {}) as family}<option value={familyPrefix + family}></option>{/each}
+              {#each provider?.supported_models ?? [] as model}<option value={model}></option>{/each}
+            </datalist>
           </div>
-          {#if participant.provider === 'google' && /-(low|medium|high|xhigh)$/.test(participant.model)}
-            <p>Reasoning: {participant.effort} · selected by this model variant</p>
+          {#if participant.model.trim().startsWith(familyPrefix)}<p>Model to pin: {selected ?? 'Family unavailable'}</p>{/if}
+          {#if effort}
+            <p>Reasoning: {effort} · selected by this model variant</p>
           {:else}
             <label>Reasoning<select value={participant.effort} on:change={event => edit(index, 'effort', event.currentTarget.value)}>{#each ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as effort}<option value={effort}>{effort}</option>{/each}</select></label>
           {/if}

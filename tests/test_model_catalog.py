@@ -61,6 +61,30 @@ def test_model_discovery_adds_choices_without_duplicate_provider_dispatch(monkey
     assert codex['profile_id'] == next(p for p in DEFAULT_ADAPTERS if p.provider_code == 'openai').profile_id
 
 
+def test_inquiry_model_families_pin_exact_versions_and_preserve_variants(monkeypatch):
+    from lattice.execution import adapters
+    from lattice.execution.model_families import listed_family_models
+
+    monkeypatch.setattr(adapters.shutil, 'which', lambda _: None)
+    routes = adapters.installed_adapter_status(probe_versions=False)
+    families = {r['provider_code']: listed_family_models(r['provider_code'], list(reversed(r['available_models'])))
+                for r in routes}
+    assert families == {
+        'anthropic': {'fable': 'claude-fable-5-2', 'haiku': 'claude-haiku-5-5',
+                      'opus': 'claude-opus-5-5', 'sonnet': 'claude-sonnet-5-5'},
+        'openai': {'astra': 'gpt-6.2-astra', 'luna': 'gpt-6-luna',
+                   'sol': 'gpt-6.2-sol', 'terra': 'gpt-6.1-terra'},
+        'google': {'argon': 'gemini-4-argon-high', 'flash': 'gemini-3.8-flash-high',
+                   'hydrogen': 'gemini-4-hydrogen-high', 'pro': 'gemini-3.1-pro-high'},
+        'xai': {'grok': 'grok-4.7'},
+        'meta': {'spark': 'muse-spark-1.3'},
+        'moonshot': {},
+    }
+    assert listed_family_models('openai', ['gpt-6.2-sol', 'gpt-6.10-sol']) == {'sol': 'gpt-6.10-sol'}
+    assert listed_family_models('anthropic', ['fable', 'claude-fable-5-2-20261101']) == {}
+    assert listed_family_models('moonshot', ['k3']) == {}
+
+
 def test_combined_model_discovery_does_not_change_exact_runtime_attestations(monkeypatch):
     from lattice.execution import adapters
     from lattice.runtime_attestation import validate_provider_attestations

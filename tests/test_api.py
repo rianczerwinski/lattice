@@ -141,7 +141,9 @@ def test_route_catalogue_accepts_updates_without_reusing_stale_qualification(mon
     with TestClient(app) as client:
         session = _operator_session(client, lattice_env)
         headers = {"x-lattice-csrf": session.json()["csrf"], "origin": "http://testserver"}
-        assert client.get("/api/v1/routes").json()[0]["qualified"] is True
+        available = client.get("/api/v1/routes").json()[0]
+        assert available["qualified"] is True
+        assert available["listed_family_models"]["opus"] == "claude-opus-5-5"
         assert client.post("/api/v1/routes/probe", headers=headers).json()[0]["latest_qualification"]["state"] == "passed"
         assert client.get("/api/v1/routes").json()[0]["qualified"] is True
         binary_sha256 = "b" * 64
