@@ -288,6 +288,63 @@ def interrupt_in_transaction(store, conn, conversation, round_, request):
         'attempt_id': target, 'revision': conversation['revision'] + 1})
 
 
+def _round_execution(conn, round_id):
+    return conn.execute("""SELECT invocation_id,json_extract(recovery_json,'$.continuing') AS continuing
+        FROM conversation_executions WHERE round_id=? ORDER BY ordinal DESC LIMIT 1""", (round_id,)).fetchone()
+
+
+def capture_stop_targets(conn, conversation_ids, *, legacy_seq=None):
+    targets = []
+    for cid in dict.fromkeys(conversation_ids):
+        if cid is None:
+            continue
+        round_ = pending(conn, cid)
+        if round_ is None:
+            continue
+        round_id = round_['round_id']
+        if legacy_seq is not None and conn.execute("""SELECT 1 FROM events
+            WHERE subject_type='conversation' AND subject_id=? AND seq>? AND
+            event_type IN ('conversation.request-admitted','conversation.execution-bound') AND
+            json_extract(payload_json,'$.round_id')=? LIMIT 1""", (cid, legacy_seq, round_id)).fetchone():
+            continue
+        execution = _round_execution(conn, round_id)
+        active = [row[0] for row in conn.execute("""SELECT a.attempt_id FROM attempts a
+            JOIN conversation_executions x USING(invocation_id) WHERE x.round_id=?
+            AND a.state IN ('leased','running') ORDER BY a.attempt_id""", (round_id,))]
+        targets.append({'conversation_id': cid, 'round_id': round_id,
+                        'invocation_id': execution['invocation_id'] if execution else None, 'attempt_ids': active})
+    return targets
+
+
+def admit_captured_interruptions(store, conn, captured_targets, key_prefix):
+    """Replay existing interruption receipts and leave later owner work alone."""
+    attempts = []
+    for target in captured_targets:
+        cid, round_id = target['conversation_id'], target['round_id']
+        attempts.extend(target.get('attempt_ids', ()))
+        key = f'{key_prefix}:{cid}'
+        prior = conn.execute('SELECT receipt_json FROM conversation_mutations WHERE scope=? AND idempotency_key=?',
+                             (cid, key)).fetchone()
+        if prior is None:
+            round_ = pending(conn, cid)
+            if round_ is None or round_['round_id'] != round_id:
+                continue
+            execution = _round_execution(conn, round_id)
+            # A queued round may have been dispatched in the meantime.
+            # A later explicit continuation belongs to the owner.
+            if execution and execution['continuing'] and execution['invocation_id'] != target['invocation_id']:
+                continue
+            conversation = current(store, conn, cid)
+            request = {'action': 'interrupt', 'expected_revision': conversation['revision'], 'idempotency_key': key}
+            attempt = interrupt_in_transaction(store, conn, conversation, round_, request)['attempt_id']
+        else:
+            attempt = json.loads(prior['receipt_json'])['attempt_id']
+        if attempt:
+            attempts.append(attempt)
+    return [attempt for attempt in dict.fromkeys(attempts) if conn.execute(
+        "SELECT 1 FROM attempts WHERE attempt_id=? AND state IN ('leased','running')", (attempt,)).fetchone()]
+
+
 def interrupt_target(store,conn,r):
     if r['state']=='needs_attention':
         return None

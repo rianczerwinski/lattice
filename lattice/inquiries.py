@@ -14,7 +14,7 @@ from .canonical import canonical_bytes, opaque_id, sha256_bytes, stamp
 from .contracts import ContextBlockCreate, OutputContractV2, ProviderRoute, RoleCreate
 from .conversation_contracts import ConversationCreate, ConversationSend, ConversationSteer, ConversationMutation, ConversationContinue
 from .conversation_service import ConversationService
-from .conversations import ConversationStore, current as conversation_current, interrupt_in_transaction, pending, receipt, replay
+from .conversations import ConversationStore, admit_captured_interruptions, capture_stop_targets, current as conversation_current, receipt, replay
 from .inquiry_contracts import InquiryAction, InquiryCreate, InquiryControl
 from .inquiry_failures import record_controller_failure
 from .maintenance import MaintenanceDeferred
@@ -345,26 +345,9 @@ class InquiryStore:
             (scope['operator_conversation_id'], scope['respondent_conversation_id'])).fetchone() is not None
 
     @staticmethod
-    def _round_execution(conn, round_id):
-        return conn.execute("""SELECT invocation_id,json_extract(recovery_json,'$.continuing') AS continuing
-            FROM conversation_executions WHERE round_id=? ORDER BY ordinal DESC LIMIT 1""", (round_id,)).fetchone()
-
-    def _stop_targets(self, conn, scope, *, legacy_seq=None):
-        targets = []
-        for cid in (scope['operator_conversation_id'], scope['respondent_conversation_id']):
-            round_ = pending(conn, cid)
-            if round_ is None:
-                continue
-            round_id = round_['round_id']
-            if legacy_seq is not None and conn.execute("""SELECT 1 FROM events
-                WHERE subject_type='conversation' AND subject_id=? AND seq>? AND
-                event_type IN ('conversation.request-admitted','conversation.execution-bound') AND
-                json_extract(payload_json,'$.round_id')=? LIMIT 1""", (cid, legacy_seq, round_id)).fetchone():
-                continue
-            execution = self._round_execution(conn, round_id)
-            targets.append({'conversation_id': cid, 'round_id': round_id,
-                            'invocation_id': execution['invocation_id'] if execution else None})
-        return targets
+    def _stop_targets(conn, scope, *, legacy_seq=None):
+        return capture_stop_targets(conn, (scope['operator_conversation_id'], scope['respondent_conversation_id']),
+                                    legacy_seq=legacy_seq)
 
     def _track_stop(self, conn, inquiry_id, scope, event_id, targets):
         self.store._event(conn, project_id=scope['request']['project_id'],
@@ -429,30 +412,8 @@ class InquiryStore:
             record = self._stop_record(conn, iid)
             if not record or record['event_type'] != 'inquiry.stop-pending' or record['seq'] != stop_seq:
                 return [], False
-            targets = []
-            for captured in json.loads(record['payload_json'])['targets']:
-                cid, round_id = captured['conversation_id'], captured['round_id']
-                key = f'{iid}:stop:{stop_seq}:{cid}'
-                prior = conn.execute('SELECT receipt_json FROM conversation_mutations WHERE scope=? AND idempotency_key=?',
-                                     (cid, key)).fetchone()
-                if prior is None:
-                    round_ = pending(conn, cid)
-                    if round_ is None or round_['round_id'] != round_id:
-                        continue
-                    execution = self._round_execution(conn, round_id)
-                    # A queued round may have been dispatched in the meantime.
-                    # A later explicit continuation belongs to the owner.
-                    if execution and execution['continuing'] and execution['invocation_id'] != captured['invocation_id']:
-                        continue
-                    conversation = conversation_current(self.store, conn, cid)
-                    request = {'action': 'interrupt', 'expected_revision': conversation['revision'],
-                               'idempotency_key': key}
-                    target = interrupt_in_transaction(self.store, conn, conversation, round_, request)['attempt_id']
-                else:
-                    target = json.loads(prior['receipt_json'])['attempt_id']
-                if target and conn.execute("SELECT 1 FROM attempts WHERE attempt_id=? AND state IN ('leased','running')",
-                                           (target,)).fetchone():
-                    targets.append(target)
+            targets = admit_captured_interruptions(self.store, conn, json.loads(record['payload_json'])['targets'],
+                                                  f'{iid}:stop:{stop_seq}')
             if targets:
                 return targets, False
             self.store._event(conn, project_id=project, event_type='inquiry.stop-ack',

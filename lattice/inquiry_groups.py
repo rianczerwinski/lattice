@@ -10,13 +10,14 @@ import json
 
 from .canonical import canonical_bytes, sha256_bytes
 from .contracts import OutputContractV2, ProviderRoute
-from .conversation_contracts import ConversationCreate, ConversationSend, ConversationMutation, ConversationContinue
+from .conversation_contracts import ConversationCreate, ConversationSend, ConversationContinue
 from .conversation_service import ConversationService
-from .conversations import ConversationStore, replay, receipt
+from .conversations import ConversationStore, admit_captured_interruptions, capture_stop_targets, replay, receipt
 from .inquiries import InquiryStore, InquiryOperator
 from .inquiry_contracts import InquiryCreate, InquiryControl
 from .inquiry_group_contracts import InquiryGroupCreate, InquiryGroupAction, InquiryScheduling
 from .inquiry_failures import record_controller_failure
+from .maintenance import MaintenanceDeferred
 from .store import LatticeConflict
 
 
@@ -74,29 +75,51 @@ class InquiryGroupStore:
             group = self.get(group_id)
             if expected_revision is not None and group['revision'] != expected_revision:
                 raise LatticeConflict('inquiry group changed before admission')
+            if (kind == 'control' and group['state'] in ('completed', 'stopped')
+                    and (group['state'], payload['action']) != ('stopped', 'stop')):
+                raise LatticeConflict('terminal group requires a new explicit assignment')
             event = self.store._event(conn, project_id=group['request']['project_id'],
                 event_type='inquiry-group.' + kind, subject_type='inquiry-group', subject_id=group_id, payload=payload)
+            if (kind == 'control' and payload['action'] == 'stop' and not group['stop_acknowledged']
+                    and self._stop_plan(conn, group_id) is None):
+                # A fresh retry resets the error allowance without widening the
+                # original cancellation. A pre-upgrade Stop has only its cursor.
+                legacy_seq = None
+                if group['state'] == 'stopped':
+                    legacy_seq = self._stop_control_seq(conn, group_id, before=event)
+                self._capture_stop(conn, group, legacy_seq=legacy_seq)
             if kind == 'action-result':
                 from .inquiry_failures import settle_failed_controls
                 settle_failed_controls(self.store, conn, subject_type='inquiry-group',
                     subject_id=group_id, project_id=group['request']['project_id'])
             return receipt(conn, 'inquiry-group:' + group_id, key, request, {'event_id': event})
 
-    def _released(self, conn, group_id):
-        """A stopped group may still cancel its members until stop acknowledgment."""
-        latest = conn.execute("""SELECT event_type,payload_json FROM events
+    @staticmethod
+    def _latest_resolution(conn, group_id):
+        return conn.execute("""SELECT event_type,payload_json,project_id FROM events
             WHERE subject_type='inquiry-group' AND subject_id=?
             AND event_type IN ('inquiry-group.control','inquiry-group.settled')
             ORDER BY seq DESC LIMIT 1""", (group_id,)).fetchone()
+
+    @staticmethod
+    def _resolved_state(latest):
         if latest is None:
-            return False
+            return None
         payload = json.loads(latest['payload_json'])
-        state = (payload['state'] if latest['event_type'] == 'inquiry-group.settled' else
+        return (payload['state'] if latest['event_type'] == 'inquiry-group.settled' else
             {'pause': 'paused', 'resume': 'active', 'stop': 'stopped'}[payload['action']])
-        return state == 'completed' or (state == 'stopped' and conn.execute("""SELECT 1 FROM events
+
+    @staticmethod
+    def _stop_acknowledged(conn, group_id):
+        return conn.execute("""SELECT 1 FROM events
             WHERE subject_type='inquiry-group' AND subject_id=?
             AND event_type='inquiry-group.stop-ack' LIMIT 1""",
-            (group_id,)).fetchone() is not None)
+            (group_id,)).fetchone() is not None
+
+    def _released(self, conn, group_id):
+        """A stopped group may still cancel its members until stop acknowledgment."""
+        state = self._resolved_state(self._latest_resolution(conn, group_id))
+        return state == 'completed' or (state == 'stopped' and self._stop_acknowledged(conn, group_id))
 
     def _assert_available(self, conn, conversation_id, *, group_id=None, parent_conversation_id=None):
         for row in conn.execute("""SELECT subject_id,event_type,payload_json FROM events
@@ -308,16 +331,69 @@ class InquiryGroupStore:
             'items': items, 'has_more': len(ordered) > limit}
 
     def control(self, group_id, value: InquiryControl):
-        current = self.get(group_id)
-        if current['state'] in ('completed', 'stopped'):
-            # Completed controls remain replayable after a lost acknowledgment.
-            prior = next((e for e in self.events(group_id) if e['event_type'] == 'inquiry-group.control'
-                and e['payload'].get('key') == value.idempotency_key), None)
-            if prior is None and not (current['state'] == 'stopped' and value.action == 'stop'):
-                raise LatticeConflict('terminal group requires a new explicit assignment')
+        # The writer checks terminal state after resolving the original receipt.
         self.append(group_id, 'control', {'action': value.action, 'key': value.idempotency_key},
             value.idempotency_key, expected_revision=value.expected_event_cursor)
         return self.get(group_id)
+
+    @staticmethod
+    def _stop_plan(conn, group_id):
+        row = conn.execute("""SELECT seq,payload_json FROM events WHERE subject_type='inquiry-group'
+            AND subject_id=? AND event_type='inquiry-group.stop-plan' ORDER BY seq DESC LIMIT 1""",
+            (group_id,)).fetchone()
+        return {'seq': row['seq'], **json.loads(row['payload_json'])} if row else None
+
+    @staticmethod
+    def _stop_control_seq(conn, group_id, *, before=None):
+        row = conn.execute("""SELECT seq FROM events WHERE subject_type='inquiry-group' AND subject_id=?
+            AND event_type='inquiry-group.control' AND json_extract(payload_json,'$.action')='stop'
+            AND (? IS NULL OR seq<(SELECT seq FROM events WHERE event_id=?))
+            ORDER BY seq LIMIT 1""", (group_id, before, before)).fetchone()
+        if not row:
+            raise LatticeConflict('stopped group lacks a retained Stop control')
+        return row['seq']
+
+    def _capture_stop(self, conn, group, *, legacy_seq=None):
+        group_id = group['group_id']
+        identities = [m['inquiry_id'] for m in group['members'] if m['inquiry_id']]
+        conversations = [group['operator_conversation_id']]
+        for member in group['members']:
+            conversations.extend((member['respondent_conversation_id'], member['operator_conversation_id']))
+        # A member can have durable group ownership before its link is acknowledged.
+        for row in conn.execute("""SELECT subject_id,payload_json FROM events WHERE subject_type='inquiry'
+                AND project_id=? AND event_type='inquiry.created'
+                AND json_extract(payload_json,'$.supervising_group_id')=?""",
+                (group['request']['project_id'], group_id)):
+            participant = json.loads(row['payload_json'])
+            identities.append(row['subject_id'])
+            conversations.extend((participant['respondent_conversation_id'], participant['operator_conversation_id']))
+        payload = {'inquiry_ids': list(dict.fromkeys(identities)),
+                   'targets': capture_stop_targets(conn, conversations, legacy_seq=legacy_seq)}
+        self.store._event(conn, project_id=group['request']['project_id'],
+            event_type='inquiry-group.stop-plan', subject_type='inquiry-group', subject_id=group_id, payload=payload)
+        return self._stop_plan(conn, group_id)
+
+    def stop_plan(self, group_id):
+        with self.store.transaction() as conn:
+            if (self._resolved_state(self._latest_resolution(conn, group_id)) != 'stopped'
+                    or self._stop_acknowledged(conn, group_id)):
+                return None
+            return self._stop_plan(conn, group_id) or self._capture_stop(
+                conn, self.get(group_id, connection=conn), legacy_seq=self._stop_control_seq(conn, group_id))
+
+    def admit_stop(self, group_id, plan_seq):
+        with self.store.transaction() as conn:
+            latest = self._latest_resolution(conn, group_id)
+            plan = self._stop_plan(conn, group_id)
+            if (self._resolved_state(latest) != 'stopped' or self._stop_acknowledged(conn, group_id)
+                    or not plan or plan['seq'] != plan_seq):
+                return [], False
+            attempts = admit_captured_interruptions(self.store, conn, plan['targets'], f'{group_id}:stop:{plan_seq}')
+            if attempts:
+                return attempts, False
+            self.store._event(conn, project_id=latest['project_id'], event_type='inquiry-group.stop-ack',
+                subject_type='inquiry-group', subject_id=group_id, payload={'stop_plan_seq': plan_seq})
+            return [], True
 
 
 class InquiryGroupOperator:
@@ -389,9 +465,12 @@ class InquiryGroupOperator:
                     expected_event_cursor=action.expected_member_cursor, key=key)
             control = action.operation.removeprefix('member_')
             result = self.inquiries.control(iid, InquiryControl(action=control, idempotency_key=key,
-                expected_event_cursor=action.expected_member_cursor))
+                expected_event_cursor=action.expected_member_cursor), track_stop=control == 'stop')
             if control == 'stop':
-                await self._interrupt(result, key)
+                if result['phase'] == 'stopping':
+                    await InquiryOperator(self.store, self.supervisor).settle_stop(result)
+                    result = self.inquiries.get(iid)
+                self.supervisor.inquiries.kick()
             return {'inquiry_id': iid, 'state': result['state'], 'event_cursor': result['event_cursor']}
         if action.operation == 'group_checkpoint':
             return self.groups.append(group_id, 'checkpoint', {'content': action.content,
@@ -412,20 +491,6 @@ class InquiryGroupOperator:
                 else 'needs_attention', 'content': action.content}, key)
         return {'waiting': True, 'delivery_cursor': group['delivery_cursor']}
 
-    async def _interrupt(self, inquiry, key):
-        for cid in dict.fromkeys((inquiry['operator_conversation_id'], inquiry['respondent_conversation_id'])):
-            current = self.conversations.get(cid, limit=1)
-            if current['pending'] and current['pending']['state'] in ('queued', 'active'):
-                result = self.conversations.interrupt(cid, ConversationMutation(
-                    expected_revision=current['revision'], idempotency_key=key + ':' + cid))
-                if result.get('attempt_id'):
-                    await self.supervisor.cancel(result['attempt_id'])
-            elif current['pending']:
-                # Interrupt admission can survive a lost cancel acknowledgment.
-                for attempt_id in current['pending']['attempt_ids']:
-                    if self.store.get_attempt(attempt_id)['state'] in ('leased', 'running'):
-                        await self.supervisor.cancel(attempt_id)
-
     async def step(self, group_id):
         group = self.groups.get(group_id)
         if group['state'] == 'provisioning':
@@ -436,6 +501,8 @@ class InquiryGroupOperator:
                 return False
             try:
                 return await self._stop(group)
+            except MaintenanceDeferred:
+                raise
             except Exception as error:
                 # Stop intent remains authoritative even when cancellation fails.
                 # A fresh explicit stop control permits another bounded recovery.
@@ -520,28 +587,17 @@ class InquiryGroupOperator:
 
     async def _stop(self, group):
         group_id = group['group_id']
-        for member in group['members']:
-            if member['inquiry_id']:
-                child = self.inquiries.get(member['inquiry_id'])
-                if child['state'] not in ('completed', 'stopped'):
-                    child = self.inquiries.control(member['inquiry_id'], InquiryControl(action='stop',
-                        idempotency_key=group_id + ':stop:' + member['key']))
-                await self._interrupt(child, group_id + ':stop:' + member['key'])
-            else:
-                await self._interrupt({'operator_conversation_id': member['respondent_conversation_id'],
-                    'respondent_conversation_id': member['respondent_conversation_id']}, group_id + ':stop:' + member['key'])
-        await self._interrupt({'operator_conversation_id': group['operator_conversation_id'],
-            'respondent_conversation_id': group['operator_conversation_id']}, group_id + ':stop:lieutenant')
-        cids = {group['operator_conversation_id'], *(m['respondent_conversation_id'] for m in group['members']),
-            *(m['operator_conversation_id'] for m in group['members'] if m['operator_conversation_id'])}
-        with self.store._connect() as conn:
-            active = conn.execute('''SELECT 1 FROM attempts a JOIN conversation_executions x USING(invocation_id)
-                JOIN conversation_rounds r USING(round_id) WHERE a.state IN ('leased','running')
-                AND r.conversation_id IN (''' + ','.join('?' for _ in cids) + ') LIMIT 1', tuple(cids)).fetchone()
-        if active is not None:
+        plan = self.groups.stop_plan(group_id)
+        if plan is None:
             return False
-        self.groups.append(group_id, 'stop-ack', {}, group_id + ':stop-ack')
-        return True
+        for child_id in plan['inquiry_ids']:
+            child = self.inquiries.get(child_id)
+            if child['state'] not in ('completed', 'stopped'):
+                self.inquiries.control(child_id, InquiryControl(action='stop', idempotency_key=f'{group_id}:stop:{child_id}'))
+        attempts, settled = self.groups.admit_stop(group_id, plan['seq'])
+        for attempt_id in attempts:
+            await self.supervisor.cancel(attempt_id)
+        return settled
 
     async def _continue(self, group_id, conversation_id, key):
         previous = next((e['payload']['request'] for e in self.groups.events(group_id)

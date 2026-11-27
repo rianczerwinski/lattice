@@ -525,27 +525,41 @@ async def test_group_controls_use_authenticated_service_and_keep_terminal_state(
 @pytest.mark.regression
 @pytest.mark.asyncio
 async def test_cancellation_failure_cannot_erase_stop_intent_or_claim_acknowledgement(lattice_env, monkeypatch):
-    group, _ = setup(lattice_env)
-    op = InquiryGroupOperator(lattice_env['store'], Supervisor())
+    env = lattice_env
+    store = env['store']
+    group, _ = setup(env)
+    supervisor = Supervisor()
+    op = InquiryGroupOperator(store, supervisor)
+    cid = group['members'][0]['respondent_conversation_id']
+    ConversationStore(store).send(cid, ConversationSend(expected_revision=1,
+        idempotency_key='pending-stop-fault-request', prompt='Keep this exact unfinished request.'))
+    invocation = ConversationService(store).seal(cid)['invocation_id']
+    attempt = store.create_attempt(invocation, 'pending-stop-fault-owner', 'oracle', 2_000_000_000)
+    store.mark_attempt_running(attempt['attempt_id'])
     op.groups.control(group['group_id'], InquiryControl(action='stop', idempotency_key='stop-with-fault'))
     calls = []
 
-    async def unavailable(*args):
-        calls.append(args)
+    async def unavailable(attempt_id):
+        calls.append(attempt_id)
         raise OSError('planted cancellation transport failure')
 
-    original = op._interrupt
-    monkeypatch.setattr(op, '_interrupt', unavailable)
+    original = supervisor.cancel
+    monkeypatch.setattr(supervisor, 'cancel', unavailable)
     for _ in range(3):
         assert await op.step(group['group_id'])
     assert not await op.step(group['group_id'])
     held = op.groups.get(group['group_id'])
     assert held['state'] == 'stopped' and not held['stop_acknowledged']
     assert len(held['stop_failures']) == len(calls) == 3
+    assert calls == [attempt['attempt_id']] * 3
     assert 'cancellation transport failure' in held['stop_error']['error']
     # An explicit retry recovers only stop; it never reactivates the inquiry.
-    monkeypatch.setattr(op, '_interrupt', original)
+    monkeypatch.setattr(supervisor, 'cancel', original)
     op.groups.control(group['group_id'], InquiryControl(action='stop', idempotency_key='retry-stop-after-repair'))
+    assert not await op.step(group['group_id'])
+    assert supervisor.cancelled == [attempt['attempt_id']]
+    store.finish_attempt(attempt['attempt_id'], state=AttemptState.interrupted,
+        failure_kind='operator_interruption', error_text='Planted cancellation completed.')
     assert await op.step(group['group_id'])
     assert op.groups.get(group['group_id'])['stop_acknowledged']
 

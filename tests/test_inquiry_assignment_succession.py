@@ -13,6 +13,7 @@ from lattice.conversations import ConversationStore
 from lattice.inquiries import InquiryOperator, InquiryStore
 from lattice.inquiry_contracts import InquiryAction, InquiryControl, InquiryCreate
 from lattice.inquiry_gateway import InquiryGatewayRequest
+from lattice.inquiry_group_contracts import InquiryGroupAction
 from lattice.inquiry_groups import InquiryGroupOperator, InquiryGroupStore
 from lattice.inquiry_supervisor import InquirySupervisor
 from lattice.security import ensure_cli_token
@@ -193,6 +194,122 @@ async def test_pending_stop_does_not_cancel_later_direct_owner_work(lattice_env,
     assert not cancelled
     assert records.get(old['inquiry_id'])['phase'] == 'stopped'
     assert store.get_attempt(attempt['attempt_id'])['state'] == 'running'
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+@pytest.mark.parametrize('delegated', [False, True])
+@pytest.mark.parametrize('legacy', [False, True])
+async def test_group_stop_does_not_cancel_later_owner_continuation(lattice_env, delegated, legacy):
+    store = lattice_env['store']
+    group, _ = setup_group(lattice_env, count=1)
+    supervisor = Supervisor()
+    operator = InquiryGroupOperator(store, supervisor)
+    if delegated:
+        await delegate(operator, group)
+    cid = group['members'][0]['respondent_conversation_id']
+    conversations = ConversationStore(store)
+    service = ConversationService(store)
+    conversations.send(cid, ConversationSend(expected_revision=1,
+        idempotency_key='old-question-at-group-stop', prompt='Retain the original question.'))
+    service.seal(cid)
+    if legacy:
+        # The old format persisted a control without a cancellation scope.
+        with store.transaction() as conn:
+            store._event(conn, project_id=group['request']['project_id'], event_type='inquiry-group.control',
+                subject_type='inquiry-group', subject_id=group['group_id'], payload={'action': 'stop', 'key': 'older-stop'})
+    else:
+        operator.groups.control(group['group_id'], InquiryControl(action='stop', idempotency_key='initial-group-stop'))
+    conversations.interrupt(cid, ConversationMutation(expected_revision=conversations.get(cid)['revision'],
+        idempotency_key='direct-owner-interrupt'))
+    preview = service.preview(cid, policy='portable')
+    following = service.seal(cid, continuation=ConversationContinue(expected_revision=preview['revision'],
+        expected_preview_sha256=preview['preview_sha256'], idempotency_key='later-direct-owner-continuation',
+        policy='portable'))
+    attempt = store.create_attempt(following['invocation_id'], 'later-owner', 'fake-process', 2_000_000_000)
+    store.mark_attempt_running(attempt['attempt_id'])
+    await operator.step(group['group_id'])
+    assert not supervisor.cancelled
+    assert operator.groups.get(group['group_id'])['stop_acknowledged']
+    assert store.get_attempt(attempt['attempt_id'])['state'] == 'running'
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+async def test_group_stop_includes_durable_asker_whose_member_link_was_not_acknowledged(lattice_env):
+    store = lattice_env['store']
+    group, _ = setup_group(lattice_env, count=1)
+    supervisor = Supervisor()
+    operator = InquiryGroupOperator(store, supervisor)
+    member = group['members'][0]
+    request = group['request']
+    child = operator.inquiries.create(InquiryCreate(project_id=request['project_id'], owning_task_ref=request['owning_task_ref'],
+        authorization=request['authorization'], assignment=member['assignment'], operator_route=member['operator_route'],
+        respondent_conversation_id=member['respondent_conversation_id'], idempotency_key='child-before-link'),
+        supervising_group_id=group['group_id'])
+    cid = child['operator_conversation_id']
+    ConversationStore(store).send(cid, ConversationSend(expected_revision=1,
+        idempotency_key='unlinked-owned-asker-work', prompt='This admitted asker already belongs to the group.'))
+    invocation = ConversationService(store).seal(cid)['invocation_id']
+    attempt = store.create_attempt(invocation, 'unlinked-owner', 'fake-process', 2_000_000_000)
+    store.mark_attempt_running(attempt['attempt_id'])
+    operator.groups.control(group['group_id'], InquiryControl(action='stop', idempotency_key='stop-owned-unlinked'))
+    assert not await operator.step(group['group_id'])
+    assert supervisor.cancelled == [attempt['attempt_id']]
+    assert operator.inquiries.get(child['inquiry_id'])['state'] == 'stopped'
+    assert not operator.groups.get(group['group_id'])['stop_acknowledged']
+    store.finish_attempt(attempt['attempt_id'], state=AttemptState.interrupted,
+        failure_kind='operator_interruption', error_text='Planted stop settled.')
+    assert await operator.step(group['group_id'])
+    assert operator.groups.get(group['group_id'])['stop_acknowledged']
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+async def test_group_stop_retries_owned_cancellation_without_duplicate_interrupt(lattice_env):
+    store = lattice_env['store']
+    group, _ = setup_group(lattice_env, count=1)
+    supervisor = Supervisor()
+    operator = InquiryGroupOperator(store, supervisor)
+    cid = group['members'][0]['respondent_conversation_id']
+    conversations = ConversationStore(store)
+    conversations.send(cid, ConversationSend(expected_revision=1,
+        idempotency_key='group-cancel-owned-question', prompt='Retain the pending request.'))
+    invocation = ConversationService(store).seal(cid)['invocation_id']
+    attempt = store.create_attempt(invocation, 'owned-at-stop', 'fake-process', 2_000_000_000)
+    store.mark_attempt_running(attempt['attempt_id'])
+    operator.groups.control(group['group_id'], InquiryControl(action='stop', idempotency_key='group-stop-owner'))
+    await operator.step(group['group_id'])
+    revision = conversations.get(cid)['revision']
+    replacement = InquiryGroupOperator(store, supervisor)
+    await replacement.step(group['group_id'])
+    state = replacement.groups.get(group['group_id'])
+    assert not state['stop_failures'] and not state['stop_acknowledged']
+    assert supervisor.cancelled == [attempt['attempt_id']] * 2
+    assert conversations.get(cid)['revision'] == revision
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+async def test_member_stop_replay_does_not_cancel_later_direct_work(lattice_env):
+    store = lattice_env['store']
+    group, _ = setup_group(lattice_env, count=1)
+    supervisor = Supervisor()
+    operator = InquiryGroupOperator(store, supervisor)
+    assigned = await delegate(operator, group)
+    child = InquiryStore(store).get(assigned['inquiry_id'])
+    cid = child['respondent_conversation_id']
+    stop = InquiryGroupAction(operation='member_stop', member='m0',
+        expected_member_cursor=child['event_cursor'], rationale='Stop the asker and its current work.')
+    await operator.act(group['group_id'], stop, key='same-member-stop')
+    conversations = ConversationStore(store)
+    conversations.send(cid, ConversationSend(expected_revision=1,
+        idempotency_key='later-direct-question', prompt='My later direct question.'))
+    invocation = ConversationService(store).seal(cid)['invocation_id']
+    attempt = store.create_attempt(invocation, 'direct-after-stop', 'fake-process', 2_000_000_000)
+    store.mark_attempt_running(attempt['attempt_id'])
+    await operator.act(group['group_id'], stop, key='same-member-stop')
+    assert not supervisor.cancelled
 
 
 @pytest.mark.contract
