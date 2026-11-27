@@ -389,6 +389,33 @@ def parse_output(text: str) -> dict[str, Any]:
     raise AntigravityBoundaryError("Antigravity response did not contain one JSON object")
 
 
+def web_observations(frame: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expose native web progress without interpreting it as authority or delivery."""
+    event = frame.get("event")
+    if event == "init":
+        session, details = frame.get("conversation_id"), frame.get("init")
+        if isinstance(session, str) and session and isinstance(details, dict):
+            model, tools = details.get("model"), details.get("tools")
+            if isinstance(model, str) and model and isinstance(tools, list) and all(isinstance(tool, str) for tool in tools):
+                return [{"kind": "session", "session_id": session, "model": model, "advertised_tools": tools}]
+        return []
+    step = frame.get("step_update")
+    if event != "step_update" or not isinstance(step, dict) or step.get("step_type") != "tool":
+        return []
+    session, index = step.get("conversation_id"), step.get("step_index")
+    name, state, info = step.get("tool_name"), step.get("state"), step.get("tool_info")
+    if (not isinstance(session, str) or not session or type(index) is not int or index < 0
+            or name not in ("search_web", "read_url", "read_url_content") or state not in ("ACTIVE", "DONE")
+            or not isinstance(info, dict) or info.get("name") != name):
+        return []
+    arguments = info.get("parameters")
+    target = arguments.get("query" if name == "search_web" else "url") if isinstance(arguments, dict) else None
+    if not isinstance(target, str) or not target.strip():
+        return []
+    return [{"kind": "tool-progress", "id": f"{session}:{index}", "name": name, "native_state": state,
+             "arguments": arguments, "output_exposed": "output" in info and info["output"] is not None}]
+
+
 def parse_stream_output(raw: bytes) -> dict[str, Any]:
     """Accept the single successful native result, never a step's JSON content.
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .canonical import sha256_json, strict_json_loads
 from .execution.providers.claude import is_synthetic_error
+from .execution.providers.antigravity import web_observations as antigravity_web_observations
 from .execution.providers.muse_observations import normalize as normalize_muse
 from .execution.provider_evidence import CONTRACT
 from .store import LatticeConflict
@@ -686,7 +687,8 @@ class ObservationStore:
             source_seq = (latest or {}).get('source_seq', 0)
             source_offset = (latest or {}).get('source_offset', 0)
             pinned_version = self._version(conn, attempt_id, 'attempt.chunk')
-            attempt = conn.execute('SELECT a.invocation_id,i.project_id FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?', (attempt_id,)).fetchone()
+            attempt = conn.execute("""SELECT a.invocation_id,i.project_id,json_extract(i.route_json,'$.provider') AS provider
+                FROM attempts a JOIN invocations i USING(invocation_id) WHERE attempt_id=?""", (attempt_id,)).fetchone()
         state = {'frontier':frontier}
 
         def scan():
@@ -788,6 +790,8 @@ class ObservationStore:
                                 try:
                                     message = strict_json_loads(line.decode('utf-8', errors='strict'))
                                     records = normalize(message) if isinstance(message, dict) else []
+                                    if isinstance(message, dict) and attempt['provider'] == 'google':
+                                        records.extend(antigravity_web_observations(message))
                                     framing = 'json-object' if isinstance(message, dict) else 'nonobject'
                                 except (UnicodeDecodeError, ValueError, RecursionError):
                                     records = []

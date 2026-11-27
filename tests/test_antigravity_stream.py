@@ -25,10 +25,16 @@ SESSION = '00000000-0000-4000-8000-000000000001'
 URL = 'https://example.invalid/qualification-sentinel'
 INIT = {'event': 'init', 'conversation_id': SESSION, 'init': {}}
 STEP = {'event': 'step_update', 'step_update': {
-    'conversation_id': SESSION, 'step_index': 1, 'state': 'completed',
+    'conversation_id': SESSION, 'step_index': 1, 'state': 'DONE',
     'step_type': 'tool', 'tool_name': 'read_url',
     'tool_info': {'name': 'read_url', 'parameters': {'url': URL}, 'output': 'EXPOSED-PAGE-SENTINEL café\u2028tail'},
 }}
+SEARCH_STARTED = {'event': 'step_update', 'step_update': {
+    'conversation_id': SESSION, 'step_index': 2, 'state': 'ACTIVE',
+    'step_type': 'tool', 'tool_name': 'search_web',
+    'tool_info': {'name': 'search_web', 'parameters': {'query': 'public acoustic prior art'}},
+}}
+SEARCH_DONE = {'event': 'step_update', 'step_update': {**SEARCH_STARTED['step_update'], 'state': 'DONE'}}
 
 
 def terminal(payload=None, **kwargs):
@@ -262,7 +268,8 @@ def test_new_operator_reads_prior_round_and_interrupted_step_bytes_from_durable_
                 cancel.set()
 
         if ordinal == 1:
-            payload, root = run_native_fixture(tmp_path, monkeypatch, wire(INIT, STEP, terminal()), prompt=f'request {ordinal}', on_journal=on_journal, on_chunk=on_chunk)
+            native_init = {**INIT, 'init': {'model': route.model, 'tools': ['search_web', 'read_url_content', 'finish']}}
+            payload, root = run_native_fixture(tmp_path, monkeypatch, wire(native_init, SEARCH_STARTED, SEARCH_DONE, STEP, terminal()), prompt=f'request {ordinal}', on_journal=on_journal, on_chunk=on_chunk)
             store.finish_successful_attempt(attempt['attempt_id'], response=json.dumps(payload), artifacts=[], journal_path=str(root), runtime_receipt={'fixture': 'not-native-qualification'})
         else:
             with pytest.raises(adapters.SubscriptionInvocationFailed) as failure:
@@ -289,3 +296,17 @@ def test_new_operator_reads_prior_round_and_interrupted_step_bytes_from_durable_
         assert step['parameters']['url'] == URL
         assert step['output'] == 'EXPOSED-PAGE-SENTINEL café\u2028tail'
     assert observations.index_status(attempts[1])['state'] == 'pending'  # partial tail remains bytes
+    events = ConversationStore(replacement).observations(identity)['items']
+    indexed = {e['subject_id']: [] for e in events}
+    for e in events:
+        if e['event_type'] == 'attempt.observation':
+            indexed[e['subject_id']].extend(e['payload']['records'])
+    sessions = [item for item in indexed[attempts[0]] if item['kind'] == 'session']
+    assert sessions == [{'kind': 'session', 'session_id': SESSION, 'model': route.model,
+                         'advertised_tools': ['search_web', 'read_url_content', 'finish']}]
+    searches = [item for item in indexed[attempts[0]] if item.get('name') == 'search_web']
+    assert [(r['native_state'], r['output_exposed']) for r in searches] == [('ACTIVE', False), ('DONE', False)]
+    assert searches[0]['id'] == searches[1]['id'] == SESSION + ':2'
+    assert searches[1]['arguments'] == {'query': 'public acoustic prior art'}
+    assert indexed[attempts[1]] == [{'kind': 'tool-progress', 'id': SESSION + ':1', 'name': 'read_url',
+                                    'native_state': 'DONE', 'arguments': {'url': URL}, 'output_exposed': True}]
