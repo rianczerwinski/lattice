@@ -217,6 +217,56 @@ def test_qualified_result_transition_keeps_the_already_installed_restore_after_h
     assert owner.SHIM.read_bytes() == previous
 
 
+@pytest.mark.parametrize('predecessor_fault', [None, 'validator', 'installer'])
+def test_restore_changing_rollback_verifies_the_retained_handoff(case, predecessor_fault):
+    owner, original, root = case
+    legacy = original['predecessor']
+    delivery = bridge.load_delivery(legacy['path'], legacy['sha256'])
+    live_validator = root / 'historical-handoff-validator.py'
+    live_validator.write_bytes(Path(delivery['validator']).read_bytes())
+    delivery['installer_handoff']['validator'] = str(live_validator)
+    if predecessor_fault == 'validator':
+        wrong = root / 'other-bound-validator.py'
+        wrong.write_text('# Bound to this delivery but never qualified for the handoff.\n')
+        delivery['sources'].append({'ref': str(wrong), 'sha256': sha(wrong)})
+        delivery['validator'] = str(wrong)
+    legacy_path = root / 'legacy-delivery.json'
+    legacy_path.write_text(json.dumps(delivery))
+    legacy = {'path': str(legacy_path), 'sha256': sha(legacy_path)}
+    owner.SHIM.write_bytes(bridge.dispatcher(legacy['path'], legacy['sha256'], delivery))
+    _, without_result, with_result = result_extension({'predecessor': legacy}, root)
+    result_plan = publication.prepare(bridge, owner.SHIM, without_result, with_result)
+    publication.transition(owner, bridge, result_plan, 'publish')
+    installed = owner.SHIM.read_bytes()
+    live_validator.write_text('# New validator generation.\n')
+    successor = {key: original['successor'][key] for key in ('path', 'sha256')}
+    if predecessor_fault:
+        if predecessor_fault == 'installer':
+            Path(delivery['installer_handoff']['installer']).write_text('def install_links(): pass\n')
+        with pytest.raises(ValueError, match='qualified ordinary installer handoff differs'):
+            publication.prepare(bridge, owner.SHIM, with_result, successor)
+        assert owner.SHIM.read_bytes() == installed
+        return
+
+    restore_plan = publication.prepare(bridge, owner.SHIM, with_result, successor)
+    extension = restore_plan['successor']['work_result']
+    assert extension == with_result['work_result']
+    del restore_plan['successor']['work_result']
+    with pytest.raises(ValueError, match='remove the retained work result reader'):
+        publication.transition(owner, bridge, restore_plan, 'publish')
+    assert owner.SHIM.read_bytes() == installed
+    restore_plan['successor']['work_result'] = extension
+
+    publication.transition(owner, bridge, restore_plan, 'publish')
+    assert invoke(owner.SHIM, 'restore') == 'after\n'
+    assert json.loads(invoke(owner.SHIM, 'work', 'result')) == ['result', 'work', 'result']
+    (root / 'after' / 'entry.py').write_text('raise RuntimeError("broken successor")\n')
+    publication.transition(owner, bridge, restore_plan, 'rollback')
+    assert owner.SHIM.read_bytes() == installed
+    assert invoke(owner.SHIM, 'restore') == 'before\n'
+    assert json.loads(invoke(owner.SHIM, 'work', 'result')) == ['result', 'work', 'result']
+
+
 def test_result_entry_binds_its_client_before_package_initialization(tmp_path):
     root = tmp_path.resolve()
     runtime = root / 'runtime'

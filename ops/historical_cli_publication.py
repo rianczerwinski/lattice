@@ -13,7 +13,7 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def require_handoff(bridge, delivery):
+def require_handoff(bridge, delivery, *, retained=False):
     required = delivery['installer_handoff']
     installer = bridge.exact(required['installer'])
     validator = bridge.exact(required['validator'])
@@ -21,9 +21,17 @@ def require_handoff(bridge, delivery):
     nodes = [node for node in ast.parse(text).body
              if isinstance(node, ast.FunctionDef) and node.name == 'install_links']
     if (len(nodes) != 1
-            or digest(ast.get_source_segment(text, nodes[0]).encode()) != required['install_links_sha256']
-            or digest(validator.read_bytes()) != required['validator_sha256']):
+            or digest(ast.get_source_segment(text, nodes[0]).encode()) != required['install_links_sha256']):
         raise ValueError('qualified ordinary installer handoff differs')
+    if digest(validator.read_bytes()) == required['validator_sha256']:
+        return
+    # The predecessor already binds its frozen runtime verifier through _binding.
+    # Keep the live installer check and require the exact historically reviewed bytes.
+    if retained:
+        archive_validator = bridge.exact(delivery['validator'])
+        if digest(archive_validator.read_bytes()) == required['validator_sha256']:
+            return
+    raise ValueError('qualified ordinary installer handoff differs')
 
 
 def _binding(bridge, reference):
@@ -53,6 +61,7 @@ def prepare(bridge, destination, predecessor, successor):
     before, old = _binding(bridge, predecessor)
     after, new = _binding(bridge, successor)
     if not _same_restore(predecessor, successor):
+        require_handoff(bridge, before, retained=True)
         require_handoff(bridge, after)
     for key in ('fallback', 'axisvi_root', 'outport_bin'):
         if before[key] != after[key]:
@@ -80,6 +89,8 @@ def preflight(owner, bridge, plan, action):
     changes_restore = not _same_restore(plan['predecessor'], plan['successor'])
     if old != bodies['predecessor']:
         raise ValueError('reconstructed predecessor differs')
+    if changes_restore:
+        require_handoff(bridge, before, retained=True)
     if action == 'publish':
         if 'work_result' in plan['predecessor'] and 'work_result' not in plan['successor']:
             raise ValueError('publication would remove the retained work result reader')
@@ -91,11 +102,6 @@ def preflight(owner, bridge, plan, action):
                 raise ValueError('CLI-only publication changes ordinary routing: '+key)
         if changes_restore:
             require_handoff(bridge, after)
-    else:
-        # A broken new dependency must not strand a healthy retained route.
-        # Only its sealed dispatcher bytes identify the rollback source.
-        if changes_restore:
-            require_handoff(bridge, before)
     if owner.read_maintenance_record() is not None:
         raise ValueError('active native maintenance prevents CLI-only publication')
     info = destination.lstat()
