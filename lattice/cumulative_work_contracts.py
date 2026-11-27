@@ -238,6 +238,7 @@ class WorkReserveV1(StrictModel):
 
 class WorkRefreshV1(StrictModel):
     expected_revision: int = Field(ge=1)
+    reuse_completed: bool = Field(default=False, strict=True)
 
 
 class WorkClaimV1(StrictModel):

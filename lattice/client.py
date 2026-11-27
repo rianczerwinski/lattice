@@ -164,6 +164,8 @@ class LatticeClient:
         payload = request.model_dump(mode="json") if hasattr(request, "model_dump") else request
         timeout = 35.0
         if action == "refresh":
+            if isinstance(payload, dict) and payload.get("reuse_completed") is False:
+                payload = {key: value for key, value in payload.items() if key != "reuse_completed"}
             # The refresh request carries the revision. The server owns the
             # saved query/source roster, so bound observation by its legal maximum.
             max_query = WORK_MATERIAL_COLLECTION_STEP_TIMEOUT_SECONDS

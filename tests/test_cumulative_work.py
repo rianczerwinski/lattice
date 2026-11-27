@@ -744,6 +744,109 @@ def test_collection_age_includes_later_query_delay(lattice_env, monkeypatch):
     assert item["coverage"]["collection_started_epoch"] == 1_000_000
 
 
+def test_cli_coverage_repair_retains_only_matching_complete_observations(lattice_env, monkeypatch, tmp_path, capsys):
+    from argparse import ArgumentParser
+    from lattice.canonical import canonical_bytes, sha256_bytes
+    from lattice.client import LatticeClient
+    from lattice.contracts import BlockStatus
+    from lattice.cumulative_work import OctopusCorpusSearch
+    from lattice.cumulative_work_cli import add_parser
+
+    clock = [1_000_000]
+    repaired = [False]
+    dispatched = []
+    original_request = OctopusCorpusSearch.request_for
+    monkeypatch.setattr('lattice.cumulative_work.time.time', lambda: clock[0])
+
+    def request_for(query, top):
+        request = original_request(query, top)
+        if query == 'changed wire request' and repaired[0]:
+            request['query']['should'][0]['query'] = 'corrected scholarly phrase'
+        return request
+
+    def search(_self, query, top):
+        request = request_for(query, top)
+        dispatched.append((query, request['query']['should'][0]['query']))
+        observed = (failed_search(query, top) if query == 'unfinished result' and not repaired[0]
+                    else successful_search([{'conversation_id': query, 'title': query}])(query, top))
+        return {**observed, 'http_status': 200, 'request': request,
+                'request_sha256': sha256_bytes(canonical_bytes(request))}
+
+    monkeypatch.setattr(OctopusCorpusSearch, 'request_for', staticmethod(request_for))
+    monkeypatch.setattr(OctopusCorpusSearch, '__call__', search)
+    token = ensure_cli_token(lattice_env['config'].operator_token)
+    headers = {'Authorization': f'Bearer {token}', 'Host': '127.0.0.1:9010'}
+    app = create_app(lattice_env['config'])
+    parser = ArgumentParser()
+    add_parser(parser.add_subparsers(dest='command', required=True))
+    value = proposal('repair-native-coverage')
+    value.search_queries = ['retained result', 'changed wire request', 'unfinished result']
+    value.corpus.max_coverage_age_seconds = 60
+    operator_requests = []
+
+    with TestClient(app, base_url='http://127.0.0.1:9010', headers=headers) as http:
+        def local_request(_self, method, path, payload=None, **_kwargs):
+            operator_requests.append(payload)
+            response = http.request(method, path, json=payload)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        client = LatticeClient('http://127.0.0.1:9010', token, '127.0.0.1:9010')
+        monkeypatch.setattr(LatticeClient, 'from_environment', lambda: client)
+        monkeypatch.setattr(LatticeClient, '_request', local_request)
+        assert http.get('/api/v1/work/status').json()['coverage_reuse_complete'] is True
+        created = client.work_propose(value)
+        assert created['coverage_receipt']['complete'] is False
+        assert dispatched == [(query, query) for query in value.search_queries]
+        historical = created['coverage_receipt']['generated_object']['sources'][1]
+        request_path = tmp_path / 'repair.json'
+
+        def refresh(item, reuse):
+            control = {'expected_revision': item['revision']}
+            if reuse:
+                control['reuse_completed'] = True
+            request_path.write_text(json.dumps(control))
+            args = parser.parse_args(['work', 'refresh', item['work_id'], '--request', str(request_path), '--json'])
+            assert args.handler(args) == 0
+            assert operator_requests[-1] == control
+            return json.loads(capsys.readouterr().out)
+
+        repaired[0] = True
+        clock[0] += 15
+        dispatched.clear()
+        successor = refresh(created, True)
+        assert dispatched == [('changed wire request', 'corrected scholarly phrase'), ('unfinished result', 'unfinished result')]
+        assert successor['coverage_receipt']['complete'] is True
+        retained = successor['coverage_receipt']['reused_observations']
+        assert retained == [{'block_id': historical['ref'].split('/')[1], 'sha256': historical['sha256']}]
+        assert successor['coverage_receipt']['collection_started_epoch'] == 1_000_000
+        assert len(successor['coverage_receipt']['candidates']) == 3
+        dispatched.clear()
+        repeated = refresh(successor, True)
+        assert not dispatched and len(repeated['coverage_receipt']['reused_observations']) == 3
+        assert repeated['coverage_receipt']['collection_started_epoch'] == 1_000_000
+
+        # The inherited result expires at its original time, while the two
+        # repaired replies remain fresh. No repair can reset that clock.
+        clock[0] += 46
+        renewed = refresh(repeated, True)
+        assert dispatched == [('retained result', 'retained result')]
+        assert len(renewed['coverage_receipt']['reused_observations']) == 2
+        assert renewed['coverage_receipt']['collection_started_epoch'] == 1_000_015
+        questioned = renewed['coverage_receipt']['generated_object']['sources'][2]['ref'].split('/')[1]
+        lattice_env['store'].set_block_status(questioned, BlockStatus.disputed)
+        dispatched.clear()
+        checked = refresh(renewed, True)
+        assert dispatched == [('changed wire request', 'corrected scholarly phrase')]
+        assert len(checked['coverage_receipt']['reused_observations']) == 2
+        assert questioned not in {member['block_id'] for member in checked['coverage_receipt']['reused_observations']}
+        dispatched.clear()
+        ordinary = refresh(checked, False)
+        assert 'reused_observations' not in ordinary['coverage_receipt']
+        assert dispatched == [('retained result', 'retained result'), ('changed wire request', 'corrected scholarly phrase'),
+                              ('unfinished result', 'unfinished result')]
+
+
 def test_work_client_waits_for_sequential_queries(monkeypatch):
     from lattice.client import LatticeClient
     from lattice.cumulative_work_contracts import WorkMaterialSourceV1

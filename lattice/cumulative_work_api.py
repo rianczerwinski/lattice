@@ -47,7 +47,8 @@ def cumulative_work_router(store: LatticeStore) -> APIRouter:
 
     @router.post("/{work_id}/refresh")
     async def refresh(work_id: str, value: WorkRefreshV1):
-        return await asyncio.to_thread(registry.refresh, work_id, expected_revision=value.expected_revision)
+        return await asyncio.to_thread(registry.refresh, work_id, expected_revision=value.expected_revision,
+                                       reuse_completed=value.reuse_completed)
 
     @router.post("/{work_id}/reserve")
     async def reserve(work_id: str, value: WorkReserveV1):

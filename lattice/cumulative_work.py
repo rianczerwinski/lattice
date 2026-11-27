@@ -22,7 +22,9 @@ from typing import Any, Callable
 from .canonical import canonical_bytes, generated_object, opaque_id, sha256_bytes, stamp, strict_json_loads
 from .contracts import BlockStatus, ContextBlockCreate, EdgeRelation
 from .cumulative_work_contracts import (
+    MAX_WORK_CORPUS_SOURCES,
     MAX_WORK_DISPOSITIONS,
+    MAX_WORK_QUERIES,
     WORK_CORPUS_QUERY_TIMEOUT_SECONDS,
     WORK_CORPUS_SEMANTIC_TOP,
     WORK_CORPUS_DELIVERY_LIMIT,
@@ -632,7 +634,7 @@ class CumulativeWorkRegistry:
             return self.refresh(work_id, expected_revision=current["revision"])
         return current
 
-    def refresh(self, work_id: str, *, expected_revision: int) -> dict[str, Any]:
+    def refresh(self, work_id: str, *, expected_revision: int, reuse_completed: bool = False) -> dict[str, Any]:
         locks = self.store.config.data_root / 'work-coverage-locks'
         locks.mkdir(exist_ok=True, mode=0o700)
         with (locks / sha256_bytes(work_id.encode())).open('a') as lock:
@@ -640,9 +642,77 @@ class CumulativeWorkRegistry:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise LatticeConflict('this work already has an active coverage collector; inspect its retained observations') from error
-            return self._refresh(work_id, expected_revision=expected_revision)
+            return self._refresh(work_id, expected_revision=expected_revision, reuse_completed=reuse_completed)
 
-    def _observe_search(self, work_id, expected_revision, proposal, source, query, blocked_by=None, *, lexical=False):
+    def _prior_completed_observations(self, document):
+        if document['coverage'] is None:
+            return {}
+        coverage = self._read_coverage(document)
+        if coverage['contract_version'] != 'CumulativeWorkCoverage/3.0':
+            return {}
+        sources = coverage['generated_object']['sources']
+        if len(sources) > 1 + 2 * MAX_WORK_CORPUS_SOURCES * MAX_WORK_QUERIES:
+            raise LatticeConflict('retained coverage exceeds the declared observation limit')
+        prefix = 'lattice:cumulative-work-observation/' + document['work_id'] + '/'
+        matches = {}
+        with self.store._connect() as conn:
+            for reference in sources:
+                kind, _, block_id = reference['ref'].partition('/')
+                if kind != 'lattice:block':
+                    continue
+                row = conn.execute('''SELECT b.block_id,b.content_sha256,b.source_ref,b.transformation_json
+                    FROM context_blocks b JOIN block_status s ON s.block_id=b.block_id
+                    WHERE b.block_id=? AND b.project_id=? AND b.semantic_type='cumulative-work-corpus-search'
+                    AND b.issuer_kind='cumulative-work-registry' AND b.issuer_ref='CumulativeWork/1.0'
+                    AND s.status='active' ''', (block_id, PROJECT_ID)).fetchone()
+                if row is None:
+                    continue
+                if not row['source_ref'].startswith(prefix) or row['content_sha256'] != reference['sha256']:
+                    raise LatticeConflict('retained corpus observation differs from the prior coverage binding')
+                hints = strict_json_loads(row['transformation_json'])
+                if hints.get('http_status') == 200:
+                    matches.setdefault((hints['query'], hints['request_sha256']), []).append(dict(row))
+        return matches
+
+    def _borrow_observation(self, conn, rows, intent, proposal, validate, *, lexical):
+        refreshed_intent = {key: value for key, value in intent.items() if key != 'revision'}
+        for row in rows:
+            status = conn.execute('SELECT status FROM block_status WHERE block_id=?', (row['block_id'],)).fetchone()
+            if status is None or status['status'] != 'active':
+                continue
+            saved = strict_json_loads(self.store.blobs.get(row['content_sha256']))
+            observation = saved.get('observation', {})
+            epoch, fact = observation.get('collection_started_epoch'), observation.get('intent_block')
+            if type(epoch) is not int or not 0 <= int(time.time()) - epoch <= proposal.corpus.max_coverage_age_seconds:
+                continue
+            if not isinstance(fact, dict):
+                raise LatticeConflict('retained search is missing its request evidence')
+            original = conn.execute('''SELECT b.content_sha256 FROM context_blocks b JOIN block_status s ON s.block_id=b.block_id
+                WHERE b.block_id=? AND b.project_id=? AND b.semantic_type='cumulative-work-search-intent'
+                AND b.source_ref=? AND b.issuer_kind='cumulative-work-registry' AND b.issuer_ref='CumulativeWork/1.0'
+                AND s.status='active' ''', (fact['block_id'], PROJECT_ID, row['source_ref'] + '/intent')).fetchone()
+            if original is None:
+                continue
+            if original['content_sha256'] != fact['sha256']:
+                raise LatticeConflict('retained search request digest does not match its original evidence')
+            captured = strict_json_loads(self.store.blobs.get(fact['sha256']))
+            captured_revision = captured.pop('revision', None)
+            if (type(captured_revision) is not int or not 1 <= captured_revision < intent['revision']
+                    or canonical_bytes(captured) != canonical_bytes(refreshed_intent)):
+                continue
+            if (saved.get('query') != intent['query'] or saved.get('http_status') != 200
+                    or canonical_bytes(saved.get('request')) != canonical_bytes(intent['request'])
+                    or saved.get('request_sha256') != sha256_bytes(canonical_bytes(intent['request']))
+                    or isinstance(intent['source'], dict) and saved.get('descriptor') != intent['source']):
+                raise LatticeConflict('retained corpus reply does not match its retained request')
+            complete = (material_corpus.lexical_complete(saved, max_results=proposal.corpus.max_results_per_query)
+                        if lexical else validate([saved], max_results=proposal.corpus.max_results_per_query)[2])
+            if complete:
+                return saved, {'block_id': row['block_id'], 'sha256': row['content_sha256']}, epoch
+        return None
+
+    def _observe_search(self, work_id, expected_revision, proposal, source, query, blocked_by=None, *, lexical=False,
+                        retained_rows=None):
         material = not isinstance(source, str)
         searcher = self.material_search if material else self.corpus_search
         top = proposal.corpus.max_results_per_query
@@ -678,10 +748,16 @@ class CumulativeWorkRegistry:
                             issue['code'] == material_corpus.RENDITION_GAP for issue in issues))
                     # An interrupted collection can retain the known reason a
                     # semantic request failed and continue its independent text
-                    # read. An explicit refresh of the published receipt uses a
-                    # new registry revision and observes both legs again.
+                    # read. An ordinary refresh uses a new registry revision
+                    # and observes both legs again.
                     if retained:
                         return saved, {'block_id': row['block_id'], 'sha256': row['content_sha256']}, epoch
+            if retained_rows:
+                key_for_reuse = (query, sha256_bytes(canonical_bytes(request)))
+                carried = self._borrow_observation(conn, retained_rows.get(key_for_reuse, ()), intent, proposal,
+                                                   validate, lexical=lexical)
+                if carried is not None:
+                    return carried
             started = int(time.time())
             intent_block = self._block(conn, semantic_type='cumulative-work-search-intent', content=canonical_bytes(intent),
                                        evidence_level='request-before-dispatch', source_ref=key + '/intent',
@@ -707,13 +783,14 @@ class CumulativeWorkRegistry:
                                 lookup_key=lookup_key)
         return search, block, started
 
-    def _refresh(self, work_id: str, *, expected_revision: int) -> dict[str, Any]:
+    def _refresh(self, work_id: str, *, expected_revision: int, reuse_completed: bool = False) -> dict[str, Any]:
         before = self.get(work_id, include_timeline=False, include_coverage=False)
         if before["revision"] != expected_revision:
             raise LatticeConflict("cumulative-work revision changed before coverage refresh")
         if before["state"] in TERMINAL_STATES:
             raise LatticeConflict("terminal cumulative work cannot refresh its admission coverage")
         proposal = WorkProposalV1.model_validate(before["intent"])
+        retained_rows = self._prior_completed_observations(before) if reuse_completed else {}
         # This boundary precedes every contributing observation, including slow
         # earlier queries. Publication cannot make the recovery evidence younger.
         collection_started_epoch = int(time.time())
@@ -723,7 +800,8 @@ class CumulativeWorkRegistry:
             lexical_fallback = False
             lexical_blocked_by = None
             for query in proposal.search_queries:
-                observation = self._observe_search(work_id, expected_revision, proposal, source, query, blocked_by)
+                observation = self._observe_search(work_id, expected_revision, proposal, source, query, blocked_by,
+                                                   retained_rows=retained_rows)
                 observations.append(observation)
                 status = observation[0].get('http_status')
                 if blocked_by is None and (status is None or status >= 500):
@@ -732,7 +810,8 @@ class CumulativeWorkRegistry:
                         and material_corpus.vector_gap(observation[0])):
                     lexical_fallback = True
                 if lexical_fallback and status != 200:
-                    partial = self._observe_search(work_id, expected_revision, proposal, source, query, lexical_blocked_by, lexical=True)
+                    partial = self._observe_search(work_id, expected_revision, proposal, source, query,
+                                                   lexical_blocked_by, lexical=True, retained_rows=retained_rows)
                     observations.append(partial)
                     partial_status = partial[0].get('http_status')
                     if lexical_blocked_by is None and (partial_status is None or partial_status >= 500):
@@ -799,6 +878,9 @@ class CumulativeWorkRegistry:
                 "candidates": candidates,
                 "issues": [*registry["issues"], *corpus_issues, *admission_issues],
             }
+            if reuse_completed:
+                prior_ids = {row['block_id'] for group in retained_rows.values() for row in group}
+                coverage_body['reused_observations'] = [block for block in response_blocks if block['block_id'] in prior_ids]
             coverage_document = {
                 "generated_object": generated_object(
                     kind="lattice.cumulative-work-coverage",
@@ -1255,5 +1337,6 @@ class CumulativeWorkRegistry:
             "supported_corpus_sources": ["octopus", "octopus-materials"],
             "material_source_qualification": "explicit declared scope; complete native text/vector coverage required per proposal",
             "material_partial_discovery": {"mode": material_corpus.LEXICAL_MODE, "trigger": material_corpus.VECTOR_GAP},
+            "coverage_reuse_complete": True,
         }
 
