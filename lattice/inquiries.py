@@ -111,7 +111,7 @@ class InquiryStore:
         fallible boundary during which another assignment can acquire control.
         """
         for row in conn.execute("""SELECT subject_id,payload_json FROM events
-                WHERE event_type='inquiry.created' AND
+                WHERE subject_type='inquiry' AND event_type='inquiry.created' AND
                 (json_extract(payload_json,'$.operator_conversation_id')=? OR
                  json_extract(payload_json,'$.respondent_conversation_id')=?)""",
                 (conversation_id, conversation_id)):
@@ -225,7 +225,7 @@ class InquiryStore:
 
     def list(self, project_id=None):
         with self.store._connect() as conn:
-            sql = "SELECT subject_id FROM events WHERE event_type='inquiry.created'"
+            sql = "SELECT subject_id FROM events INDEXED BY events_subject_seq WHERE subject_type='inquiry' AND event_type='inquiry.created'"
             rows = conn.execute(sql + (' AND project_id=?' if project_id else ''), (project_id,) if project_id else ()).fetchall()
         return [self.get(r[0]) for r in rows]
 

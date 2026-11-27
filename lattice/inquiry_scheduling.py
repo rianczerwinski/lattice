@@ -18,7 +18,9 @@ class InquiryAdmissionDeferred(RuntimeError):
 
 
 def _groups(conn, project_id):
-    for row in conn.execute("SELECT subject_id,payload_json FROM events WHERE subject_type='inquiry-group' "
+    # Both predicates are selective in small fixtures. In a large project the
+    # project index includes all provider output; seek the metadata namespace.
+    for row in conn.execute("SELECT subject_id,payload_json FROM events INDEXED BY events_subject_seq WHERE subject_type='inquiry-group' "
             "AND event_type='inquiry-group.created' AND project_id=? ORDER BY seq", (project_id,)):
         request = json.loads(row['payload_json'])['request']
         yield row['subject_id'], request
@@ -43,7 +45,7 @@ def _scope(conn, group_id, request):
             operators.append(payload['operator_conversation_id'])
         else:
             settings = payload
-    for row in conn.execute("SELECT payload_json FROM events WHERE subject_type='inquiry' "
+    for row in conn.execute("SELECT payload_json FROM events INDEXED BY events_subject_seq WHERE subject_type='inquiry' "
             "AND event_type='inquiry.created' AND project_id=?", (request['project_id'],)):
         payload = json.loads(row['payload_json'])
         if payload['respondent_conversation_id'] in respondents:

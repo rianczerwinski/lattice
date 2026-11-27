@@ -99,7 +99,7 @@ class InquiryGroupStore:
 
     def _assert_available(self, conn, conversation_id, *, group_id=None, parent_conversation_id=None):
         for row in conn.execute("""SELECT subject_id,event_type,payload_json FROM events
-                WHERE event_type IN ('inquiry-group.created','inquiry-group.member-created',
+                WHERE subject_type='inquiry-group' AND event_type IN ('inquiry-group.created','inquiry-group.member-created',
                     'inquiry-group.operator-bound')"""):
             payload = json.loads(row['payload_json'])
             if row['event_type'] == 'inquiry-group.operator-bound':
@@ -158,7 +158,7 @@ class InquiryGroupStore:
         with self.store.transaction() as conn:
             # Reserve membership before provisioning. A crash leaves an explicit
             # resumable configuration, never an unowned billed operator.
-            previous = conn.execute("SELECT payload_json FROM events WHERE event_type='inquiry-group.created' AND subject_id=?", (gid,)).fetchone()
+            previous = conn.execute("SELECT payload_json FROM events WHERE subject_type='inquiry-group' AND event_type='inquiry-group.created' AND subject_id=?", (gid,)).fetchone()
             if previous is None:
                 for member in value.members:
                     target = self.conversations.get(member.respondent_conversation_id, limit=1)
@@ -179,7 +179,7 @@ class InquiryGroupStore:
 
     def list(self, project_id=None):
         with self.store._connect() as conn:
-            rows = conn.execute("SELECT subject_id FROM events WHERE subject_type='inquiry-group' AND event_type='inquiry-group.created'" +
+            rows = conn.execute("SELECT subject_id FROM events INDEXED BY events_subject_seq WHERE subject_type='inquiry-group' AND event_type='inquiry-group.created'" +
                 (' AND project_id=?' if project_id else ''), (project_id,) if project_id else ()).fetchall()
         return [self.get(r[0]) for r in rows]
 

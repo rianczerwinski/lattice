@@ -4,6 +4,7 @@ The provider helper supplies planted replies independently of operator claims;
 no model/network execution is required to exercise the actual ledger controls.
 """
 import json
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +46,39 @@ def setup(env, *, count=2):
         operator_route=InquiryCreate.model_fields['operator_route'].default_factory(), members=members,
         idempotency_key='test-inquiry-group')
     return InquiryGroupStore(env['store']).create(request), request
+
+
+@pytest.mark.oracle
+def test_group_admission_seeks_owned_namespaces_through_unrelated_history(lattice_env, monkeypatch):
+    store = lattice_env['store']
+    project = lattice_env['project']['project_id']
+    with store.transaction() as conn:
+        for i in range(12000):
+            store._event(conn, project_id=project, event_type='diagnostic.noise',
+                subject_type='diagnostic', subject_id=f'unrelated-{i}', payload={})
+    original = store._connect
+
+    @contextmanager
+    def bounded_connection():
+        with original() as conn:
+            callbacks = 0
+
+            def progress():
+                nonlocal callbacks
+                callbacks += 1
+                return int(callbacks > 300)
+
+            conn.set_progress_handler(progress, 100)
+            yield conn
+
+    monkeypatch.setattr(store, '_connect', bounded_connection)
+    group, request = setup(lattice_env, count=1)
+    records = InquiryGroupStore(store)
+    assert group['state'] == 'active' and group['operator_conversation_id']
+    assert group['members'][0]['key'] == 'm0'
+    assert records.create(request) == group
+    assert records.list(project) == [group]
+    assert InquiryStore(store).list(project) == []
 
 
 async def actor(env, group, op):
