@@ -220,7 +220,28 @@ class CumulativeWorkRegistry:
         )
 
     @staticmethod
-    def _current_rows(conn) -> list[dict[str, Any]]:
+    def _decode_current(row) -> dict[str, Any]:
+        if row["artifact_id"] is None:
+            raise LatticeConflict("latest cumulative-work generation is missing its artifact")
+        payload = strict_json_loads(row["payload_json"])
+        document = strict_json_loads(row["generated_json"])
+        if not isinstance(payload, dict) or not isinstance(document, dict):
+            raise LatticeConflict("cumulative-work history contains a malformed generation")
+        envelope = document.get("generated_object")
+        if not isinstance(envelope, dict) or envelope.get("artifact_id") != row["artifact_id"] or envelope.get("subject") != row["work_id"]:
+            raise LatticeConflict("cumulative-work generation identity disagrees with its ledger event")
+        if payload.get("content_sha256") != row["content_sha256"] or sha256_bytes(canonical_bytes(document)) != row["content_sha256"]:
+            raise LatticeConflict("cumulative-work generation bytes disagree with their ledger event")
+        return {
+            "work_id": row["work_id"],
+            "event_seq": row["seq"],
+            "artifact_id": row["artifact_id"],
+            "content_sha256": row["content_sha256"],
+            "document": document,
+        }
+
+    @classmethod
+    def _current_rows(cls, conn) -> list[dict[str, Any]]:
         rows = conn.execute(
             """SELECT e.subject_id AS work_id,e.seq,e.payload_json,a.artifact_id,a.content_sha256,a.generated_json
                FROM events e
@@ -230,36 +251,27 @@ class CumulativeWorkRegistry:
                    WHERE subject_type=? AND event_type=?
                    GROUP BY subject_id
                ) latest ON latest.seq=e.seq
-               JOIN artifacts a ON a.artifact_id=json_extract(e.payload_json,'$.artifact_id')
+               LEFT JOIN artifacts a ON a.artifact_id=json_extract(e.payload_json,'$.artifact_id')
                ORDER BY e.seq""",
             (SUBJECT_TYPE, GENERATION_EVENT),
         )
-        result: list[dict[str, Any]] = []
-        for row in rows:
-            payload = strict_json_loads(row["payload_json"])
-            document = strict_json_loads(row["generated_json"])
-            if not isinstance(payload, dict) or not isinstance(document, dict):
-                raise LatticeConflict("cumulative-work history contains a malformed generation")
-            envelope = document.get("generated_object")
-            if not isinstance(envelope, dict) or envelope.get("artifact_id") != row["artifact_id"] or envelope.get("subject") != row["work_id"]:
-                raise LatticeConflict("cumulative-work generation identity disagrees with its ledger event")
-            if payload.get("content_sha256") != row["content_sha256"] or sha256_bytes(canonical_bytes(document)) != row["content_sha256"]:
-                raise LatticeConflict("cumulative-work generation bytes disagree with their ledger event")
-            result.append({
-                "work_id": row["work_id"],
-                "event_seq": row["seq"],
-                "artifact_id": row["artifact_id"],
-                "content_sha256": row["content_sha256"],
-                "document": document,
-            })
-        return result
+        return [cls._decode_current(row) for row in rows]
 
     @classmethod
     def _current_in_transaction(cls, conn, work_id: str) -> dict[str, Any]:
-        for item in cls._current_rows(conn):
-            if item["work_id"] == work_id:
-                return item
-        raise LatticeNotFound(work_id)
+        # Seek the last event for this work before validating its artifact. A
+        # missing latest artifact must fail instead of exposing an older head.
+        row = conn.execute(
+            """SELECT e.subject_id AS work_id,e.seq,e.payload_json,a.artifact_id,a.content_sha256,a.generated_json
+               FROM events e INDEXED BY events_subject_seq
+               LEFT JOIN artifacts a ON a.artifact_id=json_extract(e.payload_json,'$.artifact_id')
+               WHERE e.subject_type=? AND e.subject_id=? AND e.event_type=?
+               ORDER BY e.seq DESC LIMIT 1""",
+            (SUBJECT_TYPE, work_id, GENERATION_EVENT),
+        ).fetchone()
+        if row is None:
+            raise LatticeNotFound(work_id)
+        return cls._decode_current(row)
 
     def _block(
         self,
@@ -1132,11 +1144,12 @@ class CumulativeWorkRegistry:
             self.store._insert_edge(conn, project_id=PROJECT_ID, relation=EdgeRelation.produced, source_type="cumulative-work", source_id=work_id, source_revision=published["content_sha256"], target_type="context-block", target_id=result_block["block_id"], target_revision=result_block["sha256"], metadata={"kind": value.result_kind, "outcome": value.outcome})
         return self.get(work_id)
 
-    def _timeline(self, work_id: str) -> list[dict[str, Any]]:
+    def _timeline(self, work_id: str, head_seq: int) -> list[dict[str, Any]]:
         with self.store._connect() as conn:
             rows = conn.execute(
-                "SELECT seq,payload_json,occurred_at FROM events WHERE subject_type=? AND subject_id=? AND event_type=? ORDER BY seq",
-                (SUBJECT_TYPE, work_id, GENERATION_EVENT),
+                "SELECT seq,payload_json,occurred_at FROM events INDEXED BY events_subject_seq "
+                "WHERE subject_type=? AND subject_id=? AND event_type=? AND seq<=? ORDER BY seq",
+                (SUBJECT_TYPE, work_id, GENERATION_EVENT, head_seq),
             )
             return [{"seq": row["seq"], "occurred_at": row["occurred_at"], **strict_json_loads(row["payload_json"])} for row in rows]
 
@@ -1152,7 +1165,7 @@ class CumulativeWorkRegistry:
         if include_coverage and result.get("coverage") is not None:
             result["coverage_receipt"] = self._read_coverage(result)
         if include_timeline:
-            result["timeline"] = self._timeline(work_id)
+            result["timeline"] = self._timeline(work_id, current["event_seq"])
         return result
 
     def list(self, *, state: str | None = None, scope_ref: str | None = None, query: str | None = None, limit: int = 100) -> dict[str, Any]:

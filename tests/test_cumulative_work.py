@@ -468,6 +468,72 @@ def test_generations_are_immutable_and_supersession_is_explicit(lattice_env):
     assert supersedes >= 2  # proposal -> coverage -> reservation
 
 
+def test_exact_head_seeks_one_work_and_shares_native_generation_checks(lattice_env, monkeypatch):
+    from lattice.store import LatticeNotFound
+
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, successful_search())
+    sibling = registry.propose(proposal("seek-sibling", subject="other research"))
+    chosen = registry.propose(proposal("seek-chosen"))
+    chosen = registry.reserve(chosen["work_id"], reserve_request(chosen))
+    chosen = registry.get(chosen["work_id"])
+    seen = []
+    decode = registry._decode_current
+
+    def decode_selected(row):
+        seen.append(row["work_id"])
+        return decode(row)
+
+    monkeypatch.setattr(CumulativeWorkRegistry, "_decode_current", staticmethod(decode_selected))
+    statements = []
+    with store._connect() as conn:
+        conn.set_trace_callback(statements.append)
+        current = registry._current_in_transaction(conn, chosen["work_id"])
+        conn.set_trace_callback(None)
+        assert current["event_seq"] == chosen["event_seq"]
+        assert current["artifact_id"] == chosen["current_artifact_id"]
+        assert seen == [chosen["work_id"]]
+        [statement] = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + statement)]
+        assert any("events_subject_seq (subject_type=? AND subject_id=? AND event_type=?)" in step for step in plan)
+        with pytest.raises(LatticeNotFound, match="work-not-registered"):
+            registry._current_in_transaction(conn, "work-not-registered")
+
+    with store.transaction() as conn:
+        store._event(conn, project_id="project_cumulative_work", event_type="work.generation-published",
+            subject_type="cumulative-work", subject_id=sibling["work_id"],
+            payload={"artifact_id": "artifact:missing", "revision": sibling["revision"] + 1, "content_sha256": "0" * 64})
+
+    assert registry.get(chosen["work_id"]) == chosen
+    with pytest.raises(LatticeConflict, match="latest cumulative-work generation is missing"):
+        registry.get(sibling["work_id"])
+    with pytest.raises(LatticeConflict, match="latest cumulative-work generation is missing"):
+        registry.list()
+
+
+def test_exact_work_timeline_is_pinned_before_a_concurrent_completion(lattice_env, monkeypatch):
+    registry = CumulativeWorkRegistry(lattice_env["store"], successful_search())
+    item = registry.propose(proposal("timeline-through-head"))
+    active = registry.reserve(item["work_id"], reserve_request(item))
+    active = registry.get(active["work_id"])
+    finish = WorkFinishV1(expected_revision=active["revision"], lease_id=active["lease"]["lease_id"],
+        outcome="completed", result_kind="result", summary="Finished", content="Accepted by the native writer.")
+    read_timeline = registry._timeline
+    completed = []
+
+    def complete_before_timeline(work_id, *head):
+        monkeypatch.setattr(registry, "_timeline", read_timeline)
+        completed.append(registry.finish(work_id, finish))
+        return read_timeline(work_id, *head)
+
+    monkeypatch.setattr(registry, "_timeline", complete_before_timeline)
+    observation = registry.get(item["work_id"])
+    assert completed[0]["revision"] > observation["revision"]
+    assert observation == active
+    assert observation["timeline"][-1]["seq"] == observation["event_seq"]
+    assert registry.get(item["work_id"]) == completed[0]
+
+
 def test_work_artifacts_and_receipts_enter_snapshot_blob_closure(lattice_env):
     registry = CumulativeWorkRegistry(lattice_env["store"], successful_search([{"id": "prior-corpus"}]))
     item = registry.propose(proposal("snapshot-closure"))
