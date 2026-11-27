@@ -109,6 +109,54 @@ def test_release_resumes_same_admitted_request_when_recovery_is_unfinished(hando
     assert client.requests[-1] == original
 
 
+@pytest.mark.parametrize("effect", ["exact-release", "still-held", "wrong-receipt"])
+def test_publication_reconciles_lost_release_reply_without_a_second_post(handover, monkeypatch, effect):
+    from lattice.client import LatticeClientError
+
+    _env, client, control = handover
+    control.drain_and_freeze()
+    record = install.read_maintenance_record()
+    record["phase"] = "launching"
+    install.write_atomic(install.maintenance_record_path(), json.dumps(record).encode(), mode=0o600)
+    transition = client.maintenance_transition
+    status = client.maintenance_status
+    client.lose_response = "release"
+    posts = []
+
+    def post(request):
+        posts.append(request)
+        try:
+            if effect == "still-held":
+                raise TimeoutError("release request did not reach the service")
+            return transition(request)
+        except TimeoutError as cause:
+            raise LatticeClientError("final maintenance reply timed out") from cause
+
+    def observed_status():
+        current = status()
+        if effect == "wrong-receipt" and current["phase"] == "serving":
+            return {**current, "request_sha256": "f" * 64}
+        return current
+
+    target = Path(record["target"])
+    verified = []
+    monkeypatch.setattr(client, "maintenance_transition", post)
+    monkeypatch.setattr(client, "maintenance_status", observed_status)
+    monkeypatch.setattr(install, "wait_publication_endpoint", lambda *_args: client)
+    monkeypatch.setattr(install, "verify_live_service", lambda name, version: verified.append((name, version)))
+    if effect == "exact-release":
+        install.release_publication_admission(target, record["target_version"])
+        retained = install.read_maintenance_record()["admission"]
+        assert retained["phase"] == "serving" and retained["pending_request"] is None
+        assert retained["event_id"] == status()["event_id"]
+    else:
+        with pytest.raises(LatticeClientError, match="final maintenance reply timed out"):
+            install.release_publication_admission(target, record["target_version"])
+        assert install.read_maintenance_record()["admission"]["pending_request"] == posts[0]
+    assert len(posts) == 1
+    assert verified == [(target.name, record["target_version"])]
+
+
 def test_reconstructed_frozen_hold_does_not_begin_another_drain(handover):
     _env, client, control = handover
     frozen = control.drain_and_freeze()

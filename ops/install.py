@@ -2295,6 +2295,22 @@ class AdmissionHandover:
                 raise MaintenanceRecoveryRefused("maintenance drain budget exhausted; durable hold retained for explicit release/recovery")
             time.sleep(min(QUIESCENCE_POLL_SECONDS, max(0, deadline - time.monotonic())))
 
+    def confirm_pending_release(self) -> dict | None:
+        """Read the exact release receipt without resubmitting the transition."""
+        from lattice.canonical import canonical_bytes, sha256_bytes
+
+        pending = self.control["pending_request"]
+        if pending is None or pending["action"] != "release":
+            return None
+        admitted = self.status()
+        if (admitted["phase"] != "serving"
+                or admitted["event_id"] == pending["expected_event_id"]
+                or admitted.get("request_sha256") != sha256_bytes(canonical_bytes(pending))):
+            return None
+        self.control.update(event_id=admitted["event_id"], phase="serving", pending_request=None)
+        self._save()
+        return admitted
+
 
 def clear_maintenance_record(*, backup_selection=False) -> None:
     retained = read_maintenance_record()
@@ -3332,11 +3348,28 @@ def wait_publication_endpoint(target, version):
 
 def release_publication_admission(target, version):
     """Reach the exact held endpoint, then release only this retained owner."""
+    from lattice.client import LatticeClientError
+
     record = read_maintenance_record()
     if record is None or record['phase'] not in ('stopped','launching','restored') or 'admission' not in record:
         raise MaintenanceRecoveryRefused('publication has no retained owned admission handover')
     client = wait_publication_endpoint(target, version)
-    AdmissionHandover(client,record,_publication=True).transition('release')
+    handover = AdmissionHandover(client, record, _publication=True)
+    try:
+        handover.transition('release')
+    except LatticeClientError as error:
+        pending = handover.control["pending_request"]
+        if pending is None or pending["action"] != "release" or isinstance(error.__cause__, urllib.error.HTTPError):
+            raise
+        try:
+            verify_live_service(target.name, version)
+            admitted = handover.confirm_pending_release()
+        except Exception as verification_error:
+            error.add_note(f"Could not verify the pending release: {verification_error}")
+            admitted = None
+        if admitted is None:
+            raise
+        print(f"Maintenance release confirmed from ledger event {admitted['event_id']} after client error: {error}", flush=True)
 
 
 def finish_prior_publication(prior):
