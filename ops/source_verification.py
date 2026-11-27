@@ -44,7 +44,7 @@ def _json(value: object) -> bytes:
 
 def _verification_environment() -> dict[str, str]:
     selected = {key: value for key, value in os.environ.items()
-                if key.startswith(("PYTEST_", "LATTICE_", "UV_"))
+                if key.startswith(("PYTEST_", "LATTICE_", "UV_", "PROVIDER_RESOURCE_"))
                 or key in REPLAYABLE_ENVIRONMENT_KEYS}
     selected.pop(CHECKPOINT_ENV, None)
     return selected

@@ -32,7 +32,7 @@ def test_native_launch_retains_parent_environment_without_credential_values(tmp_
     environment(monkeypatch)
     marker = 'synthetic-private-source-control-62f8'
     private_keys = {'LATTICE_DIAGNOSTIC_TEST_SECRET', 'PYTEST_DIAGNOSTIC_TEST_SECRET',
-                    'UV_DIAGNOSTIC_TEST_SECRET'}
+                    'UV_DIAGNOSTIC_TEST_SECRET', 'PROVIDER_RESOURCE_DIAGNOSTIC_SECRET'}
     for key in private_keys:
         monkeypatch.setenv(key, marker)
     monkeypatch.setenv('PATH', os.environ['PATH'] + os.pathsep + str(tmp_path/'tool directory'))
@@ -41,7 +41,7 @@ def test_native_launch_retains_parent_environment_without_credential_values(tmp_
     monkeypatch.setenv('TZ', 'Etc/UTC')
     expected_values = {key: os.environ[key] for key in ('PATH', 'PYTHONPATH', 'LANG', 'LC_ALL', 'TZ')}
     selected = {key: value for key, value in os.environ.items()
-                if key.startswith(('PYTEST_', 'LATTICE_', 'UV_')) or key in expected_values}
+                if key.startswith(('PYTEST_', 'LATTICE_', 'UV_', 'PROVIDER_RESOURCE_')) or key in expected_values}
     selected.pop(CHECKPOINT_ENV, None)
     expected_digest = hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     root = fixture(tmp_path, '''import os
@@ -77,6 +77,25 @@ def test_environment_observation_distinguishes_absent_empty_and_withheld_control
     assert withheld['sha256'] != absent['sha256']
     assert withheld['withheld_keys'] == ['UV_PRIVATE_CONTROL']
     assert withheld['replay_complete'] is False
+
+
+@pytest.mark.parametrize('control', ['PROVIDER_RESOURCE_BASELINE', 'PROVIDER_RESOURCE_SCHEDULER'])
+def test_resource_sample_variant_changes_source_cache_binding(tmp_path, monkeypatch, control):
+    # Native executable identity is independent of the selected sample variant.
+    monkeypatch.setattr('ops.source_verification.native_dependency_binding', lambda: {'fixture': 'unchanged'})
+    for key in ('PROVIDER_RESOURCE_BASELINE', 'PROVIDER_RESOURCE_SCHEDULER'):
+        monkeypatch.delenv(key, raising=False)
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    (tmp_path/'code.py').write_text('value = 1\n')
+    subprocess.run(['git', 'add', 'code.py'], cwd=tmp_path, check=True)
+    ordinary = verification_binding(tmp_path, ('code.py',))
+    monkeypatch.setenv(control, '1')
+    alternate = verification_binding(tmp_path, ('code.py',))
+    assert alternate['environment'] != ordinary['environment'], 'different resource sample reused the ordinary cache identity'
+    assert {key: value for key, value in alternate.items() if key != 'environment'} == {
+        key: value for key, value in ordinary.items() if key != 'environment'}
+    monkeypatch.delenv(control)
+    assert verification_binding(tmp_path, ('code.py',)) == ordinary
 
 
 @pytest.mark.parametrize('alias', [False, True])
