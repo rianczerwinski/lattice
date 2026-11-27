@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import resource
+import sys
 import threading
 import time
 from pathlib import Path
@@ -167,6 +168,9 @@ def test_resource_publication_contention_sample(lattice_env,tmp_path,monkeypatch
         attempts.append(prepared({**lattice_env,'project':project},tmp_path/str(n),conversation_key=f'resource-producer-{n}')[1])
     fixture=(Path(__file__).parent/'fixtures/provider-partial-messages.jsonl').read_bytes().splitlines(keepends=True)
     raws=[b''.join(fixture[:256]),b''.join(fixture[256:512])]
+    def stats(values):
+        values=sorted(values)
+        return {'samples':len(values),'p95_ms':1000*values[min(len(values)-1,int(.95*len(values)))], 'max_ms':1000*max(values)} if values else {'samples':0}
     stop=threading.Event();latencies=[];waits=[];idle=[];syncs=[];barriers=[];quantum_times=[]
     original_sync=os.fsync;original_barrier=blob_store.sync_checkpoint
     def fsync(fd): syncs.append(1);return original_sync(fd)
@@ -228,16 +232,35 @@ def test_resource_publication_contention_sample(lattice_env,tmp_path,monkeypatch
                 if not any(thread.is_alive() for thread in producers) and all(obs.index_status(a)['state']=='complete' for a in attempts):break
                 assert time.perf_counter()-start<25,'bounded sample did not finish'
     finally:
-        for thread in producers:thread.join(5)
-        stop.set();worker.join(5)
+        failure=sys.exception()
+        loop_seconds=time.perf_counter()-start
+        exit_counts={'quanta_completed':len(quantum_times),'python_fsync_calls':len(syncs),
+                     'grouped_publication_calls':len(barriers)}
+        try:
+            for thread in producers:thread.join(5)
+            stop.set();worker.join(5)
+        finally:
+            cleanup_failure=sys.exception()
+            # Reporting must survive the watchdog and preserve the original
+            # exception. Full byte/record verification still follows this stage.
+            print('RESOURCE_SAMPLE_EXIT='+json.dumps({
+                'stage':'sample-loop-exit','loop_failed':failure is not None,
+                'loop_failure_type':type(failure).__name__ if failure is not None else None,
+                'cleanup_failure_type':type(cleanup_failure).__name__ if cleanup_failure is not None and cleanup_failure is not failure else None,
+                'loop_seconds':loop_seconds,'total_seconds':time.perf_counter()-start,
+                'counts_at_loop_exit':exit_counts,'expected_input_bytes':sum(map(len,raws)),
+                'completed_quantum_times':stats(quantum_times),
+                'foreground_idle':stats(idle),'foreground_loaded_after_cleanup':stats(latencies),
+                'writer_wait_after_cleanup':stats(waits),'producer_errors':producer_errors,
+                'producer_threads_alive':sum(thread.is_alive() for thread in producers),
+                'foreground_thread_alive':worker.is_alive(),
+                'verification':'Full byte and record assertions have not run at this stage',
+            },sort_keys=True),flush=True)
     seconds=time.perf_counter()-start
     assert not producer_errors,producer_errors
     assert [obs.bytes(a,'stdout') for a in attempts]==raws
     records=[event_payloads(store,a,'attempt.observation') for a in attempts]
     assert [len(r) for r in records]==[256,256]
-    def stats(values):
-        values=sorted(values)
-        return {'samples':len(values),'p95_ms':1000*values[min(len(values)-1,int(.95*len(values)))], 'max_ms':1000*max(values)} if values else {'samples':0}
     report={'baseline_publication':baseline,'shared_scheduler':bool(scheduler),'scheduler_status':scheduler_status,'seconds':seconds,'admitted_bytes':sum(map(len,raws)), 'indexed_records':512,
             'indexed_bytes':sum(obs.index_status(a)['indexed_bytes'] for a in attempts),'remaining_bytes':sum(obs.index_status(a)['admitted_bytes']-obs.index_status(a)['indexed_bytes'] for a in attempts),
             'failed_attempts':sum(obs.index_status(a)['state']=='failed' for a in attempts),'lines_per_second':512/seconds,
@@ -246,6 +269,30 @@ def test_resource_publication_contention_sample(lattice_env,tmp_path,monkeypatch
             'rss_max_native_units':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'rss_units':'bytes on macOS; KiB on Linux',
             'limits':'two finite 256-line local producers; Python synchronization excludes SQLite internal sync; descriptive sample, no hard latency/IO/CPU guarantee'}
     print('RESOURCE_SAMPLE='+json.dumps(report,sort_keys=True))
+
+
+def test_resource_sample_failure_retains_measurements(lattice_env,tmp_path,monkeypatch,capsys):
+    monkeypatch.delenv('PROVIDER_RESOURCE_BASELINE',raising=False)
+    monkeypatch.delenv('PROVIDER_RESOURCE_SCHEDULER',raising=False)
+    # Durability is outside this reporting claim; keep the real local pipes,
+    # store and cleanup while avoiding extra synchronization in the fault case.
+    monkeypatch.setattr(os,'fsync',lambda _fd:None)
+    def fail(*_args,**_kwargs):
+        raise RuntimeError('planted resource sample failure')
+    monkeypatch.setattr(ObservationStore,'reindex',fail)
+    with pytest.raises(RuntimeError,match='planted resource sample failure'):
+        test_resource_publication_contention_sample(lattice_env,tmp_path,monkeypatch)
+    output=capsys.readouterr().out
+    reports=[json.loads(line.split('=',1)[1]) for line in output.splitlines() if line.startswith('RESOURCE_SAMPLE_EXIT=')]
+    assert len(reports)==1,'failed resource sample lost its exit measurements'
+    report=reports[0]
+    assert report['loop_failed'] is True and report['loop_failure_type']=='RuntimeError'
+    assert report['counts_at_loop_exit']['quanta_completed']==0
+    assert report['expected_input_bytes']>0 and report['loop_seconds']>=0
+    assert report['total_seconds']>=report['loop_seconds']
+    assert 'samples' in report['foreground_loaded_after_cleanup']
+    assert 'samples' in report['writer_wait_after_cleanup']
+    assert 'RESOURCE_SAMPLE=' not in output,'failed sample claimed full verification'
 
 
 @pytest.mark.oracle
