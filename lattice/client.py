@@ -120,13 +120,12 @@ class LatticeClient:
 
     def work_propose(self, request: Any) -> dict[str, Any]:
         from .cumulative_work_contracts import (
-            WorkProposalV1, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS,
-            WORK_MATERIAL_QUERY_TIMEOUT_SECONDS, cumulative_work_id,
+            WorkProposalV1, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, WORK_MATERIAL_COLLECTION_STEP_TIMEOUT_SECONDS, cumulative_work_id,
         )
 
         value = request if isinstance(request, WorkProposalV1) else WorkProposalV1.model_validate(request)
         payload = value.model_dump(mode="json")
-        material_timeout = WORK_MATERIAL_QUERY_TIMEOUT_SECONDS + WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS
+        material_timeout = WORK_MATERIAL_COLLECTION_STEP_TIMEOUT_SECONDS
         per_query = sum(WORK_CORPUS_QUERY_TIMEOUT_SECONDS if source == "octopus" else material_timeout
                         for source in value.corpus.sources)
         timeout = len(value.search_queries) * per_query + 35.0
@@ -157,8 +156,7 @@ class LatticeClient:
 
     def work_action(self, work_id: str, action: str, request: Any) -> dict[str, Any]:
         from .cumulative_work_contracts import (
-            MAX_WORK_CORPUS_SOURCES, MAX_WORK_QUERIES, WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS,
-            WORK_MATERIAL_QUERY_TIMEOUT_SECONDS,
+            MAX_WORK_CORPUS_SOURCES, MAX_WORK_QUERIES, WORK_MATERIAL_COLLECTION_STEP_TIMEOUT_SECONDS,
         )
 
         if action not in {"refresh", "reserve", "claim", "renew", "checkpoint", "wait", "finish"}:
@@ -168,7 +166,7 @@ class LatticeClient:
         if action == "refresh":
             # The refresh request carries the revision. The server owns the
             # saved query/source roster, so bound observation by its legal maximum.
-            max_query = WORK_MATERIAL_QUERY_TIMEOUT_SECONDS + WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS
+            max_query = WORK_MATERIAL_COLLECTION_STEP_TIMEOUT_SECONDS
             timeout += MAX_WORK_QUERIES * MAX_WORK_CORPUS_SOURCES * max_query
         try:
             return self._request("POST", f"/api/v1/work/{urllib.parse.quote(work_id, safe='')}/{action}", payload, timeout=timeout)

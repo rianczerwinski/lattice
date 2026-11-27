@@ -497,7 +497,7 @@ def test_work_client_waits_for_sequential_queries(monkeypatch):
     client.work_propose(value)
     client.work_action("work_example", "refresh", {"expected_revision": 2})
     client.work_action("work_example", "reserve", {})
-    assert [call[2] for call in calls] == [2 * 120 + 35, 2 * (120 + 230 + 230) + 35, 20 * 4 * 230 + 35, 35.0]
+    assert [call[2] for call in calls] == [2 * 120 + 35, 2 * (120 + 250 + 250) + 35, 20 * 4 * 250 + 35, 35.0]
 
 
 def test_lost_proposal_response_names_exact_inspection_and_retry(lattice_env, monkeypatch):

@@ -64,6 +64,7 @@ def test_new_operator_can_discover_loaded_source_support(lattice_env):
     status = CumulativeWorkRegistry(lattice_env['store']).status()
     assert status['supported_corpus_sources'] == ['octopus', 'octopus-materials']
     assert 'per proposal' in status['material_source_qualification']
+    assert status['material_partial_discovery'] == {'mode': 'lexical-only', 'trigger': 'VECTOR_INDEX_PENDING'}
 
 
 def test_union_keeps_material_and_conversation_identities_separate(lattice_env):
@@ -138,6 +139,86 @@ def library_page():
     value['evaluation']['text_coverage']['states'] = {'ready': 2501}
     value['legs'][1]['selection'] = 'max-chunk-cosine-within-selected-library'
     return value
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_vector_gap_retains_lexical_candidates_without_admitting_required_work(lattice_env, monkeypatch, interrupted):
+    store = lattice_env['store']
+    calls = []
+    search = material_corpus.OctopusMaterialSearch('http://127.0.0.1:8000', binary='/fixture/installed-octopus-materials')
+    interrupted_once = False
+
+    def run(command, *, stdout, stderr, timeout, check):
+        nonlocal interrupted_once
+        query = json.loads(Path(command[command.index('--request') + 1]).read_text())['query']
+        if query['op'] == 'bool':
+            calls.append(('both', query['should'][0]['query']))
+            stderr.write(canonical_bytes({'outcome': 'failed', 'code': 'VECTOR_INDEX_PENDING', 'reason': 'missing vectors'}))
+            return SimpleNamespace(returncode=1)
+        assert query['op'] == 'text' and timeout == 20.0
+        if interrupted and query['query'] == 'second reading' and not interrupted_once:
+            interrupted_once = True
+            raise SystemExit(73)
+        calls.append(('text', query['query']))
+        body = library_page()
+        body['legs'].pop()
+        if query['query'] == 'second reading':
+            body['results'][0]['id'] = 'mver_' + 'd' * 64
+        stdout.write(canonical_bytes(body))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(material_corpus.subprocess, 'run', run)
+    value = material_proposal('partial-material').model_copy(update={'search_queries': ['first reading', 'second reading']})
+    current = CumulativeWorkRegistry(store, lambda *_: pytest.fail('material scope only'), search)
+    if interrupted:
+        # Model work is never reached. Simulate the operator disappearing before
+        # the second reply; the actual registry has committed the earlier ones.
+        with pytest.raises(SystemExit) as abandoned:
+            current.propose(value)
+        assert abandoned.value.code == 73 and calls == [('both', 'first reading'), ('text', 'first reading')]
+        current = CumulativeWorkRegistry(store, lambda *_: pytest.fail('material scope only'), search)
+
+    item = current.propose(value)
+    assert calls == [('both', 'first reading'), ('text', 'first reading'), ('text', 'second reading')]
+    receipt = item['coverage_receipt']
+    assert receipt['complete'] is False
+    assert {row['candidate_ref'] for row in receipt['candidates']} == {
+        'octopus:material:mver_' + 'a' * 64, 'octopus:material:mver_' + 'd' * 64}
+    assert any(i['code'] == 'MATERIAL_LEXICAL_ONLY' for i in receipt['issues'])
+    with pytest.raises(LatticeConflict, match='coverage is incomplete'):
+        current.reserve(item['work_id'], reserve_request(item))
+
+
+def test_lexical_observation_never_proves_required_coverage_and_rejects_substitution():
+    search = material_search('earlier reading', 200, SOURCE)
+    body = library_page()
+    body['legs'].pop()
+    request = material_corpus.OctopusMaterialSearch.lexical_request_for('earlier reading', 200, SOURCE)
+    search.update(coverage_mode=material_corpus.LEXICAL_MODE, request=request,
+                  request_sha256=sha256_bytes(canonical_bytes(request)), response=body)
+    assert material_corpus.lexical_complete(search, max_results=200)
+    candidates, issues, complete = material_corpus.candidates([search], max_results=200)
+    assert len(candidates) == 1 and not complete and issues[0]['code'] == 'MATERIAL_LEXICAL_ONLY'
+    search['request']['scopes'] = ['private']
+    assert not material_corpus.lexical_complete(search, max_results=200)
+    assert material_corpus.candidates([search], max_results=200)[0] == []
+
+
+def test_untyped_search_failure_does_not_schedule_lexical_fallback(lattice_env, monkeypatch):
+    calls = []
+
+    def run(command, *, stdout, stderr, timeout, check):
+        calls.append(command)
+        stderr.write(canonical_bytes({'outcome': 'failed', 'code': 'SERVICE_REJECTED',
+                                      'reason': 'untrusted text mentioning VECTOR_INDEX_PENDING'}))
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(material_corpus.subprocess, 'run', run)
+    search = material_corpus.OctopusMaterialSearch('http://127.0.0.1:8000', binary='/fixture/installed-octopus-materials')
+    registry = CumulativeWorkRegistry(lattice_env['store'], lambda *_: pytest.fail('material scope only'), search)
+    item = registry.propose(material_proposal('untyped-material-failure'))
+    assert len(calls) == 1 and not item['coverage_receipt']['complete']
+    assert item['coverage_receipt']['candidates'] == []
 
 
 def test_large_library_coverage_accepts_complete_evaluation_without_expiring_old_windows(lattice_env):

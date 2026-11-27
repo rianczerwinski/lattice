@@ -79,6 +79,8 @@ The material adapter uses the installed `octopus-materials` client, which owns a
 
 Each coverage collection retains its request before dispatch and each completed response immediately in native Lattice blocks. A killed collector can lose the active query, while a replacement reuses still-fresh completed responses for the same interrupted collection. Explicit refresh after a published receipt starts a fresh collection; publication never makes old evidence younger. A native per-work lock prevents concurrent collectors from repeating the same collection. An unavailable source defers its remaining dependent queries with explicit non-attempt records while independent sources continue; the resulting required coverage remains incomplete.
 
+When `lattice work status --json` advertises `material_partial_discovery`, an exact `VECTOR_INDEX_PENDING` from the installed material client allows independently scoped lexical observations. The combined refusal and each text request and response remain in the work record. The candidates can be opened and reviewed while the proposal reports incomplete coverage. Required semantic coverage still blocks reservation. Resume an interrupted collection with the original proposal. After the vectors are available, refresh the published receipt to check the newly available coverage.
+
 Save the complete proposal as `proposal.json`, then resolve it:
 
 ```text

@@ -630,12 +630,16 @@ class CumulativeWorkRegistry:
                 raise LatticeConflict('this work already has an active coverage collector; inspect its retained observations') from error
             return self._refresh(work_id, expected_revision=expected_revision)
 
-    def _observe_search(self, work_id, expected_revision, proposal, source, query, blocked_by=None):
+    def _observe_search(self, work_id, expected_revision, proposal, source, query, blocked_by=None, *, lexical=False):
         material = not isinstance(source, str)
         searcher = self.material_search if material else self.corpus_search
         top = proposal.corpus.max_results_per_query
         args = (query, top, source) if material else (query, top)
-        request_for = getattr(searcher, 'request_for', None)
+        if lexical:
+            request_for = searcher.lexical_request_for
+            searcher = searcher.lexical
+        else:
+            request_for = getattr(searcher, 'request_for', None)
         request = request_for(*args) if request_for is not None else {'query': query, 'proposal_max_results_per_query': top}
         intent = {'work_id': work_id, 'revision': expected_revision, 'source': source.model_dump(mode='json') if material else source,
                   'query': query, 'request': request, 'endpoint': self.store.config.octopus_base_url}
@@ -653,8 +657,15 @@ class CumulativeWorkRegistry:
                     raise LatticeConflict('retained corpus observation is not an inspectable object')
                 epoch = saved.get('observation', {}).get('collection_started_epoch')
                 now = int(time.time())
-                if type(epoch) is int and 0 <= now - epoch <= proposal.corpus.max_coverage_age_seconds and validate([saved], max_results=top)[2]:
-                    return saved, {'block_id': row['block_id'], 'sha256': row['content_sha256']}, epoch
+                if type(epoch) is int and 0 <= now - epoch <= proposal.corpus.max_coverage_age_seconds:
+                    completed = (material_corpus.lexical_complete(saved, max_results=top) if lexical
+                                 else validate([saved], max_results=top)[2])
+                    # An interrupted collection can retain the known reason a
+                    # semantic request failed and continue its independent text
+                    # read. An explicit refresh of the published receipt uses a
+                    # new registry revision and observes both legs again.
+                    if completed or material and not lexical and material_corpus.vector_gap(saved):
+                        return saved, {'block_id': row['block_id'], 'sha256': row['content_sha256']}, epoch
             started = int(time.time())
             intent_block = self._block(conn, semantic_type='cumulative-work-search-intent', content=canonical_bytes(intent),
                                        evidence_level='request-before-dispatch', source_ref=key + '/intent',
@@ -669,6 +680,8 @@ class CumulativeWorkRegistry:
         if material:
             # Source authority comes from the owner's proposal, never a reply.
             search = {**search, 'source': 'octopus-materials', 'descriptor': source.model_dump(mode='json')}
+        if lexical:
+            search = {**search, 'coverage_mode': material_corpus.LEXICAL_MODE}
         search = {**search, 'observation': {'collection_started_epoch': started, 'intent_block': intent_block}}
         raw = canonical_bytes(search)
         with self.store.transaction() as conn:
@@ -691,12 +704,23 @@ class CumulativeWorkRegistry:
         observations = []
         for source in proposal.corpus.sources:
             blocked_by = None
+            lexical_fallback = False
+            lexical_blocked_by = None
             for query in proposal.search_queries:
                 observation = self._observe_search(work_id, expected_revision, proposal, source, query, blocked_by)
                 observations.append(observation)
                 status = observation[0].get('http_status')
                 if blocked_by is None and (status is None or status >= 500):
                     blocked_by = query
+                if (not isinstance(source, str) and callable(getattr(self.material_search, 'lexical', None))
+                        and material_corpus.vector_gap(observation[0])):
+                    lexical_fallback = True
+                if lexical_fallback and status != 200:
+                    partial = self._observe_search(work_id, expected_revision, proposal, source, query, lexical_blocked_by, lexical=True)
+                    observations.append(partial)
+                    partial_status = partial[0].get('http_status')
+                    if lexical_blocked_by is None and (partial_status is None or partial_status >= 500):
+                        lexical_blocked_by = query
         searches = [item[0] for item in observations]
         collection_started_epoch = min([collection_started_epoch, *(item[2] for item in observations)])
         conversations = [item for item in searches if item.get('source') != 'octopus-materials']
@@ -1179,5 +1203,6 @@ class CumulativeWorkRegistry:
             "expired_lease_work_ids": expired,
             "supported_corpus_sources": ["octopus", "octopus-materials"],
             "material_source_qualification": "explicit declared scope; complete native text/vector coverage required per proposal",
+            "material_partial_discovery": {"mode": material_corpus.LEXICAL_MODE, "trigger": material_corpus.VECTOR_GAP},
         }
 
