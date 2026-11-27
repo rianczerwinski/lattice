@@ -113,7 +113,7 @@ class ConversationStore:
             value = current(self.store, conn, conversation_id)
             value['route'] = json.loads(value.pop('route_json'))
             value['anchor'] = json.loads(value.pop('anchor_json') or 'null')
-            created = conn.execute("SELECT payload_json FROM events WHERE event_type='conversation.created' AND subject_id=? ORDER BY seq LIMIT 1",
+            created = conn.execute("SELECT payload_json FROM events WHERE subject_type='conversation' AND event_type='conversation.created' AND subject_id=? ORDER BY seq LIMIT 1",
                 (conversation_id,)).fetchone()
             role_session_id = json.loads(created[0]).get('role_session_id') if created else None
             if role_session_id is not None:

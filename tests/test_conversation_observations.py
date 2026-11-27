@@ -12,6 +12,51 @@ from lattice.conversations import ConversationStore
 
 
 @pytest.mark.oracle
+@pytest.mark.parametrize('unrelated_count', [0, 12000])
+def test_conversation_read_seeks_its_creation_in_the_conversation_namespace(
+        lattice_env, monkeypatch, unrelated_count):
+    store = lattice_env['store']
+    project = lattice_env['project']['project_id']
+    identity = 'conversation_creation_seek_fixture'
+    monkeypatch.setattr('lattice.conversations.opaque_id', lambda _prefix: identity)
+    with store.transaction() as conn:
+        for i in range(unrelated_count):
+            store._event(conn, project_id=project, event_type='conversation.created',
+                subject_type='conversation', subject_id=f'unrelated-conversation-{i}', payload={})
+        # A creation-like event in another namespace cannot supply this
+        # conversation's role binding, even when the textual identifier matches.
+        store._event(conn, project_id=project, event_type='conversation.created',
+            subject_type='artifact', subject_id=identity,
+            payload={'role_session_id': 'foreign-role'})
+    conversations = ConversationStore(store)
+    conversations.create(ConversationCreate(project_id=project, title='Creation seek',
+        owning_task_ref='task:creation-seek', route=lattice_env['route'],
+        idempotency_key='creation-seek'))
+    original = store._connect
+
+    @contextmanager
+    def bounded_connection():
+        with original() as conn:
+            callbacks = 0
+
+            def progress():
+                nonlocal callbacks
+                callbacks += 1
+                return int(callbacks > 300)
+
+            conn.set_progress_handler(progress, 100)
+            yield conn
+
+    monkeypatch.setattr(store, '_connect', bounded_connection)
+    result = conversations.get(identity, limit=1)
+    assert result['conversation_id'] == identity
+    assert result['title'] == 'Creation seek'
+    assert 'role_session_id' not in result
+    assert result['rounds'] == []
+    assert result['pending'] is None
+
+
+@pytest.mark.oracle
 def test_observation_pages_seek_owned_subjects_from_an_old_cursor(lattice_env, monkeypatch):
     store = lattice_env['store']
     project = lattice_env['project']['project_id']
