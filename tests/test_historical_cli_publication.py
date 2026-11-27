@@ -1,6 +1,7 @@
 """Private executable dispatchers and the real native maintenance/write seams."""
 from pathlib import Path
 import ast
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import uuid
 import pytest
 
 from lattice import historical_cli as bridge
+from ops.historical_cli_protection import MARKER, require_unprotected_restore_paths, restore_exclusion
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path(os.environ.get('LATTICE_HISTORICAL_PUBLICATION_SOURCE',
@@ -24,6 +26,44 @@ spec.loader.exec_module(publication)
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_legacy_restore_refuses_a_marked_root_through_an_alias(tmp_path):
+    repository = tmp_path / 'repository'
+    repository.mkdir()
+    target = repository / 'not-created' / 'control'
+    require_unprotected_restore_paths([None, target])
+    # An unreadable or partial marker must still exclude the older writer.
+    (repository / MARKER).symlink_to(tmp_path / 'absent-admission')
+    alias = tmp_path / 'alias'
+    alias.symlink_to(repository, target_is_directory=True)
+    for path in (repository, target, alias / 'not-created' / 'control'):
+        with pytest.raises(OSError, match='requires its admitted restore owner'):
+            require_unprotected_restore_paths([path])
+    assert not target.exists()
+
+
+def test_legacy_restore_exclusion_survives_live_child_and_defers_to_maintenance(tmp_path):
+    path = tmp_path / 'maintenance.lock'
+    path.write_text('managed lock')
+    child = None
+    with path.open('rb') as exclusive:
+        try:
+            with restore_exclusion(path) as borrowed:
+                child = subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import sys; sys.stdin.buffer.read(1)'],
+                                         stdin=subprocess.PIPE, pass_fds=(borrowed,))
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(exclusive, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            child.communicate(b'x', timeout=5)
+            assert child.returncode == 0
+            fcntl.flock(exclusive, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(OSError, match='maintenance is active'):
+                with restore_exclusion(path):
+                    pytest.fail('legacy restore acquired a competing lease')
+        finally:
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
 
 
 @pytest.fixture
