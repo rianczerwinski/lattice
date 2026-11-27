@@ -1,12 +1,19 @@
 """Explicit new assignments retain respondent history without reviving old authority."""
+from threading import Event
+
+import httpx
 import pytest
 
+from lattice.contracts import AttemptState
 from lattice.conversation_contracts import ConversationSend
+from lattice.conversation_service import ConversationService
 from lattice.conversations import ConversationStore
 from lattice.inquiries import InquiryOperator, InquiryStore
 from lattice.inquiry_contracts import InquiryAction, InquiryControl, InquiryCreate
 from lattice.inquiry_gateway import InquiryGatewayRequest
 from lattice.inquiry_groups import InquiryGroupOperator, InquiryGroupStore
+from lattice.security import ensure_cli_token
+from lattice.server import create_app
 from lattice.store import LatticeConflict
 from test_inquiries import NoProviderSupervisor, provider, setup_inquiry
 from test_inquiry_groups import Supervisor, delegate, setup as setup_group
@@ -110,6 +117,74 @@ async def test_new_group_can_assign_same_respondent_after_old_group_releases_it(
     assert current['respondent_conversation_id'] == old['members'][0]['respondent_conversation_id']
     assert current['supervising_group_id'] == new['group_id']
     assert groups.get(old['group_id']) == closed
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+async def test_stopped_group_releases_interrupted_round_only_after_cancellation_settles(lattice_env, monkeypatch):
+    env = lattice_env
+    store = env['store']
+    previous, request = setup_group(env, count=1)
+    old_roles = InquiryGroupOperator(store, Supervisor())
+    old_child = await delegate(old_roles, previous)
+    old_id = previous['group_id']
+    cid = previous['members'][0]['respondent_conversation_id']
+    conversations = ConversationStore(store)
+    conversations.send(cid, ConversationSend(expected_revision=1, idempotency_key='remember-first',
+        prompt='Return the original proposal.'))
+    responses = []
+    provider(env, cid, 'The first proposal is retained.', responses)
+    accepted = conversations.get(cid)['rounds'][0]
+    pending = conversations.send(cid, ConversationSend(expected_revision=conversations.get(cid)['revision'],
+        idempotency_key='interrupted-followup', prompt='Keep investigating this exact question.'))
+    invocation = ConversationService(store).seal(cid)['invocation_id']
+    attempt = store.create_attempt(invocation, 'interrupted-owner', 'old-process', 2_000_000_000)
+    store.mark_attempt_running(attempt['attempt_id'])
+    parent = '/api/v1/inquiry-groups'
+    stop = {'action': 'stop', 'idempotency_key': 'release-after-interruption'}
+    followup = request.model_copy(update={'idempotency_key': 'take-over-retained-interruption'})
+    headers = {'Authorization': 'Bearer ' + ensure_cli_token(env['config'].operator_token)}
+
+    app = create_app(env['config'])
+    monkeypatch.setattr(app.state.supervisor.inquiries, 'start', lambda: None)
+    cancel = Event()
+    app.state.supervisor._cancellations[attempt['attempt_id']] = cancel
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1:9010') as client:
+        stopped = await client.post(f'{parent}/{old_id}/control', headers=headers, json=stop)
+        assert stopped.status_code == 200 and stopped.json()['state'] == 'stopped'
+        assert cancel.is_set() and not stopped.json()['stop_acknowledged']
+        refused = await client.post(parent, headers=headers, json=followup.model_dump(mode='json'))
+        assert refused.status_code == 409
+    store.finish_attempt(attempt['attempt_id'], state=AttemptState.interrupted,
+        failure_kind='operator_interruption', error_text='Planted process settled after cancellation.')
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1:9010') as client:
+        settled = await client.post(f'{parent}/{old_id}/control', headers=headers, json=stop)
+        assert settled.status_code == 200 and settled.json()['stop_acknowledged']
+        admitted = await client.post(parent, headers=headers, json=followup.model_dump(mode='json'))
+        assert admitted.status_code == 200
+        reopened = await client.post(f'{parent}/{old_id}/control', headers=headers,
+            json={'action': 'resume', 'idempotency_key': 'do-not-reopen-old'})
+        assert reopened.status_code == 409
+    chosen = await delegate(InquiryGroupOperator(store, Supervisor()), admitted.json())
+    records = InquiryStore(store)
+    child = records.get(chosen['inquiry_id'])
+    assert child['inquiry_id'] != old_child['inquiry_id']
+    assert child['respondent_conversation_id'] == cid
+    assert records.get(old_child['inquiry_id'])['state'] == 'stopped'
+    asker = InquiryOperator(store, NoProviderSupervisor())
+    gateway, scope = await actor(env, child, asker)
+    retained = conversations.get(cid)
+    assert retained['pending']['round_id'] == pending['round_id']
+    assert retained['pending']['state'] == 'needs_attention'
+    result = await gateway.invoke(scope, InquiryGatewayRequest(request_id='continue-owned-request',
+        expected_respondent_revision=retained['revision'],
+        action=InquiryAction(operation='continue', rationale='Continue the retained interrupted question.')))
+    assert result['round_id'] == pending['round_id']
+    rounds = conversations.get(cid)['rounds']
+    assert len(rounds) == 2 and rounds[0] == accepted
+    assert rounds[1]['request_sha256'] == retained['rounds'][1]['request_sha256']
+    assert [entry['invocation_id'] for entry in rounds[1]['executions']] == [invocation, result['invocation_id']]
 
 
 @pytest.mark.contract
