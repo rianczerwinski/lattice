@@ -25,9 +25,11 @@ lattice work list --scope PROJECT_OR_WORKFRAME_REF
 lattice work list --query "plain-language utility"
 ```
 
-Then author a proposal. Use the stable utility fields to describe what another operator could observe and reuse, not the implementation you currently expect to perform.
+If the existing results leave work to do, author a proposal. Use the stable utility fields to describe what another operator could observe and reuse, not the implementation you currently expect to perform.
 
 `lattice work status --json` reports the corpus source types supported by the running backend. Source support does not establish complete coverage or activate mandatory admission for a new scope. Keep the installed-runtime and qualification boundary below; an older backend without material source support cannot accept the descriptor that follows.
+
+When the registry already contains a completed result for the purpose, read it before proposing or refreshing work. See [Open a retained result](#open-a-retained-result) for the installed path from a work item to the source evidence.
 
 ```json
 {
@@ -221,6 +223,21 @@ Every state transition mints a new immutable generated-object artifact and point
 `lattice work show WORK_ID --json` is the complete inspection surface: current state, exact coverage receipt, lease status, latest checkpoint, result, and generation timeline. `lattice work status` names expired leases. A writer with an expired or mismatched lease is refused; `claim` is the recovery path.
 
 The unavoidable cross-service proof limit is explicit: Lattice can transact against its own registry snapshot, while Octopus supplies a complete query receipt rather than participating in the same SQLite transaction. Coverage therefore has a finite maximum age, and reservation refuses after that age. The receipt preserves the exact Octopus responses used for the decision.
+
+## Open a retained result
+
+Start with a short phrase from the work's purpose or its registered scope. The query matches terms in the title, objective and intent. Broaden the phrase or try the scope if the list is empty. Inspect `truncated` before treating the returned list as all matches.
+
+```text
+lattice work list --query 'distinctive purpose terms' --state completed --json
+lattice work show WORK_ID --json
+```
+
+When the work owns its result, find the `generated_object.sources` entry whose `ref` is `lattice:block/` followed by `result_block_id`. Pass that entry's `sha256` to `lattice blob SHA256`. Verify the returned bytes against the digest. The result JSON carries the originating `work_id`, `outcome`, `result_kind` and `evidence_refs`. A completed `negative-result` is usable evidence within the bounds it states. A failure records what happened and can inform a continuation.
+
+A completed work item can have `resolution.mode` set to `reuse` and no `result_block_id`. Follow its `resolution.candidate_refs`. For a `work:WORK_ID` target that was already complete, match the target's revision, artifact and result block against the corresponding `coverage_receipt.candidates` entry before opening its result. Follow further explicit reuse links when needed. A joined target may still be active, may have advanced, or may have finished unsuccessfully. Read its actual status and retained outcome. Unavailable or mismatched evidence remains unresolved. Preserve that state and the original work identity.
+
+For an `octopus:material:VERSION` reference, use the original coverage receipt to recover the digest and scope when it contains that candidate. If the result cites material added later, use its retained evidence declaration. Open the exact version with `octopus-materials show VERSION --scope SCOPE` and `octopus-materials open VERSION --scope SCOPE --output NEW_FILE`, using a currently authorized scope. Compare the bytes with the saved digest when one was recorded. The material reader checks current access. These reads require no new proposal, reservation or coverage query.
 
 ## Deliberately invalid fixture
 
