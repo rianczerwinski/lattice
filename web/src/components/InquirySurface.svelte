@@ -3,6 +3,7 @@
   import { api, ApiError, post } from '../api';
   import { controlIntent, controlStateObserved, groupState, parseInquiryGroups, validControl, type GroupControlAction, type GroupControlIntent, type InquiryGroup } from '../inquiryGroups';
   import { renderMarkdown } from '../renderMarkdown';
+  import AskerDirection from './AskerDirection.svelte';
   import InquiryCreation from './InquiryCreation.svelte';
 
   export let projectId: string;
@@ -228,6 +229,10 @@
           {#if group.state === 'active' && member.inquiry_id && member.event_cursor != null}
             {@render askerControls({ inquiry_id: member.inquiry_id, event_cursor: member.event_cursor, state: member.state }, false)}
           {/if}
+          {#if member.inquiry_id && member.event_cursor != null}
+            <AskerDirection inquiryId={member.inquiry_id} eventCursor={member.event_cursor}
+              acceptsDirection={!['completed', 'stopped'].includes(group.state) && !['completed', 'stopped'].includes(member.state)} onSaved={refresh} />
+          {/if}
           {#if member.working_checkpoint?.content}<details><summary>Asker working checkpoint</summary><div class="markdown">{@html renderMarkdown(member.working_checkpoint.content)}</div></details>{/if}
           {#if member.report}<details><summary>Participant report</summary><div class="markdown">{@html renderMarkdown(member.report)}</div></details>{/if}
         </section>
@@ -241,6 +246,8 @@
       <nav aria-label="Inquiry conversations"><a href={link(item.respondent_conversation_id)}>Respondent conversation</a><a href={link(item.operator_conversation_id)}>Asker conversation</a></nav>
       {#if item.last_event?.action?.rationale}<p>{item.last_event.action.rationale}</p>{/if}
       {@render askerControls(item, true)}
+      <AskerDirection inquiryId={item.inquiry_id} eventCursor={item.event_cursor}
+        acceptsDirection={!['completed', 'stopped'].includes(item.state)} onSaved={refresh} />
       {#if item.report}<details open={item.state === 'needs_attention'}><summary>{item.state === 'completed' ? 'Result' : 'Latest report'}</summary><div class="markdown">{@html renderMarkdown(item.report)}</div></details>{/if}
     </article>
   {/each}

@@ -23,6 +23,11 @@ def register(subparsers):
             item.add_argument('--json', action='store_true')
             if action != 'show':
                 item.add_argument('--idempotency-key')
+        if not group:
+            direct = commands.add_parser('direct', help='save an instruction for the next compatible asker turn')
+            direct.add_argument('inquiry_id', metavar='INQUIRY_ID')
+            direct.add_argument('--request', required=True)
+            direct.add_argument('--json', action='store_true')
 
 
 def command(args):
@@ -36,11 +41,15 @@ def command(args):
         result = getattr(client, prefix + '_list')(args.project)
     elif action == 'show':
         result = getattr(client, prefix)(args.inquiry_id)
+    elif action == 'direct':
+        result = client.inquiry_direct(args.inquiry_id, json.loads(Path(args.request).read_text()))
     else:
         result = getattr(client, prefix + '_control')(args.inquiry_id, {'action': action,
             'idempotency_key': args.idempotency_key or str(uuid.uuid4())})
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif action == 'direct':
+        print(f"Direction saved. Event {result['event_id']}.")
     else:
         items = result['items'] if action == 'list' else [result]
         for item in items:

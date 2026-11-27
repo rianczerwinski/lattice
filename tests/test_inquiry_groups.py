@@ -237,7 +237,11 @@ async def test_wait_without_new_evidence_does_not_purchase_polling_turns(lattice
 
 @pytest.mark.oracle
 @pytest.mark.asyncio
-async def test_group_pause_blocks_child_gateway_and_resume_delivers_direction(lattice_env):
+async def test_group_pause_blocks_child_gateway_and_resume_delivers_direction(lattice_env, monkeypatch):
+    import httpx
+    from lattice.security import ensure_cli_token
+    from lattice.server import create_app
+
     env = lattice_env
     group, _ = setup(env)
     op = InquiryGroupOperator(env['store'], Supervisor())
@@ -260,10 +264,27 @@ async def test_group_pause_blocks_child_gateway_and_resume_delivers_direction(la
         await gateway.invoke(scope, InquiryGatewayRequest(request_id='paused-send', expected_respondent_revision=1,
             action=InquiryAction(operation='send', content='Old plan.', rationale='Must be blocked.')))
     assert not await asker.step(inquiry['inquiry_id'])
-    op.groups.control(group['group_id'], InquiryControl(action='resume', idempotency_key='resume-whole-group'))
     current = op.inquiries.get(inquiry['inquiry_id'])
-    op.inquiries.direct(inquiry['inquiry_id'], content='Examine the timing assumption before proceeding.',
-        expected_event_cursor=current['event_cursor'], key='new-authoritative-direction')
+    command = {'content': 'Examine the timing assumption before proceeding.',
+        'expected_event_cursor': current['event_cursor'], 'idempotency_key': 'new-authoritative-direction'}
+    app = create_app(env['config'])
+    wake = []
+    monkeypatch.setattr(app.state.supervisor.inquiries, 'start', lambda: wake.append('woke'))
+    path = '/api/v1/inquiries/' + inquiry['inquiry_id'] + '/direction'
+    headers = {'Authorization': 'Bearer ' + ensure_cli_token(env['config'].operator_token)}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1:9010') as client:
+        assert (await client.post(path, json=command)).status_code == 403
+        assert (await client.post(path, headers=headers, json={**command, 'origin': 'forged'})).status_code == 422
+        saved = await client.post(path, headers=headers, json=command)
+        assert saved.status_code == 200
+        assert (await client.post(path, headers=headers, json=command)).json() == saved.json()
+        stale_direction = await client.post(path, headers=headers, json={**command, 'idempotency_key': 'other-direction'})
+        assert stale_direction.status_code == 409
+    assert wake == ['woke', 'woke']
+    directions = [e['payload'] for e in op.inquiries.events(inquiry['inquiry_id']) if e['event_type'] == 'inquiry.direction']
+    assert directions == [{'origin': 'operator-api', 'content': command['content']}]
+    assert not await asker.step(inquiry['inquiry_id'])
+    op.groups.control(group['group_id'], InquiryControl(action='resume', idempotency_key='resume-whole-group'))
     stale = await gateway.invoke(scope, InquiryGatewayRequest(request_id='stale-send', expected_respondent_revision=1,
         action=InquiryAction(operation='send', content='Old plan.', rationale='Stale role turn.')))
     assert stale.get('ok') is False and 'supervising direction' in stale['error']
@@ -271,7 +292,9 @@ async def test_group_pause_blocks_child_gateway_and_resume_delivers_direction(la
     complete(env, scope)
     assert await asker.step(inquiry['inquiry_id'])
     requests = [e for e in op.inquiries.events(inquiry['inquiry_id']) if e['event_type'] == 'inquiry.operator-request']
-    assert len(requests) == 2 and 'Examine the timing assumption' in requests[-1]['payload']['request']['prompt']
+    assert len(requests) == 2
+    assert command['content'] in requests[-1]['payload']['request']['prompt']
+    assert '"origin":"operator-api"' in requests[-1]['payload']['request']['prompt']
 
 
 @pytest.mark.oracle

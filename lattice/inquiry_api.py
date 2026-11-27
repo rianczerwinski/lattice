@@ -3,7 +3,7 @@ import asyncio
 from fastapi import APIRouter
 
 from .inquiries import InquiryStore
-from .inquiry_contracts import InquiryCreate, InquiryControl
+from .inquiry_contracts import InquiryCreate, InquiryControl, InquiryDirection
 from .conversation_contracts import ConversationMutation
 from .inquiry_group_contracts import InquiryGroupCreate
 from .inquiry_groups import InquiryGroupStore, InquiryGroupOperator
@@ -64,6 +64,13 @@ def inquiry_router(store, supervisor):
                         expected_revision=state['revision'], idempotency_key=value.idempotency_key + ':' + cid))
                     if stopped.get('attempt_id'):
                         await supervisor.cancel(stopped['attempt_id'])
+        supervisor.inquiries.start()
+        return result
+
+    @router.post('/inquiries/{inquiry_id}/direction')
+    async def direct(inquiry_id: str, value: InquiryDirection):
+        result = await asyncio.to_thread(inquiries.direct, inquiry_id, content=value.content,
+            expected_event_cursor=value.expected_event_cursor, key=value.idempotency_key, origin='operator-api')
         supervisor.inquiries.start()
         return result
 

@@ -99,6 +99,10 @@ class LatticeClient:
         payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
         return self._request('POST', '/api/v1/inquiries/' + urllib.parse.quote(inquiry_id, safe='') + '/control', payload)
 
+    def inquiry_direct(self, inquiry_id: str, request):
+        payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
+        return self._request('POST', '/api/v1/inquiries/' + urllib.parse.quote(inquiry_id, safe='') + '/direction', payload)
+
     def inquiry_group_create(self, request):
         payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
         return self._request('POST', '/api/v1/inquiry-groups', payload)

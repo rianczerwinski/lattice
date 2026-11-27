@@ -329,9 +329,12 @@ class InquiryStore:
                 receipt(conn, scope, value.idempotency_key, request, {'event_id': event})
         return self.get(inquiry_id)
 
-    def direct(self, inquiry_id, *, content, expected_event_cursor, key):
+    def direct(self, inquiry_id, *, content, expected_event_cursor, key, origin=None):
         """Persist supervision at a compatible asker boundary, never over its head."""
-        request = {'content': content, 'expected_event_cursor': expected_event_cursor}
+        payload = {'content': content}
+        if origin is not None:
+            payload['origin'] = origin
+        request = {**payload, 'expected_event_cursor': expected_event_cursor}
         with self.store.transaction() as conn:
             old = replay(conn, 'inquiry-direction:' + inquiry_id, key, request)
             if old is not None:
@@ -343,7 +346,7 @@ class InquiryStore:
                 raise LatticeConflict('terminal participant needs a new explicit assignment')
             event = self.store._event(conn, project_id=current['request']['project_id'],
                 event_type='inquiry.direction', subject_type='inquiry', subject_id=inquiry_id,
-                payload={'content': content})
+                payload=payload)
             return receipt(conn, 'inquiry-direction:' + inquiry_id, key, request, {'event_id': event})
 
     def view(self, inquiry_id, *, after=0, limit=3, offset=0, characters=12000):

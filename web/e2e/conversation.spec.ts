@@ -949,6 +949,44 @@ test('supervised asker: pause and resume retain participant scope after a lost a
   expect(requests[3].expected_event_cursor).toBe(90);
 });
 
+test('supervised asker direction survives a lost acknowledgment and a later cursor', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const group = supervisionFixture('group_direct');
+  const member = group.members[0];
+  member.event_cursor = 87;
+  member.phase = 'waiting';
+  const requests: unknown[] = [];
+  await page.route('**/api/v1/inquiry-groups**', route => json(route, { items: [group] }));
+  await page.route('**/api/v1/inquiries/*/direction', route => {
+    expect(new URL(route.request().url()).pathname).toBe(`/api/v1/inquiries/${member.inquiry_id}/direction`);
+    const request = route.request().postDataJSON();
+    requests.push(request);
+    if (requests.length === 1) {
+      member.event_cursor = 92;
+      return route.abort('connectionreset');
+    }
+    return json(route, { event_id: 'event_planted_direction', event_cursor: 88 });
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Direct waiting asker');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const lane = page.getByRole('region', { name: 'Participant opus', exact: true });
+  await lane.getByText('Direct asker', { exact: true }).click();
+  const form = lane.getByRole('form', { name: 'Direct asker' });
+  const direction = 'Check whether the timing assumption holds on two unsynchronized phones.';
+  await form.getByLabel('Direction').fill(direction);
+  await form.getByRole('button', {name: 'Save direction'}).click();
+  await expect(lane.getByRole('alert')).toContainText('Could not confirm');
+  await page.reload();
+  await expect(form.getByLabel('Direction')).toHaveValue(direction);
+  await expect(form.getByLabel('Direction')).toBeDisabled();
+  await form.getByRole('button', {name: 'Retry direction confirmation'}).click();
+  await expect.poll(() => requests.length).toBe(2);
+  expect(requests[1]).toEqual(requests[0]);
+  expect(requests[0]).toMatchObject({content: direction, expected_event_cursor: 87});
+  await expect(lane.getByRole('status')).toContainText('Direction saved');
+});
+
 test('inquiry creation browser: saved roster, lost acknowledgment and false receipt reuse one admission', async ({ page }, testInfo) => {
   await installDeterministicLattice(page);
   const requests: Record<string, unknown>[] = [];

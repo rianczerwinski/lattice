@@ -75,3 +75,15 @@ class InquiryControl(StrictModel):
     action: Literal['pause', 'resume', 'stop']
     idempotency_key: str = Field(min_length=8, max_length=250)
     expected_event_cursor: int | None = Field(default=None, ge=1)
+
+
+class InquiryDirection(StrictModel):
+    content: str = Field(min_length=1, max_length=200_000)
+    expected_event_cursor: int = Field(ge=1, strict=True)
+    idempotency_key: str = Field(min_length=8, max_length=250)
+
+    @model_validator(mode='after')
+    def nonblank_content(self):
+        if not self.content.strip():
+            raise ValueError('Direction must contain an instruction')
+        return self
