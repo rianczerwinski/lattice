@@ -2076,6 +2076,10 @@ def validate_maintenance_record(record):
     if not isinstance(record, dict):
         raise MaintenanceRecoveryRefused('unrecognized maintenance record')
     contract = record.get('contract_version')
+    from ops import installer_backup_selection as backup_selection
+    if contract == backup_selection.CONTRACT:
+        backup_selection.validate(sys.modules[__name__], record)
+        return record
     from ops import installer_linux as linux
     if contract not in (MAINTENANCE_RECORD_CONTRACT, SERVICE_ONLY_MAINTENANCE_CONTRACT, linux.CONTRACT):
         raise MaintenanceRecoveryRefused('unrecognized maintenance contract; inspect retained recovery entrypoint')
@@ -2103,7 +2107,9 @@ def read_maintenance_record() -> dict | None:
         return None
     record = json.loads(path.read_bytes())
     validate_maintenance_record(record)
-    if record.get("phase") not in {"production-admitting", "admission", "local-preparing", "stopped", "migrating", "launching", "restoring", "restored"}:
+    from ops.installer_backup_selection import CONTRACT as backup_selection_contract
+    if (record.get('contract_version') != backup_selection_contract
+            and record.get("phase") not in {"production-admitting", "admission", "local-preparing", "stopped", "migrating", "launching", "restoring", "restored"}):
         raise RuntimeError(f"unrecognized maintenance phase at {path}; inspect before continuing")
     return record
 
@@ -2279,8 +2285,10 @@ class AdmissionHandover:
             time.sleep(min(QUIESCENCE_POLL_SECONDS, max(0, deadline - time.monotonic())))
 
 
-def clear_maintenance_record() -> None:
+def clear_maintenance_record(*, backup_selection=False) -> None:
     retained = read_maintenance_record()
+    if retained is not None and (retained.get('phase') == 'backup-selecting') != backup_selection:
+        raise MaintenanceRecoveryRefused('maintenance clear operation differs from retained ownership')
     if retained is not None and retained.get('publication_mode', 'paired') != 'paired':
         verify_preserved_backup(decode_publication_state(retained['prior']))
     path = maintenance_record_path()
@@ -2425,6 +2433,9 @@ def _recover_maintenance(*, local_preparation_identity=None) -> bool:
     record = read_maintenance_record()
     if record is None:
         return False
+    if record['phase'] == 'backup-selecting':
+        from ops.installer_backup_selection import recover
+        return recover(sys.modules[__name__], record)
     if record['phase'] == 'production-admitting':
         raise MaintenanceRecoveryRefused('production marker transition retained; resume admit_production_writers with its exact plan, qualification and reviewed validator; rollback is forbidden')
     phase = record["phase"]
@@ -3587,8 +3598,9 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
 class _ProductionExclusion:
     """Private live descriptions; no path, JSON receipt or preceding CLI is a lease."""
 
-    def __init__(self, roots):
-        self.paths = (roots['worker_root'] / 'worker.lock', roots['repository'])
+    def __init__(self, roots, *, include_repository=True):
+        worker = roots['worker_root'] / 'worker.lock'
+        self.paths = (worker, roots['repository']) if include_repository else (worker,)
         self.descriptors = []
         self.owner = os.getpid()
         self.active = False
@@ -3598,6 +3610,8 @@ class _ProductionExclusion:
             for path in self.paths:
                 descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
                 self.descriptors.append(descriptor)
+                if path == self.paths[0] and not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise MaintenanceRecoveryRefused('backup worker lock is not a regular file')
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.active = True
             self.check()
@@ -3766,12 +3780,14 @@ def default_candidate_verification(target: Path, snapshot: Path | None) -> None:
     qualify_candidate_migration(target, snapshot)
 
 
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-data-root", type=Path, default=DEFAULT_LEGACY_ROOT)
     parser.add_argument("--skip-tests", action="store_true", help="reserved for recovery; normal upgrades must run assurance")
     parser.add_argument("--rollback-snapshot", type=Path, help="reuse a verified snapshot only if its database state still matches the stopped service")
     parser.add_argument("--recover", action="store_true", help="only resolve an interrupted maintenance record; do not build or publish")
+    parser.add_argument('--publish-backup-only', type=Path,
+                        help='switch only the backup job to an existing immutable runtime with a committed schedule')
     parser.add_argument('--scheduled-wrapper', type=Path)
     parser.add_argument('--scheduled-storage', type=Path)
     parser.add_argument('--backup-operator-config', type=Path)
@@ -3780,7 +3796,21 @@ def main() -> None:
     parser.add_argument('--preparation-limits', type=Path, help='JSON object of bounded per-install preparation limits; omitted fields retain defaults')
     parser.add_argument('--provider-execution-seconds', type=provider_execution_seconds_argument,
                         help='finite positive provider duration; otherwise preserve the service plist setting, default 900s')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.publish_backup_only is not None:
+        if (args.recover or args.publication_mode != 'paired' or args.skip_tests
+                or args.legacy_data_root != DEFAULT_LEGACY_ROOT
+                or any((args.linux_deployment, args.scheduled_wrapper, args.scheduled_storage,
+                        args.backup_operator_config, args.provider_execution_seconds,
+                        args.preparation_limits, args.rollback_snapshot))):
+            parser.error('--publish-backup-only selects an already prepared runtime and cannot be combined with other installer modes or inputs')
+        from ops.installer_backup_selection import publish
+        from lattice.migration_permit import PreparationLimits, preparation_scope
+        with maintenance_lock(), cancellation_scope():
+            with preparation_scope(PreparationLimits()):
+                publish(sys.modules[__name__], args.publish_backup_only)
+        print(f"Selected Lattice backup runtime {args.publish_backup_only.name}")
+        return
     if args.linux_deployment is not None:
         if args.publication_mode != 'paired' or any((args.scheduled_wrapper, args.scheduled_storage, args.backup_operator_config)):
             parser.error('Linux service adoption cannot change backup publication settings')

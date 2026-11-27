@@ -6,7 +6,9 @@ import pytest
 
 from lattice import production_writer_boundary as reader
 from lattice.installed_accounting import SOURCES
+from lattice.scheduled_settings import resolve
 from ops import install
+from ops import installer_backup_selection
 from test_migration_permit import candidate
 from test_scheduler_publication import scheduled
 
@@ -20,14 +22,7 @@ def _write(path, value):
     path.write_text(json.dumps(value, sort_keys=True))
 
 
-@pytest.mark.parametrize("fault, match", [
-    (None, None),
-    ("runtime", "supported writer runtime origin differs"),
-    ("source", "supported writer source changed"),
-])
-def test_protected_candidate_binds_exact_admission_before_receipt(
-    scheduled, tmp_path, fault, match,
-):
+def _protected_schedule(scheduled, tmp_path, fault=None):
     target, sources = scheduled
     roots = {name: tmp_path / name for name in ("worker_root", "repository", "control", "kit")}
     for root in roots.values():
@@ -74,6 +69,19 @@ def test_protected_candidate_binds_exact_admission_before_receipt(
             },
         },
     })
+    return roots, qualification
+
+
+@pytest.mark.parametrize("fault, match", [
+    (None, None),
+    ("runtime", "supported writer runtime origin differs"),
+    ("source", "supported writer source changed"),
+])
+def test_protected_candidate_binds_exact_admission_before_receipt(
+    scheduled, tmp_path, fault, match,
+):
+    target, sources = scheduled
+    roots, _ = _protected_schedule(scheduled, tmp_path, fault)
     if fault:
         with pytest.raises(RuntimeError, match=match):
             install.prepare_scheduled_components(target, sources)
@@ -84,3 +92,18 @@ def test_protected_candidate_binds_exact_admission_before_receipt(
         assert install.scheduled_components(target)["files"] == result["files"]
     assert all(not (root / reader.MARKER).exists() for root in roots.values())
     assert not install.LAUNCH_AGENTS.exists()
+
+
+def test_backup_selection_requires_actual_protected_writer_markers(scheduled, tmp_path):
+    target, sources = scheduled
+    roots, qualification = _protected_schedule(scheduled, tmp_path)
+    install.prepare_scheduled_components(target, sources)
+    selected = resolve(target, data_root=install.DEFAULT_DATA_ROOT)
+    with pytest.raises(RuntimeError, match='FileNotFoundError'):
+        installer_backup_selection._check_candidate(install, selected)
+    for root in roots.values():
+        _write(root / reader.MARKER, {'qualification': _reference(qualification)})
+    installer_backup_selection._check_candidate(install, selected)
+    _write(roots['kit'] / reader.MARKER, {'qualification': {}})
+    with pytest.raises(RuntimeError, match='supported writer marker admission differs'):
+        installer_backup_selection._check_candidate(install, selected)

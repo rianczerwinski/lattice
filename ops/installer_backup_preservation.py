@@ -35,7 +35,7 @@ def _block(text, name):
     return [line.strip() for line in matches[0].splitlines() if line.strip()]
 
 
-def loaded(i, payload, plist_path):
+def loaded(i, payload, plist_path, *, idle=False):
     domain = f'gui/{i.os.getuid()}'
     result = _print(i, domain + '/' + i.BACKUP_LABEL)
     if result.returncode:
@@ -48,6 +48,10 @@ def loaded(i, payload, plist_path):
             raise RuntimeError('backup loaded state is unobservable: ' + error.strip())
         return False
     text = result.stdout.decode('utf-8', errors='strict')
+    if idle and (re.findall(r'^\tstate = (.*)$', text, re.M) != ['not running']
+                 or re.findall(r'^\tactive count = (.*)$', text, re.M) != ['0']
+                 or re.search(r'^\tpid = ', text, re.M)):
+        raise RuntimeError('scheduled backup job is not demonstrably idle')
     expected = {'path': str(plist_path), 'program': payload['ProgramArguments'][0],
                 'working directory': payload['WorkingDirectory']}
     for key, value in expected.items():
@@ -61,11 +65,8 @@ def loaded(i, payload, plist_path):
     return True
 
 
-def capture(i):
-    path = i.LAUNCH_AGENTS / (i.BACKUP_LABEL + '.plist')
-    state = i._file_state(path)
-    if state is None:
-        raise RuntimeError('service-only delivery requires a recoverable pinned backup plist')
+def pinned(i, state):
+    """Validate exact backup bytes independently of what launchd has loaded."""
     payload = plistlib.loads(state.content)
     arguments = payload.get('ProgramArguments', [])
     if len(arguments) != 6 or not Path(arguments[0]).is_absolute():
@@ -83,13 +84,20 @@ def capture(i):
     if (manifest['runtime_id'] != runtime.name or (runtime / '.pending').exists()
             or i.installed_tree_inventories(manifest['module_locations']) != manifest['source_trees']):
         raise RuntimeError('pinned backup runtime inventory differs')
-    active = loaded(i, payload, path)
     files = [runtime / 'runtime.json', runtime / 'scheduled-backup.json', runtime / '.venv/bin/python']
     files += [selected['home'] / name for name in selected['files']]
-    binding = dict(runtime=str(runtime), files={str(p): i.exact_sha256(p) for p in files},
-                   plist_sha256=hashlib.sha256(state.content).hexdigest(), plist_mode=state.mode,
-                   loaded=active)
-    return state, active, binding
+    return dict(runtime=str(runtime), files={str(p): i.exact_sha256(p) for p in files},
+                plist_sha256=hashlib.sha256(state.content).hexdigest(), plist_mode=state.mode)
+
+
+def capture(i, *, idle=False):
+    path = i.LAUNCH_AGENTS / (i.BACKUP_LABEL + '.plist')
+    state = i._file_state(path)
+    if state is None:
+        raise RuntimeError('service-only delivery requires a recoverable pinned backup plist')
+    binding = pinned(i, state)
+    active = loaded(i, plistlib.loads(state.content), path, idle=idle)
+    return state, active, dict(binding, loaded=active)
 
 
 def verify(i, prior):
