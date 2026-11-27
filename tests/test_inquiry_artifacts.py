@@ -23,12 +23,16 @@ def answer_with_files(env, cid, key, contents):
     conversations.send(cid, ConversationSend(expected_revision=state['revision'],
         idempotency_key=key, prompt='Return the report and its source annexes.'))
     invocation = ConversationService(store).seal(cid)['invocation_id']
+    return invocation, complete_files(store, invocation, key, contents)
+
+
+def complete_files(store, invocation, key, contents):
     attempt = store.create_attempt(invocation, 'artifacts:' + key, 'oracle', 2_000_000_000)
     store.mark_attempt_running(attempt['attempt_id'])
     result = store.finish_successful_attempt(attempt['attempt_id'], response='The annexes are separate files.',
         artifacts=[{'name': name, 'media_type': 'text/markdown', 'content': body}
                    for name, body in contents.items()], journal_path='oracle', runtime_receipt={'oracle': key})
-    return invocation, result['artifacts']
+    return result['artifacts']
 
 
 def unrelated(env):
@@ -143,3 +147,50 @@ def test_no_output_files_is_distinct_from_no_execution(lattice_env):
     assert document['artifact_count'] == 0 and document['artifacts'] == []
     with pytest.raises(LatticeConflict, match='invalid inquiry context pagination'):
         records.context(inquiry['inquiry_id'], kind='artifacts', characters=24001)
+
+
+@pytest.mark.oracle
+def test_read_before_completion_does_not_skip_files_produced_later(lattice_env):
+    env = lattice_env
+    inquiry, scope = active_actor(env)
+    cid = inquiry['respondent_conversation_id']
+    conversations = ConversationStore(env['store'])
+    conversations.send(cid, ConversationSend(expected_revision=conversations.get(cid)['revision'],
+        idempotency_key='delayed-output-files', prompt='Produce a report and an annex.'))
+    invocation = ConversationService(env['store']).seal(cid)['invocation_id']
+    gateway = InquiryGateway(env['store'], NoProviderSupervisor())
+    request = InquiryGatewayRequest(request_id='before-output-completion', action=InquiryAction(
+        operation='context', content='artifacts', rationale='Inspect any completed output files.'))
+    before = asyncio.run(gateway.invoke(scope, request))
+    assert before['items'] == [], 'An active execution was presented as a completed empty output roster'
+    assert before['pending']['state'] == 'active'
+    assert before['cursor'] == 0
+    complete_files(env['store'], invocation, 'delayed-output-files', {'late.md': 'Late retained file.'})
+    # Replaying an observation retains that observation; a new read follows its
+    # cursor and must see files committed after the first request.
+    replacement = InquiryGateway(env['store'], NoProviderSupervisor())
+    assert asyncio.run(replacement.invoke(scope, request)) == before
+    after = asyncio.run(replacement.invoke(scope, InquiryGatewayRequest(request_id='after-output-completion',
+        action=InquiryAction(operation='context', content='artifacts', after=before['cursor'],
+            rationale='Inspect the newly completed respondent output.'))))
+    assert after['pending'] is None
+    assert after['items'][0]['invocation_id'] == invocation
+    document = json.loads(after['items'][0]['content'])
+    assert document['artifacts'][0]['content'] == 'Late retained file.'
+
+
+@pytest.mark.oracle
+def test_artifact_completion_refuses_a_foreign_execution_binding(lattice_env):
+    env = lattice_env
+    inquiry, _ = setup_inquiry(env)
+    invocation, _ = unrelated(env)
+    with env['store']._connect() as conn:
+        row = conn.execute('''SELECT r.round_id,r.checkpoint_id,r.accepted_response_id
+            FROM conversation_rounds r JOIN conversation_executions x USING(round_id)
+            WHERE x.invocation_id=?''', (invocation,)).fetchone()
+    env['store'].record_event(project_id=env['project']['project_id'],
+        event_type='conversation.round-completed', subject_type='conversation',
+        subject_id=inquiry['respondent_conversation_id'], payload={'round_id': row['round_id'],
+            'checkpoint_id': row['checkpoint_id'], 'response_id': row['accepted_response_id']})
+    with pytest.raises(LatticeConflict, match='outside this respondent'):
+        InquiryStore(env['store']).context(inquiry['inquiry_id'], kind='artifacts')

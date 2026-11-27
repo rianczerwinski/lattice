@@ -29,7 +29,8 @@ Choose one operation: read (ordered rounds; after is an ordinal, offset/characte
 (latest failure and recovery options), observations (raw admitted provider output, including partial research and
 exposed tools; after is an event cursor, offset/characters page decoded text; follow returned cursor/next_offset),
 observations with content facts pages normalized provider records and their raw source references, with index status,
-context (content selects manifest, prompt or artifacts; after is an execution-bound event cursor; offset/characters page text),
+context (content selects manifest, prompt or artifacts; after is an execution-bound event cursor for inputs,
+or a round-completed event cursor for artifacts; offset/characters page text),
 checkpoint (content records current understanding, evidence, disagreements and next action),
 send (content is the next respondent question; context_selection optionally selects retained history), steer (content amends its
 pending request), continue (resume the retained failed request; optionally change effort or explicitly select
@@ -52,7 +53,8 @@ and source/action boundaries. There is no ambient workspace, shell, web access, 
 Inspect retained rounds, original observations and actual failures when needed. Use act with operation context and
 content manifest or prompt to inspect the exact retained context of your respondent, or artifacts to read its
 separate output files as a JSON document containing their exact text and native identities. after is an execution-bound
-event cursor, offset/characters page text. Follow cursor/next_offset to read more. Retain useful findings in checkpoint
+event cursor for inputs, or a round-completed event cursor for artifacts. Pending output is identified without advancing
+past it. offset/characters page text. Follow cursor/next_offset to read more. Retain useful findings in checkpoint
 with evidence, disagreements, open questions and next action. Do not repeat completed research. Steer a failed
 request before continuing when it needs a smaller result; use the same retained request. Target 1,500-word working
 replies and split larger findings into linked rounds. A formatting error or timeout is routine execution trouble.
@@ -569,7 +571,30 @@ class InquiryStore:
             raise LatticeConflict('invalid inquiry context pagination')
         cid = self.get(inquiry_id)['respondent_conversation_id']
         with self.store._connect() as conn:
-            rows = conn.execute("""SELECT v.seq,x.invocation_id,x.round_id,r.conversation_id,
+            conn.execute('BEGIN')
+            pending = None
+            if kind == 'artifacts':
+                # Execution admission precedes output publication. A completion
+                # cursor cannot consume an unfinished execution's future files.
+                rows = conn.execute("""SELECT v.seq,x.invocation_id,x.round_id,r.conversation_id,
+                    i.manifest_sha256,i.manifest_artifact_id,i.compiled_prompt_sha256,i.manifest_json,
+                    c.checkpoint_id AS artifact_checkpoint_id
+                    FROM events v
+                    LEFT JOIN conversation_rounds r ON r.round_id=json_extract(v.payload_json,'$.round_id')
+                    LEFT JOIN conversation_checkpoints c ON c.checkpoint_id=json_extract(v.payload_json,'$.checkpoint_id')
+                        AND c.round_id=r.round_id
+                    LEFT JOIN context_blocks b ON b.block_id=json_extract(v.payload_json,'$.response_id')
+                        AND b.block_id=r.accepted_response_id
+                    LEFT JOIN conversation_executions x ON x.invocation_id=b.producing_invocation_id
+                        AND x.round_id=r.round_id
+                    LEFT JOIN invocations i USING(invocation_id)
+                    WHERE v.subject_type='conversation' AND v.subject_id=? AND v.event_type='conversation.round-completed'
+                        AND v.seq>? ORDER BY v.seq LIMIT ?""", (cid, after, limit + 1)).fetchall()
+                active = conn.execute("""SELECT round_id,ordinal,state FROM conversation_rounds
+                    WHERE conversation_id=? AND state IN ('queued','active','needs_attention')""", (cid,)).fetchone()
+                pending = dict(active) if active else None
+            else:
+                rows = conn.execute("""SELECT v.seq,x.invocation_id,x.round_id,r.conversation_id,
                 i.manifest_sha256,i.manifest_artifact_id,i.compiled_prompt_sha256,i.manifest_json
                 FROM events v
                 LEFT JOIN conversation_executions x ON x.invocation_id=json_extract(v.payload_json,'$.invocation_id')
@@ -582,6 +607,8 @@ class InquiryStore:
         for row in rows[:limit]:
             if row['conversation_id'] != cid or row['manifest_artifact_id'] is None:
                 raise LatticeConflict(f'context execution binding is missing or outside this respondent at event {row["seq"]}')
+            if kind == 'artifacts' and row['artifact_checkpoint_id'] is None:
+                raise LatticeConflict('output completion is missing its accepted checkpoint')
             item = {key: row[key] for key in ('invocation_id', 'round_id', 'manifest_sha256', 'manifest_artifact_id')}
             item.update(event_cursor=row['seq'], kind=kind)
             digest = row['compiled_prompt_sha256'] if kind == 'prompt' else None
@@ -608,9 +635,12 @@ class InquiryStore:
             cursor, next_offset = row['seq'], 0
             if remaining == 0:
                 break
-        return {'conversation_id': cid, 'kind': kind, 'items': items, 'cursor': cursor,
+        result = {'conversation_id': cid, 'kind': kind, 'items': items, 'cursor': cursor,
             'next_offset': next_offset, 'has_more': bool(next_offset or len(rows) > len(items)),
             'counts': {'events_read': len(items), 'text_characters': characters - remaining}}
+        if kind == 'artifacts':
+            result['pending'] = pending
+        return result
 
     def _artifact_context(self, invocation_id):
         """Inspect output files only after context has established respondent membership.
@@ -631,12 +661,11 @@ class InquiryStore:
                 JOIN conversation_checkpoints c USING(round_id)
                 WHERE x.invocation_id=?""", (invocation_id,)).fetchone()
         accepted = json.loads(checkpoint['content_json']) if checkpoint else None
-        if accepted and accepted['invocation_id'] == invocation_id:
-            expected = {(a['artifact_id'], a['content_sha256']) for a in accepted['artifacts']}
-            if expected != {(a['artifact_id'], a['content_sha256']) for a in rows}:
-                raise LatticeConflict('output artifact discovery disagrees with its retained checkpoint')
-        elif rows:
+        if not accepted or accepted['invocation_id'] != invocation_id:
             raise LatticeConflict('output artifacts lack their accepted conversation checkpoint')
+        expected = {(a['artifact_id'], a['content_sha256']) for a in accepted['artifacts']}
+        if expected != {(a['artifact_id'], a['content_sha256']) for a in rows}:
+            raise LatticeConflict('output artifact discovery disagrees with its retained checkpoint')
         artifacts = []
         for row in rows:
             native = json.loads(row['generated_json'])
