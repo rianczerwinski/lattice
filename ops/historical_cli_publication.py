@@ -29,15 +29,31 @@ def require_handoff(bridge, delivery):
 def _binding(bridge, reference):
     path = bridge.exact(reference['path'])
     delivery = bridge.load_delivery(path, reference['sha256'])
-    body = bridge.dispatcher(path, reference['sha256'], delivery)
+    work_result = None
+    if 'work_result' in reference:
+        result = reference['work_result']
+        if set(result) != {'path', 'sha256'}:
+            raise ValueError('work result CLI reference differs')
+        result_path = bridge.exact(result['path'])
+        result_delivery = bridge.load_work_result_delivery(result_path, result['sha256'])
+        work_result = result_path, result['sha256'], result_delivery
+        require_handoff(bridge, result_delivery)
+    body = bridge.dispatcher(path, reference['sha256'], delivery, work_result=work_result)
     return delivery, body
+
+
+def _same_restore(before, after):
+    return all(before[key] == after[key] for key in ('path', 'sha256'))
 
 
 def prepare(bridge, destination, predecessor, successor):
     destination = bridge.exact(destination)
+    if 'work_result' in predecessor and 'work_result' not in successor:
+        successor = {**successor, 'work_result': predecessor['work_result']}
     before, old = _binding(bridge, predecessor)
     after, new = _binding(bridge, successor)
-    require_handoff(bridge, after)
+    if not _same_restore(predecessor, successor):
+        require_handoff(bridge, after)
     for key in ('fallback', 'axisvi_root', 'outport_bin'):
         if before[key] != after[key]:
             raise ValueError('CLI-only publication changes ordinary routing: '+key)
@@ -61,20 +77,25 @@ def preflight(owner, bridge, plan, action):
         if digest(bodies[key]) != plan[key]['dispatcher_sha256']:
             raise ValueError('retained dispatcher bytes differ: '+key)
     before, old = _binding(bridge, plan['predecessor'])
+    changes_restore = not _same_restore(plan['predecessor'], plan['successor'])
     if old != bodies['predecessor']:
         raise ValueError('reconstructed predecessor differs')
     if action == 'publish':
+        if 'work_result' in plan['predecessor'] and 'work_result' not in plan['successor']:
+            raise ValueError('publication would remove the retained work result reader')
         after, new = _binding(bridge, plan['successor'])
         if new != bodies['successor']:
             raise ValueError('reconstructed successor differs')
         for key in ('fallback', 'axisvi_root', 'outport_bin'):
             if before[key] != after[key]:
                 raise ValueError('CLI-only publication changes ordinary routing: '+key)
-        require_handoff(bridge, after)
+        if changes_restore:
+            require_handoff(bridge, after)
     else:
         # A broken new dependency must not strand a healthy retained route.
         # Only its sealed dispatcher bytes identify the rollback source.
-        require_handoff(bridge, before)
+        if changes_restore:
+            require_handoff(bridge, before)
     if owner.read_maintenance_record() is not None:
         raise ValueError('active native maintenance prevents CLI-only publication')
     info = destination.lstat()

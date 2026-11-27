@@ -14,6 +14,7 @@ import uuid
 import pytest
 
 from lattice import historical_cli as bridge
+from lattice.canonical import generated_object
 from ops.historical_cli_protection import MARKER, require_unprotected_restore_paths, restore_exclusion
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,6 +123,138 @@ def invoke(shim, *arguments):
     result = subprocess.run([str(shim), *arguments], capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stderr
     return result.stdout
+
+
+def result_extension(plan, root):
+    historical = plan['predecessor']
+    before = bridge.load_delivery(historical['path'], historical['sha256'])
+    entry = root / 'work result entry'
+    entry.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable)
+                     + ' -I -B -c \'import json,sys; print(json.dumps(["result", *sys.argv[1:]]))\' "$@"\n')
+    entry.chmod(0o700)
+    handoff = dict(before['installer_handoff'])
+    for name in ('installer', 'validator'):
+        retained = root / ('result-' + name + '.py')
+        retained.write_bytes(Path(handoff[name]).read_bytes())
+        handoff[name] = str(retained)
+    files = (entry, Path(handoff['installer']), Path(handoff['validator']))
+    sources = [{'ref': str(p), 'revision': None, 'sha256': sha(p)} for p in files]
+    delivery = {'contract_version': 'LatticeWorkResultCLIDelivery/1.0', 'entry': str(entry),
+                'installer_handoff': handoff, 'generated_object': generated_object(
+                    kind='lattice-work-result-cli-delivery', schema_name='lattice-work-result-cli-delivery',
+                    subject='lattice work result', sources=sources)}
+    manifest = root / 'result-delivery.json'
+    manifest.write_text(json.dumps(delivery))
+    predecessor = {key: historical[key] for key in ('path', 'sha256')}
+    successor = {**predecessor, 'work_result': {'path': str(manifest), 'sha256': sha(manifest)}}
+    return entry, predecessor, successor
+
+
+def test_result_only_transition_survives_ordinary_install_and_later_restore_delivery(case):
+    owner, plan, root = case
+    entry, predecessor, successor = result_extension(plan, root)
+    original = owner.SHIM.read_bytes()
+    exact_restore = next(line for line in original.splitlines() if line.startswith(b'  restore)'))
+    result_plan = publication.prepare(bridge, owner.SHIM, predecessor, successor)
+    publication.transition(owner, bridge, result_plan, 'publish')
+    bridge_bytes = owner.SHIM.read_bytes()
+    assert exact_restore in bridge_bytes.splitlines()
+    args = ('work', 'result', 'work id *', '--json')
+    assert json.loads(invoke(owner.SHIM, *args)) == ['result', *args]
+    for ordinary in (('work',), ('work', 'list'), ('work', 'resultx'), ('work result',), ('status',), ()):
+        assert json.loads(invoke(owner.SHIM, *ordinary)) == list(ordinary)
+    assert invoke(owner.SHIM, 'restore', '--help') == 'before\n'
+
+    later = root / 'next-runtime'
+    later.mkdir()
+    previous = owner.CURRENT_LINK.resolve()
+    assert owner.install_links(later) == previous
+    assert owner.SHIM.read_bytes() == bridge_bytes
+    assert owner.CURRENT_LINK.resolve() == later and owner.PREVIOUS_LINK.resolve() == previous
+    assert json.loads(invoke(owner.SHIM, *args)) == ['result', *args]
+
+    new_restore = {key: plan['successor'][key] for key in ('path', 'sha256')}
+    retained = publication.prepare(bridge, owner.SHIM, successor, new_restore)
+    assert retained['successor']['work_result'] == successor['work_result']
+    publication.transition(owner, bridge, retained, 'publish')
+    assert invoke(owner.SHIM, 'restore', '--help') == 'after\n'
+    assert json.loads(invoke(owner.SHIM, *args)) == ['result', *args]
+    publication.transition(owner, bridge, retained, 'rollback')
+    entry.write_text('damaged result program\n')
+    with pytest.raises(ValueError, match='dependency drift'):
+        owner.install_links(root / 'would-have-swapped')
+    assert owner.CURRENT_LINK.resolve() == later and owner.PREVIOUS_LINK.resolve() == previous
+    publication.transition(owner, bridge, result_plan, 'rollback')
+    assert owner.SHIM.read_bytes() == original
+    assert json.loads(invoke(owner.SHIM, *args)) == list(args)
+
+
+def test_result_entry_is_bound_before_publication(case):
+    owner, plan, root = case
+    entry, predecessor, successor = result_extension(plan, root)
+    qualified = publication.prepare(bridge, owner.SHIM, predecessor, successor)
+    original = owner.SHIM.read_bytes()
+    entry.write_text('substituted executable\n')
+    with pytest.raises(ValueError, match='dependency drift'):
+        publication.transition(owner, bridge, qualified, 'publish')
+    assert owner.SHIM.read_bytes() == original
+    assert owner.CURRENT_LINK.resolve() == root / 'retained-runtime'
+
+
+def test_qualified_result_transition_keeps_the_already_installed_restore_after_handoff_source_drift(case):
+    owner, original, root = case
+    _, predecessor, successor = result_extension(original, root)
+    old = bridge.load_delivery(predecessor['path'], predecessor['sha256'])
+    previous = owner.SHIM.read_bytes()
+    Path(old['installer_handoff']['installer']).write_text('def changed_installer(): pass\n')
+    with pytest.raises(ValueError, match='qualified ordinary installer handoff differs'):
+        publication.require_handoff(bridge, old)
+    plan = publication.prepare(bridge, owner.SHIM, predecessor, successor)
+    publication.transition(owner, bridge, plan, 'publish')
+    assert invoke(owner.SHIM, 'restore') == 'before\n'
+    assert json.loads(invoke(owner.SHIM, 'work', 'result')) == ['result', 'work', 'result']
+    publication.transition(owner, bridge, plan, 'rollback')
+    assert owner.SHIM.read_bytes() == previous
+
+
+def test_result_entry_binds_its_client_before_package_initialization(tmp_path):
+    root = tmp_path.resolve()
+    runtime = root / 'runtime'
+    interpreter = runtime / '.venv/bin/python'
+    subprocess.run([sys.executable, '-I', '-B', '-m', 'venv', '--without-pip', str(interpreter.parent.parent)],
+                   check=True, capture_output=True, timeout=10)
+    purelib = subprocess.check_output([str(interpreter), '-I', '-B', '-c',
+                                       'import sysconfig; print(sysconfig.get_path("purelib"))'], text=True, timeout=5)
+    package = Path(purelib.strip()) / 'lattice'
+    package.mkdir()
+    init = package / '__init__.py'
+    init.write_text('from .client import ORIGIN\n')
+    (package / 'client.py').write_text('ORIGIN = "installed"\n')
+    (package / 'cli.py').write_text('import json\nfrom . import ORIGIN\ndef main(argv): print(json.dumps([ORIGIN, *argv]))\n')
+    manifest = runtime / 'runtime.json'
+    manifest.write_text(json.dumps({'module_locations': {'lattice': str(init)}}))
+    home = root / 'result'
+    overlay = home / 'overlay'
+    overlay.mkdir(parents=True)
+    for name in ('cumulative_work_cli.py', 'cumulative_work_result.py', 'security.py'):
+        (overlay / name).write_text('')
+    replacement = overlay / 'client.py'
+    replacement.write_text('ORIGIN = "bound-reader"\n')
+    binding = home / 'binding.json'
+    binding.write_text(json.dumps({'runtime': str(runtime), 'runtime_manifest_sha256': sha(manifest),
+                                  'overlay': {path.name: sha(path) for path in overlay.iterdir()}}))
+    entry = home / 'entry.py'
+    source = Path(os.environ.get('LATTICE_WORK_RESULT_ENTRY_SOURCE', ROOT / 'ops/work_result_cli_entry.py'))
+    entry.write_bytes(source.read_bytes())
+    command = [str(interpreter), '-I', '-B', str(entry), sha(binding)]
+    result = subprocess.run([*command, 'work', 'result', 'prior work', '--json'], capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ['bound-reader', 'work', 'result', 'prior work', '--json']
+    outside = subprocess.run([*command, 'work', 'reserve', 'prior work'], capture_output=True, timeout=5)
+    assert outside.returncode == 1 and b'only serves lattice work result' in outside.stderr
+    replacement.write_text('ORIGIN = "changed"\n')
+    changed = subprocess.run([*command, 'work', 'result', 'prior work'], capture_output=True, timeout=5)
+    assert changed.returncode == 1 and b'work result dependency changed' in changed.stderr
 
 
 def test_publish_retry_rollback_preserve_all_ordinary_routes_and_selectors(case):
