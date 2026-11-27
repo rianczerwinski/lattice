@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from .conversation_preparation import PreparationBusy, join_owned
 from .inquiries import InquiryOperator, InquiryStore
 from .inquiry_failures import record_controller_failure
 from .inquiry_groups import InquiryGroupStore, InquiryGroupOperator, group_for_inquiry
+from .inquiry_limits import observe_execution_limits
 from .maintenance import Maintenance, MaintenanceDeferred
 
 
@@ -50,62 +52,75 @@ class InquirySupervisor:
             # cycle reconciles the same retained work after release.
             pass
 
+    async def _advance(self, item, subject, controller):
+        parent = None
+        try:
+            if 'inquiry_id' in item:
+                parent = await asyncio.to_thread(group_for_inquiry, self.store, subject)
+                if item['phase'] != 'stopping' and parent and parent['state'] != 'active':
+                    return False
+            warned = await asyncio.to_thread(observe_execution_limits, self.store, self.execution.boot_id, scope_id=subject)
+            if self._stopping:
+                return False
+            return bool(await controller.step(subject) or warned)
+        except (MaintenanceDeferred, PreparationBusy):
+            # Shared admission pressure leaves the same durable step runnable.
+            return False
+        except Exception as error:
+            await self._failure(item, error, parent=parent)
+            return False
+
     async def _run(self):
         operator = InquiryOperator(self.store, self.execution)
         inquiries = InquiryStore(self.store)
         groups = InquiryGroupStore(self.store)
         lieutenant = InquiryGroupOperator(self.store, self.execution)
-        while not self._stopping:
-            self._wake.clear()
-            if not await asyncio.to_thread(Maintenance(self.store).held):
-                active = [item for item in await asyncio.to_thread(inquiries.list)
-                          if item['state'] == 'active' or item['phase'] == 'stopping']
-                coordinated = [item for item in await asyncio.to_thread(groups.list) if item['state'] in ('active', 'provisioning')
-                    or (item['state'] == 'stopped' and not item['stop_acknowledged'])]
-                if not active and not coordinated:
-                    if self._wake.is_set():
-                        continue
-                    return
-                for inquiry in active:
-                    if self._stopping:
-                        return
-                    parent = await asyncio.to_thread(group_for_inquiry, self.store, inquiry['inquiry_id'])
-                    if inquiry['phase'] != 'stopping' and parent and parent['state'] != 'active':
-                        continue
-                    try:
-                        from .inquiry_limits import observe_execution_limits
-                        await asyncio.to_thread(observe_execution_limits, self.store, self.execution.boot_id,
-                            scope_id=inquiry['inquiry_id'])
-                        unit = self.store.publication_owners.start('inquiry.operator:' + inquiry['inquiry_id'],
-                            lambda: asyncio.create_task(operator.step(inquiry['inquiry_id'])))
-                        if await unit:
-                            self.kick()
-                    except MaintenanceDeferred:
-                        continue
-                    except Exception as error:
-                        # A failed controller must not strand or terminate siblings.
-                        await self._failure(inquiry, error, parent=parent)
-                for group in coordinated:
-                    if self._stopping:
-                        return
-                    try:
-                        from .inquiry_limits import observe_execution_limits
-                        await asyncio.to_thread(observe_execution_limits, self.store, self.execution.boot_id,
-                            scope_id=group['group_id'])
-                        unit = self.store.publication_owners.start('inquiry.lieutenant:' + group['group_id'],
-                            lambda: asyncio.create_task(lieutenant.step(group['group_id'])))
-                        if await unit:
-                            self.kick()
-                    except MaintenanceDeferred:
-                        continue
-                    except Exception as error:
-                        await self._failure(group, error)
-            if self._wake.is_set():
-                await asyncio.sleep(0)
-                continue
+        running = {}
+
+        def finished(label, task):
+            running.pop(label)
             try:
-                # Completion callbacks wake immediately; this bounded fallback
-                # reconciles human controls and a missed in-process notification.
-                await asyncio.wait_for(self._wake.wait(), timeout=5)
-            except TimeoutError:
-                continue
+                if task.result():
+                    self.kick()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logging.getLogger(__name__).exception('Could not retain inquiry step failure: %s', label)
+
+        def schedule(item, subject, controller, label):
+            if label not in running and not self._stopping:
+                task = self.store.publication_owners.start(label,
+                    lambda: asyncio.create_task(self._advance(item, subject, controller), name=label))
+                running[label] = task
+                task.add_done_callback(lambda done: finished(label, done))
+
+        try:
+            while not self._stopping:
+                self._wake.clear()
+                if not await asyncio.to_thread(Maintenance(self.store).held):
+                    active = [item for item in await asyncio.to_thread(inquiries.list)
+                              if item['state'] == 'active' or item['phase'] == 'stopping']
+                    coordinated = [item for item in await asyncio.to_thread(groups.list) if item['state'] in ('active', 'provisioning')
+                        or (item['state'] == 'stopped' and not item['stop_acknowledged'])]
+                    if not active and not coordinated and not running:
+                        if self._wake.is_set():
+                            continue
+                        return
+                    # Own one step per role without waiting for unrelated roles.
+                    for item in active:
+                        schedule(item, item['inquiry_id'], operator, 'inquiry.operator:' + item['inquiry_id'])
+                    for item in coordinated:
+                        schedule(item, item['group_id'], lieutenant, 'inquiry.lieutenant:' + item['group_id'])
+                if self._wake.is_set():
+                    await asyncio.sleep(0)
+                    continue
+                try:
+                    # Completion wakes immediately. The fallback covers lost
+                    # notifications and retry after shared admission pressure.
+                    await asyncio.wait_for(self._wake.wait(), timeout=5)
+                except TimeoutError:
+                    continue
+        finally:
+            # Maintenance and shutdown must still observe the real lifetime of
+            # each owned step, including preparation that cannot be cancelled.
+            await join_owned(asyncio.gather(*running.values(), return_exceptions=True))

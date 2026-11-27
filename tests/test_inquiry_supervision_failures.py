@@ -1,4 +1,5 @@
 """A failed asker reaches its lieutenant before its inquiry is exhausted."""
+import asyncio
 import hashlib
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -6,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from lattice.conversation_contracts import ConversationCreate, ConversationSend
+from lattice.conversation_preparation import PreparationBusy
+from lattice.conversation_service import ConversationService
 from lattice.conversations import ConversationStore
 from lattice.inquiries import InquiryOperator, InquiryStore
 from lattice.inquiry_contracts import InquiryControl
@@ -17,6 +20,76 @@ from lattice.maintenance import MaintenanceDeferred
 from lattice.store import LatticeConflict
 from test_inquiries import provider, setup_inquiry
 from test_inquiry_groups import setup, Supervisor, actor, complete, delegate
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+async def test_slow_asker_recovery_leaves_sibling_and_lieutenant_runnable(lattice_env, monkeypatch):
+    env = lattice_env
+    store = env['store']
+    group, _ = setup(env)
+    execution = Supervisor()
+    execution.boot_id = 'parallel-inquiry-oracle'
+    operator = InquiryGroupOperator(store, execution)
+    slow = operator.inquiries.get((await delegate(operator, group, 'm0'))['inquiry_id'])
+    sibling = operator.inquiries.get((await delegate(operator, group, 'm1'))['inquiry_id'])
+    slow_id = slow['operator_conversation_id']
+    asker = InquiryOperator(store, execution)
+    assert await asker.step(slow['inquiry_id'])
+    assert not await asker.step(slow['inquiry_id'])
+    original_attempts = []
+    provider(env, slow_id, '', original_attempts, failure='timeout')
+    service = InquirySupervisor(store, execution)
+    entered, release = asyncio.Event(), asyncio.Event()
+    sibling_sent, lieutenant_sent = asyncio.Event(), asyncio.Event()
+    preview = ConversationService.preview_async
+    send = ConversationStore.send
+    previews = []
+
+    async def hold_preview(self, cid, **options):
+        if cid != slow_id:
+            return await preview(self, cid, **options)
+        previews.append(cid)
+        entered.set()
+        await release.wait()
+        raise PreparationBusy()
+
+    def observe_admission(self, cid, request):
+        result = send(self, cid, request)
+        if cid == sibling['operator_conversation_id']:
+            sibling_sent.set()
+        elif cid == group['operator_conversation_id']:
+            lieutenant_sent.set()
+        return result
+
+    monkeypatch.setattr(ConversationService, 'preview_async', hold_preview)
+    monkeypatch.setattr(ConversationStore, 'send', observe_admission)
+    service.start()
+    shutdown = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(sibling_sent.wait(), timeout=5)
+        await asyncio.wait_for(lieutenant_sent.wait(), timeout=5)
+        assert previews == [slow_id]
+        conversations = ConversationStore(store)
+        for cid in (sibling['operator_conversation_id'], group['operator_conversation_id']):
+            assert len(conversations.get(cid)['rounds']) == 1
+        delivery = operator.groups.events(group['group_id'])
+        last_request = next(e for e in reversed(delivery) if e['event_type'] == 'inquiry-group.operator-request')
+        assert any(e['subject_id'] == slow_id and e['event_type'] == 'conversation.needs-attention'
+                   for e in last_request['payload']['delivery']['items'])
+        assert f"inquiry.operator:{slow['inquiry_id']}" in store.publication_owners.snapshot()
+        shutdown = asyncio.create_task(service.stop())
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(shutdown or service.stop(), timeout=5)
+    assert not store.publication_owners.snapshot()
+    assert operator.inquiries.get(slow['inquiry_id'])['phase'] == 'recovering_asker'
+    retained = ConversationStore(store).get(slow_id)['pending']
+    assert retained['round_id'] == original_attempts[0][1]
+    assert not any(e['event_type'] == 'inquiry.settled' for e in operator.inquiries.events(slow['inquiry_id']))
 
 
 @pytest.mark.asyncio
