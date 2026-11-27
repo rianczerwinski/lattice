@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
@@ -201,15 +203,90 @@ def test_malformed_octopus_success_cannot_masquerade_as_complete(lattice_env):
     assert any(issue["code"] == "MALFORMED_RESPONSE" for issue in item["coverage"]["issues"])
 
 
-def test_exact_intent_cannot_be_relabeled_distinct(lattice_env):
+@pytest.mark.parametrize('match', ['exact-intent', 'stable-key'])
+@pytest.mark.parametrize('relation', [WorkRelation.distinct, WorkRelation.contradicts, WorkRelation.extends])
+def test_matching_utility_cannot_be_relabeled_to_get_another_lease(lattice_env, match, relation):
     registry = CumulativeWorkRegistry(lattice_env["store"], successful_search())
-    first = registry.propose(proposal("same-intent-first"))
+    first_value = proposal("same-intent-first")
+    second_value = proposal("same-intent-second")
+    second_value.title = "Rephrased request for cumulative research"
+    second_value.search_queries = ["Reuse investigations across independent agents"]
+    if match == 'stable-key':
+        first_value.utility.stable_key = second_value.utility.stable_key = 'cumulative-research:shared-purpose'
+        second_value.objective = "Retrieve reusable research material and finish the selected inquiry."
+    first = registry.propose(first_value)
     first = registry.reserve(first["work_id"], reserve_request(first))
-    second = registry.propose(proposal("same-intent-second"))
-    exact = next(candidate for candidate in second["coverage_receipt"]["candidates"] if candidate.get("identity_match") == "exact-intent")
+    second = registry.propose(second_value)
+    prior = next(candidate for candidate in second["coverage_receipt"]["candidates"]
+                 if candidate['candidate_ref'] == f"work:{first['work_id']}")
+    assert prior['identity_match'] == match
 
     with pytest.raises(LatticeConflict, match="explicit utility identity match"):
-        registry.reserve(second["work_id"], reserve_request(second, relations={exact["candidate_ref"]: WorkRelation.distinct}))
+        registry.reserve(second["work_id"], reserve_request(second, relations={prior['candidate_ref']: relation}))
+
+    fresh = CumulativeWorkRegistry(LatticeStore(lattice_env['config']), successful_search())
+    assert fresh.get(first['work_id'])['lease'] == first['lease']
+    after = fresh.get(second['work_id'])
+    assert after['state'] == 'proposed' and after['lease'] is None
+    assert after['revision'] == second['revision']
+
+
+def test_substantively_changed_utility_can_retain_contradiction(lattice_env):
+    registry = CumulativeWorkRegistry(lattice_env['store'], successful_search())
+    earlier = registry.propose(proposal('inventory-origin'))
+    earlier = registry.reserve(earlier['work_id'], reserve_request(earlier))
+    target = f"work:{earlier['work_id']}"
+    follow_up = proposal('inventory-contradiction')
+    follow_up.utility.acceptance_criteria.append('Falsify the earlier inventory using contrary archive evidence.')
+    pending = registry.propose(follow_up)
+    prior = next(row for row in pending['coverage_receipt']['candidates'] if row['candidate_ref'] == target)
+    assert prior['identity_match'] is None
+    reserved = registry.reserve(pending['work_id'], reserve_request(pending, relations={target: WorkRelation.contradicts}))
+    assert reserved['reservation_outcome'] == 'reserved'
+
+    database = lattice_env['config'].database.as_uri()
+    with closing(sqlite3.connect(database + '?mode=ro', uri=True)) as conn:
+        rows = conn.execute("SELECT target_id,target_revision FROM edges WHERE source_id=? AND relation='contradicts'",
+                            (reserved['work_id'],)).fetchall()
+    assert [tuple(row) for row in rows] == [(target, prior['candidate_sha256'])]
+
+
+def test_failed_exact_work_can_continue_with_explicit_remaining_utility(lattice_env):
+    registry = CumulativeWorkRegistry(lattice_env["store"], successful_search())
+    first = registry.propose(proposal("failed-inventory"))
+    first = registry.reserve(first["work_id"], reserve_request(first))
+    first = registry.checkpoint(first["work_id"], WorkCheckpointV1(
+        expected_revision=first["revision"], lease_id=first["lease"]["lease_id"],
+        summary="The original source census is complete.", content="Reuse the sealed roster from the first source.",
+        completed=["source census"], remaining=["review the one missing source"],
+    ))
+    failed = registry.finish(first["work_id"], WorkFinishV1(
+        expected_revision=first["revision"], lease_id=first["lease"]["lease_id"], outcome="failed",
+        result_kind="failure", summary="The second source read failed.", content="The original source census survives.",
+    ))
+    target = f"work:{failed['work_id']}"
+    retry = registry.propose(proposal("continue-failed-inventory"))
+    prior = next(row for row in retry["coverage_receipt"]["candidates"] if row["candidate_ref"] == target)
+    assert prior["identity_match"] == "exact-intent"
+    assert prior["latest_checkpoint_block_id"] == failed["latest_checkpoint_block_id"]
+
+    with pytest.raises(LatticeConflict, match="is failed and cannot satisfy"):
+        registry.reserve(retry["work_id"], reserve_request(retry, relations={target: WorkRelation.satisfies}))
+    extension = reserve_request(retry, relations={target: WorkRelation.extends})
+    extension.dispositions[0].remaining_utility = "Review the one missing source using the retained census."
+    continued = registry.reserve(retry["work_id"], extension)
+    assert continued["reservation_outcome"] == "reserved"
+
+    fresh = CumulativeWorkRegistry(LatticeStore(lattice_env["config"]), successful_search())
+    original = fresh.get(failed["work_id"])
+    assert original["state"] == "failed" and original["lease"] is None
+    assert original["current_artifact_id"] == failed["current_artifact_id"]
+    assert original["result_block_id"] == failed["result_block_id"]
+    with closing(sqlite3.connect(lattice_env["config"].database.as_uri() + "?mode=ro", uri=True)) as conn:
+        edge = conn.execute("SELECT target_revision,metadata_json FROM edges WHERE source_id=? AND relation='extends'",
+                            (continued["work_id"],)).fetchone()
+    assert edge[0] == failed["current_content_sha256"]
+    assert json.loads(edge[1])["remaining_utility"] == extension.dispositions[0].remaining_utility
 
 
 def test_live_work_is_always_reviewed_even_when_words_do_not_overlap(lattice_env):

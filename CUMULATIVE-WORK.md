@@ -208,7 +208,9 @@ lattice work finish WORK_ID --request result.json --json
 | `distinct` | Similar language or subject matter does not produce the same observable utility. | New work may be reserved. |
 | `irrelevant` | The candidate entered through high-recall retrieval but is outside the actual utility boundary. | New work may be reserved; no semantic graph edge is asserted. |
 
-An exact intent or matching `stable_key` may not be marked `distinct` or `irrelevant`. Change the proposal if its declared utility is wrong; do not defeat deduplication through the review vocabulary.
+An exact intent or matching `stable_key` accepts `satisfies` or `overlaps`. A failed predecessor also accepts `extends` with explicit remaining utility. Open its retained checkpoint and failure record, then propose a follow-up and review that exact predecessor revision. The follow-up gets its own lease and the failure stays inspectable. Use `wait` and `claim` for a recoverable interruption in an existing unit.
+
+To test a materially incompatible claim, declare the changed question or acceptance criterion as distinct utility before reserving the follow-up. The `contradicts` review then retains the earlier work's exact revision and the reason for the disagreement.
 
 ## Failure and recovery behavior
 

@@ -922,8 +922,15 @@ class CumulativeWorkRegistry:
             for candidate_ref, disposition in dispositions.items():
                 candidate = by_ref[candidate_ref]
                 identity_match = candidate.get("identity_match")
-                if identity_match in {"exact-intent", "stable-key"} and disposition.relation in {WorkRelation.extends, WorkRelation.distinct, WorkRelation.irrelevant}:
-                    raise LatticeConflict(f"{candidate_ref} has an explicit utility identity match and cannot be dismissed as an extension, distinct, or irrelevant")
+                if identity_match in {"exact-intent", "stable-key"}:
+                    allowed_relations = {WorkRelation.satisfies, WorkRelation.overlaps}
+                    if candidate["state"] == "failed":
+                        allowed_relations.add(WorkRelation.extends)
+                    if disposition.relation not in allowed_relations:
+                        raise LatticeConflict(
+                            f"{candidate_ref} has an explicit utility identity match. Review it as satisfying or overlapping work, "
+                            "extend a failed attempt with explicitly remaining utility, or revise the declared utility."
+                        )
                 if (
                     disposition.relation == WorkRelation.satisfies
                     and candidate["source"] == "work-registry"
