@@ -35,6 +35,46 @@ LEGACY_SOL_PINS = {
 }
 
 
+def test_current_claude_effort_preserves_legacy_profile_and_rejects_new_ultra(tmp_path):
+    from lattice.execution import adapters
+
+    key = {'provider': 'anthropic', 'harness': 'claude', 'model': 'claude-fable-5-2'}
+    original = 'provider-profile:62c379f098f6f9ed6cdc06ea940ba514619f5a4fb3d735eda4e70be3fad60bcf'
+    legacy = ProviderRoute(**key, provider_profile_id=original, effort='ultra')
+    assert ProviderRoute.model_validate(legacy.model_dump()).model_dump() == legacy.model_dump()
+
+    current = ProviderRoute(**key, effort='max', execution_profile='research-fresh')
+    assert current.provider_profile_id != original
+    assert route_adapter(current.model_dump()).supported_efforts == ('low', 'medium', 'high', 'xhigh', 'max')
+    assert current.provider_profile_id in {p.select_model(current.model).profile_id
+        for p in admitted_provider_profiles() if p.provider_code == 'anthropic'}
+    with pytest.raises(ValidationError, match='Claude Code does not accept effort'):
+        ProviderRoute(**key, effort='ultra')
+    with pytest.raises(SubscriptionRouteUnavailable, match='select a supported effort explicitly'):
+        adapters.invoke_subscription(route_adapter(legacy.model_dump()), prompt='never sent',
+            schema={'type': 'object'}, runs_dir=tmp_path/'runs', subject='legacy-ultra', effort='ultra')
+    assert not (tmp_path/'runs').exists()
+
+
+@pytest.mark.asyncio
+async def test_claude_route_discovery_has_exact_current_effort_choices(lattice_env, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+    from lattice.execution import adapters
+    from lattice.security import ensure_cli_token
+    from lattice.server import create_app
+
+    monkeypatch.setattr(adapters.shutil, 'which', lambda _: None)
+    config = lattice_env['config']
+    token = ensure_cli_token(config.operator_token)
+    async with AsyncClient(transport=ASGITransport(app=create_app(config)),
+                           base_url='http://127.0.0.1:9010') as client:
+        response = await client.get('/api/v1/routes', headers={'Authorization': 'Bearer ' + token})
+    assert response.status_code == 200
+    claude = next(route for route in response.json() if route['provider_code'] == 'anthropic')
+    assert claude['available_efforts'] == ['low', 'medium', 'high', 'xhigh', 'max']
+    assert 'ultra' in claude['supported_efforts']  # The explicit historical profile has different bytes.
+
+
 @pytest.mark.parametrize('model', ['gpt-6.2-sol', 'gpt-6.2-astra'])
 @pytest.mark.parametrize('profile,transport', list(LEGACY_SOL_PINS))
 def test_additive_current_models_preserve_legacy_route_pins(model, profile, transport):
@@ -108,7 +148,12 @@ def test_catalog_admits_current_models_without_adding_execution_authority(provid
     route = ProviderRoute(provider=provider, harness=base.harness, model=model, effort=effort)
     assert selected.model_code == model
     assert effort in selected.supported_efforts
-    assert route.provider_profile_id == selected.profile_id
+    if provider == 'anthropic':
+        assert route.provider_profile_id != selected.profile_id
+        assert ProviderRoute(**route.model_dump(exclude={'provider_profile_id'}),
+                             provider_profile_id=selected.profile_id).provider_profile_id == selected.profile_id
+    else:
+        assert route.provider_profile_id == selected.profile_id
     assert selected.isolation == base.isolation
     assert selected.qualified_profiles == base.qualified_profiles
     assert selected.definition()["auth_surface"] == "consumer_subscription_cli"

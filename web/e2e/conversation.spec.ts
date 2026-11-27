@@ -1151,6 +1151,8 @@ test('inquiry creation browser: provider-specific research routes retain the sel
     { provider_code: 'google', harness: 'antigravity', supported_models: ['gemini-4-hydrogen-xhigh'] },
     { provider_code: 'xai', harness: 'grok', supported_models: ['grok-4.7'] },
     { provider_code: 'meta', harness: 'muse', supported_models: ['muse-spark-1.3-contributor'] },
+    { provider_code: 'anthropic', harness: 'claude', supported_models: ['claude-fable-5-2'],
+      available_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   ];
   await page.route('**/api/v1/routes', route => json(route, choices.map(choice => ({ ...choice,
     installed: true, qualified: true, model_code: choice.supported_models[0], official_cli: choice.harness,
@@ -1175,6 +1177,15 @@ test('inquiry creation browser: provider-specific research routes retain the sel
   const muse = form.getByRole('group', { name: 'Participant 3', exact: true });
   await muse.getByLabel('Provider').selectOption('meta');
   await muse.getByLabel('Reasoning').selectOption('xhigh');
+  await form.getByRole('button', { name: 'Add participant' }).click();
+  const claude = form.getByRole('group', { name: 'Participant 4', exact: true });
+  await claude.getByLabel('Reasoning').selectOption('ultra');
+  await claude.getByLabel('Provider').selectOption('anthropic');
+  await expect(claude.getByRole('option', { name: 'ultra · unavailable' })).toHaveJSProperty('disabled', true);
+  await form.getByRole('button', { name: 'Start supervised inquiry', exact: true }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Choose a supported reasoning effort for claude-fable-5-2.' })).toBeVisible();
+  expect(submitted).toBeNull();
+  await claude.getByLabel('Reasoning').selectOption('max');
   await form.getByRole('button', { name: 'Start supervised inquiry', exact: true }).click();
   await expect(form).not.toBeVisible();
   expect(submitted).not.toBeNull();
@@ -1182,5 +1193,6 @@ test('inquiry creation browser: provider-specific research routes retain the sel
   expect(routes[0]).toMatchObject({ provider: 'google', model: 'gemini-4-hydrogen-xhigh', effort: 'xhigh', tools: ['read_url'], network_policy: 'provider_managed' });
   expect(routes[1]).toMatchObject({ provider: 'xai', model: 'grok-4.7', tools: ['web_search', 'web_fetch'], response_transport: 'native-text' });
   expect(routes[2]).toMatchObject({ provider: 'meta', model: 'muse-spark-1.3-contributor', effort: 'xhigh', tools: ['web_search'], response_transport: 'structured' });
+  expect(routes[3]).toMatchObject({ provider: 'anthropic', model: 'claude-fable-5-2', effort: 'max', tools: ['WebSearch', 'WebFetch'] });
   await testInfo.attach('submitted-inquiry.json', { body: JSON.stringify(submitted, null, 2), contentType: 'application/json' });
 });

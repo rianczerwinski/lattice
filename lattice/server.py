@@ -523,6 +523,7 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
     @app.get("/api/v1/routes")
     async def routes(probe: bool = Query(default=False)) -> list[dict[str, Any]]:
         from .execution import installed_adapter_status
+        from .execution.adapters import CLAUDE_EFFORTS
         from .execution.model_families import listed_family_models
         if probe:
             raise HTTPException(status_code=405, detail="provider probes require an authenticated POST")
@@ -530,6 +531,7 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
         for status in statuses:
             status["listed_family_models"] = listed_family_models(status["provider_code"],
                 status.get("available_models", status.get("supported_models", [])))
+            status["available_efforts"] = list(CLAUDE_EFFORTS) if status["provider_code"] == "anthropic" else status["supported_efforts"]
         return bind_current_provider_qualifications(statuses)
 
     @app.post("/api/v1/routes/probe")

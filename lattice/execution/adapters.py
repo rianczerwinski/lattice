@@ -315,6 +315,7 @@ DEFAULT_ADAPTERS = (
 # Each cohort is immutable; a later model line adds another explicit cohort.
 MODEL_ADDITIONS = (replace(next(p for p in DEFAULT_ADAPTERS if p.provider_code == 'openai'),
     model_code='gpt-6.2-sol', supported_models=('gpt-6.2-sol', 'gpt-6.2-astra')),)
+CLAUDE_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
 EXECUTION_PROFILES = {"compiled-fresh", "research-fresh", "workspace-agent", "workspace-confined", "native-continuation", "conversation-operator"}
@@ -365,12 +366,17 @@ def muse_research_profile(base: ProviderProfile) -> ProviderProfile:
         capability_compiler='muse-research-isolation/2')
 
 
+def claude_current_profile(base: ProviderProfile) -> ProviderProfile:
+    return replace(base, supported_efforts=CLAUDE_EFFORTS)
+
+
 def admitted_provider_profiles(bases=None) -> tuple[ProviderProfile, ...]:
     bases = (*DEFAULT_ADAPTERS, *MODEL_ADDITIONS) if bases is None or bases is DEFAULT_ADAPTERS else bases
     return (*bases, *(native_text_profile(p) for p in bases if p.provider_code in ('openai', 'xai')),
         *(conversation_operator_profile(p) for p in bases if p.provider_code == 'openai'),
         *(confined_workspace_profile(p) for p in bases if p.provider_code == 'openai'),
-        *(muse_research_profile(p) for p in bases if p.provider_code == 'meta'))
+        *(muse_research_profile(p) for p in bases if p.provider_code == 'meta'),
+        *(claude_current_profile(p) for p in bases if p.provider_code == 'anthropic'))
 
 
 def route_adapter(route: dict[str, Any]) -> ProviderProfile:
@@ -393,6 +399,8 @@ def route_adapter(route: dict[str, Any]) -> ProviderProfile:
         # Retained routes explicitly naming the old profile keep its exact compiler.
         if route.get('provider_profile_id') != base.select_model(route['model']).profile_id:
             base = muse_research_profile(base)
+    if base.provider_code == 'anthropic' and route.get('provider_profile_id') != base.select_model(route['model']).profile_id:
+        base = claude_current_profile(base)
     return base.select_model(route['model'])
 
 
@@ -1451,6 +1459,8 @@ def invoke_subscription(
         raise SubscriptionRouteUnavailable("native approval execution requires its owned Claude callback and cancellation event")
     if not interactive and native_approval_callback is not None:
         raise SubscriptionRouteUnavailable("a noninteractive route cannot receive an approval callback")
+    if adapter.provider_code == 'anthropic' and effort not in CLAUDE_EFFORTS:
+        raise SubscriptionRouteUnavailable(f"Claude Code does not accept effort {effort!r}; select a supported effort explicitly")
     if effort not in adapter.supported_efforts:
         raise SubscriptionRouteUnavailable(f"{adapter.provider_code} profile does not admit effort {effort!r}")
     binary = shutil.which(adapter.executable)

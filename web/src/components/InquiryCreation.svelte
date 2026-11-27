@@ -6,7 +6,7 @@
   export let selectedConversationId: string | null;
   export let onCreated: () => Promise<void>;
 
-  type Provider = { provider_code: string; harness: string; installed: boolean; supported_models: string[]; available_models?: string[]; listed_family_models?: Record<string, string> };
+  type Provider = { provider_code: string; harness: string; installed: boolean; supported_models: string[]; available_models?: string[]; listed_family_models?: Record<string, string>; available_efforts?: string[] };
   type Participant = { key: string; provider: string; model: string; effort: string; assignment: string };
   type Draft = { assignment: string; authorization: string; lieutenant: string; participants: Participant[]; includeSelected: boolean; web: boolean; pending: Record<string, unknown> | null };
   const storageKey = `lattice.inquiry-creation.v1:${projectId}`;
@@ -22,6 +22,7 @@
   let ready = false;
   const failure = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
   const familyPrefix = 'latest:';
+  const efforts = (provider?: Provider) => provider?.available_efforts ?? ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
   const selectedID = (provider: Provider | undefined, selection: string) => {
     const candidate = selection.trim();
     if (!candidate.startsWith(familyPrefix)) return candidate;
@@ -68,6 +69,7 @@
           typeof route.harness === 'string' && typeof route.installed === 'boolean' &&
           Array.isArray(route.supported_models) && route.supported_models.every(model => typeof model === 'string') &&
           (route.available_models === undefined || (Array.isArray(route.available_models) && route.available_models.every(model => typeof model === 'string'))) &&
+          (route.available_efforts === undefined || (Array.isArray(route.available_efforts) && route.available_efforts.length > 0 && route.available_efforts.every(effort => typeof effort === 'string'))) &&
           validFamilyChoices(route))) throw new Error('Response has no valid provider list');
       providers = routes.filter(route => route.installed).map(route => ({ ...route,
         supported_models: route.available_models ?? route.supported_models }));
@@ -86,10 +88,12 @@
           if (!provider) throw new Error(`Provider ${participant.provider} is unavailable. Choose another provider or retry model choices.`);
           const model = selectedID(provider, participant.model);
           if (!model) throw new Error(`Model family ${participant.model} is unavailable for ${participant.provider}.`);
+          const effort = googleEffort(provider.provider_code, model) ?? participant.effort;
+          if (!efforts(provider).includes(effort)) throw new Error(`Choose a supported reasoning effort for ${model}.`);
           return { key: participant.key, title: model + ' / inquiry',
             assignment: participant.assignment.trim() || draft.assignment.trim(), route: {
               provider: provider.provider_code, harness: provider.harness, model,
-              effort: googleEffort(provider.provider_code, model) ?? participant.effort,
+              effort,
               execution_profile: draft.web ? 'research-fresh' : 'compiled-fresh',
               network_policy: draft.web ? 'provider_managed' : 'disabled',
               response_transport: ['openai', 'xai'].includes(provider.provider_code) ? 'native-text' : 'structured',
@@ -180,7 +184,10 @@
           {#if effort}
             <p>Reasoning: {effort} · selected by this model variant</p>
           {:else}
-            <label>Reasoning<select value={participant.effort} on:change={event => edit(index, 'effort', event.currentTarget.value)}>{#each ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as effort}<option value={effort}>{effort}</option>{/each}</select></label>
+            <label>Reasoning<select value={participant.effort} on:change={event => edit(index, 'effort', event.currentTarget.value)}>
+              {#if !efforts(provider).includes(participant.effort)}<option value={participant.effort} disabled>{participant.effort} · unavailable</option>{/if}
+              {#each efforts(provider) as effort}<option value={effort}>{effort}</option>{/each}
+            </select></label>
           {/if}
           <label>Participant assignment <small>(leave blank to use the main assignment)</small><textarea rows="2" value={participant.assignment} on:input={event => edit(index, 'assignment', event.currentTarget.value)}></textarea></label>
           <button class="quiet" type="button" on:click={() => { draft.participants = draft.participants.filter(p => p.key !== participant.key); save(); }}>Remove participant {index + 1}</button>

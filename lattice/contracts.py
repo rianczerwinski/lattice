@@ -516,6 +516,8 @@ class ProviderRoute(StrictModel):
             profile = route_adapter(self.model_dump(mode='json'))
         except RuntimeError as error:
             raise ValueError(str(error)) from error
+        if self.provider == 'anthropic' and self.effort not in profile.supported_efforts:
+            raise ValueError(f"Claude Code does not accept effort {self.effort!r}")
         if self.provider_profile_id is None:
             self.provider_profile_id = profile.profile_id
         elif self.provider_profile_id != profile.profile_id:
