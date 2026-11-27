@@ -1,4 +1,5 @@
 from copy import deepcopy
+import os
 from typing import get_args
 from uuid import uuid4
 
@@ -51,6 +52,9 @@ def test_standing_instructions_across_provider_assembly(tmp_path, adapter):
     assert lattice.inspect(invocation["invocation_id"])["compiled_prompt"] == sent.decode()
     source.unlink()
     with pytest.raises(LatticeConflict, match="operator instructions unavailable"):
+        lattice.compositor.compile(draft, preview=True)
+    os.mkfifo(source)
+    with pytest.raises(LatticeConflict, match="must be a regular file"):
         lattice.compositor.compile(draft, preview=True)
 
 

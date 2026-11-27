@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import uuid
 from typing import Any
 
@@ -51,7 +53,10 @@ class ContextCompositor:
         if source is None:
             return None
         try:
-            with source.open("rb") as file:
+            descriptor = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    raise ValueError("operator instructions must be a regular file")
                 raw = file.read(MAX_OPERATOR_INSTRUCTIONS_BYTES + 1)
             if len(raw) > MAX_OPERATOR_INSTRUCTIONS_BYTES:
                 raise ValueError("operator instructions exceed their byte limit")
