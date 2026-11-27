@@ -697,7 +697,7 @@ async def test_lifecycle_bounds_terminal_eof_and_open_drain(lattice_env, tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["terminal_store", "projection"])
-async def test_public_lifecycle_failure_is_visible_and_reconcilable(lattice_env, tmp_path, monkeypatch, fault):
+async def test_public_lifecycle_failure_is_visible_and_reconcilable(lattice_env, tmp_path, monkeypatch, caplog, fault):
     store = lattice_env["store"]
     run = _lifecycle_run(lattice_env, tmp_path, _completed_worker())
     finish = store.finish_run_attempt
@@ -705,7 +705,10 @@ async def test_public_lifecycle_failure_is_visible_and_reconcilable(lattice_env,
     reached = asyncio.Event()
     def fail(*args, **kwargs):
         reached.set()
-        raise OSError(f"planted {fault} failure")
+        try:
+            raise ValueError("planted lifecycle cause")
+        except ValueError as cause:
+            raise OSError(f"planted {fault} failure") from cause
     monkeypatch.setattr(store if fault == "terminal_store" else DurableRunJournal, "finish_run_attempt" if fault == "terminal_store" else "finish", fail)
     supervisor = DurableRunSupervisor(store, journal_root=tmp_path / "journals")
     attempt = await supervisor.execute(run["run_id"], "public-failure")
@@ -714,6 +717,11 @@ async def test_public_lifecycle_failure_is_visible_and_reconcilable(lattice_env,
     await asyncio.sleep(.05)
     status = await supervisor.wait(attempt["attempt_id"])
     assert status["supervision_failure"]["error_text"] == f"OSError: planted {fault} failure"
+    trace = status["supervision_failure"]["traceback"]
+    assert "in fail" in trace
+    assert "ValueError: planted lifecycle cause" in trace
+    assert f"OSError: planted {fault} failure" in trace
+    assert "planted lifecycle cause" in caplog.text
     assert status["state"] == ("running" if fault == "terminal_store" else "completed")
     assert supervisor.inspect_run(run["run_id"])["attempts"][-1]["supervision_failure"] == status["supervision_failure"]
     # Exercise the actual registered inspection endpoint without starting a

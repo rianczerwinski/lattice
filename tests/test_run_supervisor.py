@@ -344,6 +344,40 @@ async def test_negative_control_worker_cannot_repeat_a_completed_unit(lattice_en
 
 
 @pytest.mark.asyncio
+async def test_rejected_repeat_preserves_cleanup_failure_origin(lattice_env, tmp_path, monkeypatch) -> None:
+    import lattice.run_supervisor as runtime
+    run, work_root, release_file, journals, unit_one_before, _ = await _interrupt_during_two(
+        lattice_env, tmp_path, operation_key="repeat-cleanup-refusal", behavior="repeat-completed-one")
+    release_file.write_text("continue\n", encoding="utf-8")
+    supervisor = DurableRunSupervisor(lattice_env["store"], journal_root=journals)
+    await supervisor.start()
+    prove = runtime.terminate_and_prove_process_dead
+
+    def refuse_termination(_identity):
+        raise PermissionError("planted cleanup permission refusal")
+
+    monkeypatch.setattr(runtime, "terminate_and_prove_process_dead", refuse_termination)
+    try:
+        attempt = await supervisor.execute(run["run_id"], "repeat-cleanup-refusal-two")
+        status = await supervisor.wait(attempt["attempt_id"])
+        failure = status["supervision_failure"]
+        assert status["state"] == "running" and failure["reconciliation"] == "pending"
+        assert "cannot start from completed" in failure["evidence_failure"]
+        assert "in refuse_termination" in failure["traceback"]
+        assert "PermissionError: planted cleanup permission refusal" in failure["traceback"]
+        assert (work_root / "result-one.txt").read_bytes() == unit_one_before
+    finally:
+        monkeypatch.setattr(runtime, "terminate_and_prove_process_dead", prove)
+        if "attempt" in locals():
+            recovered = await supervisor.reconcile_attempt(attempt["attempt_id"])
+    assert recovered["state"] == "failed"
+    assert recovered["supervision_failure"]["reconciliation"] == "resolved"
+    assert recovered["supervision_failure"]["evidence_failure"] == failure["evidence_failure"]
+    events = lattice_env["store"].events_after(run["project_id"], 0, 1000)
+    assert sum(event["event_type"] == "durable-run-unit.started" and event["subject_id"] == f"{run['run_id']}:one" for event in events) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.contract
 async def test_stop_waits_for_the_worker_declared_unit_boundary(lattice_env, tmp_path) -> None:
     declaration, work_root, release_file = _bound_fixture(lattice_env, tmp_path, operation_key="boundary-stop", behavior="normal")

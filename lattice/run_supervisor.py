@@ -10,6 +10,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import traceback
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -425,6 +426,8 @@ class DurableRunSupervisor:
         self._failures[execution.attempt_id] = {
             "phase": execution.lifecycle_phase,
             "error_text": f"{type(error).__name__}: {error}",
+            "traceback": "".join(traceback.format_exception(error)),
+            "evidence_failure": execution.evidence_failure,
             "reconciliation": "pending",
             "process_exited": execution.process.poll() is not None,
             "projection_status": "failed" if execution.lifecycle_phase == "projection" else "unpublished",
