@@ -304,6 +304,39 @@ def test_antigravity_keeps_large_prompts_and_schemas_out_of_process_arguments(mo
 
 
 @pytest.mark.oracle
+@pytest.mark.parametrize('model', ['gemini-4-argon-high', 'gemini-4-hydrogen-xhigh'])
+def test_antigravity_probe_preserves_effort_encoded_in_model_identity(monkeypatch, tmp_path, model):
+    flags = '--print --model --effort --sandbox --log-file --json-schema --output-format --disable-slash-commands'
+
+    def fake_run(command, **_kwargs):
+        if command[-1] == '--version':
+            text = '1.1.19\n'
+        elif command[-1] == '--help':
+            text = flags
+        elif command[-1] == 'models':
+            text = model + '\tRequested model\n'
+        elif '--effort' in command and command[command.index('--effort') + 1] != model.rsplit('-', 1)[1]:
+            # Observed native CLI refusal for Hydrogen XHigh plus --effort high.
+            return subprocess.CompletedProcess(command, 1, '', 'model/effort conflict')
+        else:
+            text = model + '\tRequested model\n'
+        return subprocess.CompletedProcess(command, 0, text, '')
+
+    monkeypatch.setattr(antigravity, 'run_bounded', fake_run)
+    monkeypatch.setattr(antigravity, 'isolated_home', lambda root, allow_web: (root, {}))
+    qualified, detail = antigravity.capability_probe('/fixture/agy', model=model, effort='high', allow_web=False)
+    assert qualified, detail
+    root = tmp_path / 'generation'
+    root.mkdir()
+    effort = model.rsplit('-', 1)[1]
+    command, *_ = antigravity.prepare(binary='/fixture/agy', root=root, model=model,
+        effort=effort, prompt='Retained question', schema={'type': 'object'}, allow_web=False,
+        timeout=60, log_path=root / 'driver.log')
+    assert command[command.index('--model') + 1] == model
+    assert command[command.index('--effort') + 1] == effort
+
+
+@pytest.mark.oracle
 def test_antigravity_probe_rejects_silent_model_fallback(monkeypatch, tmp_path: Path) -> None:
     binary = tmp_path / "agy"
     binary.write_text("fixture", encoding="utf-8")

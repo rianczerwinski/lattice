@@ -335,7 +335,10 @@ def capability_probe(binary: str, *, model: str, effort: str, allow_web: bool) -
             models = run_bounded([binary, "models"], timeout=30, cwd=root, env=environment)
             if models.returncode != 0 or model not in {_effective_model(line) for line in models.stdout.splitlines()}:
                 return False, f"subscription model {model!r} is unavailable"
-            selected = run_bounded([binary, "--model", model, "--effort", effort, "-p", "/model"], timeout=30, cwd=root, env=environment)
+            # Model identities can encode an effort variant. Catalogue probing
+            # must not override it with the generic probe effort; generation
+            # still receives the caller's exact effort in prepare().
+            selected = run_bounded([binary, "--model", model, "-p", "/model"], timeout=30, cwd=root, env=environment)
             effective = _effective_model(selected.stdout)
             if selected.returncode != 0 or effective != model:
                 return False, f"requested model {model!r} would execute as {effective or 'unreported'!r}"
