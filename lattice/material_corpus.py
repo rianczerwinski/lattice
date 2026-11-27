@@ -16,7 +16,10 @@ import subprocess
 import tempfile
 
 from .canonical import canonical_bytes, sha256_bytes, strict_json_loads
-from .cumulative_work_contracts import WORK_CORPUS_DELIVERY_LIMIT, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, WORK_CORPUS_SEMANTIC_TOP
+from .cumulative_work_contracts import (
+    WORK_CORPUS_DELIVERY_LIMIT, WORK_CORPUS_SEMANTIC_TOP, WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS,
+    WORK_MATERIAL_QUERY_TIMEOUT_SECONDS,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -26,7 +29,7 @@ MAX_REPLY = 32 * 1024 * 1024
 
 
 class OctopusMaterialSearch:
-    def __init__(self, base_url, *, timeout=WORK_CORPUS_QUERY_TIMEOUT_SECONDS, binary=None):
+    def __init__(self, base_url, *, timeout=WORK_MATERIAL_QUERY_TIMEOUT_SECONDS, binary=None):
         self.base_url, self.timeout, self.binary = base_url.rstrip('/'), timeout, binary
 
     @staticmethod
@@ -59,7 +62,8 @@ class OctopusMaterialSearch:
                 for scope in source.scopes:
                     command.extend(['--scope', scope])
                 with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-                    process = subprocess.run(command, stdout=output, stderr=errors, timeout=self.timeout + 5, check=False)
+                    process = subprocess.run(command, stdout=output, stderr=errors,
+                                             timeout=self.timeout + WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS, check=False)
                     output.seek(0)
                     raw = output.read(MAX_REPLY + 1)
                     errors.seek(0)

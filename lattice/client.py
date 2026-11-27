@@ -113,11 +113,17 @@ class LatticeClient:
         return self._request('POST', '/api/v1/inquiry-groups/' + urllib.parse.quote(group_id, safe='') + '/control', payload)
 
     def work_propose(self, request: Any) -> dict[str, Any]:
-        from .cumulative_work_contracts import WorkProposalV1, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, cumulative_work_id
+        from .cumulative_work_contracts import (
+            WorkProposalV1, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS,
+            WORK_MATERIAL_QUERY_TIMEOUT_SECONDS, cumulative_work_id,
+        )
 
         value = request if isinstance(request, WorkProposalV1) else WorkProposalV1.model_validate(request)
         payload = value.model_dump(mode="json")
-        timeout = len(value.search_queries) * WORK_CORPUS_QUERY_TIMEOUT_SECONDS + 35.0
+        material_timeout = WORK_MATERIAL_QUERY_TIMEOUT_SECONDS + WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS
+        per_query = sum(WORK_CORPUS_QUERY_TIMEOUT_SECONDS if source == "octopus" else material_timeout
+                        for source in value.corpus.sources)
+        timeout = len(value.search_queries) * per_query + 35.0
         try:
             return self._request("POST", "/api/v1/work/proposals", payload, timeout=timeout)
         except LatticeClientError as error:
@@ -144,12 +150,20 @@ class LatticeClient:
         return self._request("GET", f"/api/v1/work/{urllib.parse.quote(work_id, safe='')}")
 
     def work_action(self, work_id: str, action: str, request: Any) -> dict[str, Any]:
-        from .cumulative_work_contracts import MAX_WORK_QUERIES, WORK_CORPUS_QUERY_TIMEOUT_SECONDS
+        from .cumulative_work_contracts import (
+            MAX_WORK_CORPUS_SOURCES, MAX_WORK_QUERIES, WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS,
+            WORK_MATERIAL_QUERY_TIMEOUT_SECONDS,
+        )
 
         if action not in {"refresh", "reserve", "claim", "renew", "checkpoint", "wait", "finish"}:
             raise ValueError("unknown cumulative-work operation")
         payload = request.model_dump(mode="json") if hasattr(request, "model_dump") else request
-        timeout = MAX_WORK_QUERIES * WORK_CORPUS_QUERY_TIMEOUT_SECONDS + 35.0 if action == "refresh" else 35.0
+        timeout = 35.0
+        if action == "refresh":
+            # The refresh request carries the revision. The server owns the
+            # saved query/source roster, so bound observation by its legal maximum.
+            max_query = WORK_MATERIAL_QUERY_TIMEOUT_SECONDS + WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS
+            timeout += MAX_WORK_QUERIES * MAX_WORK_CORPUS_SOURCES * max_query
         try:
             return self._request("POST", f"/api/v1/work/{urllib.parse.quote(work_id, safe='')}/{action}", payload, timeout=timeout)
         except LatticeClientError as error:

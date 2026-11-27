@@ -11,8 +11,13 @@ from .canonical import sha256_bytes
 
 
 MAX_WORK_QUERIES = 20
+MAX_WORK_CORPUS_SOURCES = 4
 MAX_WORK_DISPOSITIONS = 1000
 WORK_CORPUS_QUERY_TIMEOUT_SECONDS = 120.0
+# Octopus can wait 210 seconds for a cold material query encoder, with a
+# three-second catalogue read on either side. Leave room for local transport.
+WORK_MATERIAL_QUERY_TIMEOUT_SECONDS = 225.0
+WORK_MATERIAL_QUERY_PROCESS_GRACE_SECONDS = 5.0
 WORK_CORPUS_SEMANTIC_TOP = 200
 WORK_CORPUS_DELIVERY_LIMIT = 1000
 
@@ -72,7 +77,8 @@ class WorkMaterialSourceV1(StrictModel):
 class WorkCorpusPolicyV1(StrictModel):
     # Preserve the legacy string and default serialization: old proposals keep
     # their retry identity. Material authority is an explicit source descriptor.
-    sources: list[Literal["octopus"] | WorkMaterialSourceV1] = Field(default_factory=lambda: ["octopus"], min_length=1, max_length=4)
+    sources: list[Literal["octopus"] | WorkMaterialSourceV1] = Field(
+        default_factory=lambda: ["octopus"], min_length=1, max_length=MAX_WORK_CORPUS_SOURCES)
     required: Literal[True] = True
     max_results_per_query: int = Field(default=200, ge=1, le=1000)
     max_coverage_age_seconds: int = Field(default=3600, ge=60, le=604_800)

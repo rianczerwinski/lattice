@@ -113,6 +113,8 @@ def test_installed_material_client_owns_authentication_and_exact_query(monkeypat
         assert '--base-url' in command and '--scope' in command and command[-1] == 'canon'
         assert '--capability' not in command
         assert command[command.index('--request') - 1] == 'search'
+        assert float(command[command.index('--timeout') + 1]) == 225.0
+        assert timeout == 230.0
         body = json.loads(Path(command[command.index('--request') + 1]).read_text())
         assert [clause['op'] for clause in body['query']['should']] == ['text', 'semantic']
         assert body['query']['should'][1]['top'] == 200 and body['limit'] == 1000 and body['after'] == 0

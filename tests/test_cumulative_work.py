@@ -479,6 +479,7 @@ def test_collection_age_includes_later_query_delay(lattice_env, monkeypatch):
 
 def test_work_client_waits_for_sequential_queries(monkeypatch):
     from lattice.client import LatticeClient
+    from lattice.cumulative_work_contracts import WorkMaterialSourceV1
 
     calls = []
 
@@ -491,11 +492,12 @@ def test_work_client_waits_for_sequential_queries(monkeypatch):
     value = proposal("client-query-budget")
     value.search_queries = ["first query", "second query"]
     client.work_propose(value)
+    value.corpus.sources += [WorkMaterialSourceV1(source="octopus-materials", scopes=["canon"]),
+                             WorkMaterialSourceV1(source="octopus-materials", scopes=["private"])]
+    client.work_propose(value)
     client.work_action("work_example", "refresh", {"expected_revision": 2})
     client.work_action("work_example", "reserve", {})
-    assert calls[0][2] >= 2 * 120 + 35
-    assert calls[1][2] >= 20 * 120 + 35
-    assert calls[2][2] == 35.0
+    assert [call[2] for call in calls] == [2 * 120 + 35, 2 * (120 + 230 + 230) + 35, 20 * 4 * 230 + 35, 35.0]
 
 
 def test_lost_proposal_response_names_exact_inspection_and_retry(lattice_env, monkeypatch):
