@@ -120,22 +120,25 @@ def test_scrub_readback_accepts_both_counts(tmp_path, count, monkeypatch):
 
 
 @pytest.mark.parametrize('selected', [False, True])
-def test_recovery_entrypoint_passes_selected_or_default_limits(tmp_path, monkeypatch, selected):
+@pytest.mark.parametrize('with_reservation', [False, True])
+def test_recovery_entrypoint_passes_limits_and_reservation(tmp_path, monkeypatch, selected, with_reservation):
     from lattice import backup_recovery
     import lattice.snapshot_repository as repository_module
     paths = [tmp_path / name for name in ('repo', 'kit', 'control')]
     for path in paths[:2]:
         path.mkdir()
     observed = []
-    def repository(*args, limits):
-        observed.append(limits)
+    def repository(*args, limits, inherited_fds):
+        observed.append((limits.batch_files, inherited_fds))
         paths[2].mkdir()
         return SimpleNamespace(control=paths[2], limits=limits)
     monkeypatch.setattr(repository_module, 'Repository', repository)
-    operator = {'backend': {'kind': 'restic-online-v1', 'limits': {'batch_files': 8192}}} if selected else None
-    with backup_recovery.repository_store(source=tmp_path / 'unavailable-source', operator=operator,
-            repository=paths[0], kit=paths[1], control=paths[2]):
-        assert observed[0].batch_files == 8192
+    operator = {'backend': {'kind': 'restic-online-v1', 'limits': {'batch_files': 4096}}} if selected else None
+    with (tmp_path / 'reservation').open('xb') as reservation:
+        fds = (reservation.fileno(),) if with_reservation else ()
+        with backup_recovery.repository_store(source=tmp_path / 'unavailable-source', operator=operator,
+                repository=paths[0], kit=paths[1], control=paths[2], inherited_fds=fds):
+            assert observed == [(4096 if selected else 8192, fds)]
 
 
 @pytest.mark.parametrize('truncated', [False, True])
