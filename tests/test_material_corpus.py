@@ -141,6 +141,94 @@ def library_page():
     return value
 
 
+def rendition_page(case):
+    value = library_page()
+    states = {'all': {'native-rendition-required': 2}, 'mixed': {'ready': 1, 'bounded-rendition-required': 1},
+              'empty': {}, 'ready': {'ready': 1}}[case]
+    coverage = value['evaluation']['text_coverage']
+    coverage.update(states=states, source_text_complete=case in {'empty', 'ready'})
+    value['examined'] = sum(states.values())
+    if case in {'all', 'empty'}:
+        value.update(results=[], matched=0, delivered=0)
+    value['filtered'] = value['examined'] - value['delivered']
+    for leg in value['legs']:
+        leg['matches'] = value['matched']
+    value['legs'][1]['unique_chunks'] = states.get('ready', 0)
+    return value
+
+
+@pytest.mark.parametrize('case', ['all', 'mixed', 'empty', 'ready'])
+def test_rendition_gap_is_distinct_from_a_complete_empty_material_selection(lattice_env, case):
+    def search(query, top, source):
+        return {**material_search(query, top, source), 'response': rendition_page(case)}
+
+    registry = CumulativeWorkRegistry(lattice_env['store'], None, search)
+    item = registry.propose(material_proposal('text-coverage-' + case))
+    receipt = item['coverage_receipt']
+    assert {candidate['source'] for candidate in receipt['candidates']} == (
+        {'octopus-materials'} if case in {'mixed', 'ready'} else set())
+    assert receipt['corpus_policy']['evaluation_contract_version'] == 2
+    if case in {'empty', 'ready'}:
+        assert receipt['complete'] is True
+        assert registry.reserve(item['work_id'], reserve_request(item))['state'] == 'active'
+    else:
+        assert receipt['complete'] is False
+        assert [(issue['code'], issue['text_states']) for issue in receipt['issues']] == [
+            ('MATERIAL_RENDITION_GAP', rendition_page(case)['evaluation']['text_coverage']['states'])]
+        with pytest.raises(LatticeConflict, match='coverage is incomplete'):
+            registry.reserve(item['work_id'], reserve_request(item))
+
+
+@pytest.mark.parametrize('case', ['all', 'ready'])
+def test_pending_legacy_reservation_rechecks_exact_material_evidence_without_search(lattice_env, monkeypatch, case):
+    def search(query, top, source):
+        return {**material_search(query, top, source), 'response': rendition_page(case)}
+
+    registry = CumulativeWorkRegistry(lattice_env['store'], None, search)
+    validate = material_corpus.candidates
+
+    def legacy_validator(searches, *, max_results):
+        matches, _, _ = validate(searches, max_results=max_results)
+        return matches, [], True
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(material_corpus, 'TEXT_COVERAGE_VERSION', 1)
+        legacy.setattr(material_corpus, 'candidates', legacy_validator)
+        item = registry.propose(material_proposal('legacy-text-coverage-' + case))
+    assert item['coverage_receipt']['complete'] is True
+    assert item['coverage_receipt']['corpus_policy']['evaluation_contract_version'] == 1
+    request = reserve_request(item)
+    monkeypatch.setattr(registry, 'material_search', lambda *_: pytest.fail('reservation repeated search'))
+    if case == 'ready':
+        reserved = registry.reserve(item['work_id'], request)
+        assert reserved['state'] == 'active' and reserved['coverage']['sha256'] == item['coverage']['sha256']
+    else:
+        with pytest.raises(LatticeConflict, match='retained material coverage does not establish complete renditions'):
+            registry.reserve(item['work_id'], request)
+        assert registry.get(item['work_id'])['state'] == 'proposed'
+
+
+def test_interrupted_collection_reuses_a_retained_rendition_gap(lattice_env):
+    calls = []
+
+    def search(query, top, source):
+        calls.append(query)
+        if calls == ['first', 'second']:
+            raise SystemExit(73)
+        return {**material_search(query, top, source), 'response': rendition_page('all')}
+
+    store = lattice_env['store']
+    value = material_proposal('retained-rendition-gap').model_copy(update={'search_queries': ['first', 'second']})
+    with pytest.raises(SystemExit) as stopped:
+        CumulativeWorkRegistry(store, None, search).propose(value)
+    assert stopped.value.code == 73
+    item = CumulativeWorkRegistry(store, None, search).propose(value)
+    assert calls == ['first', 'second', 'second']
+    assert [issue['query'] for issue in item['coverage_receipt']['issues']
+            if issue['code'] == 'MATERIAL_RENDITION_GAP'] == ['first', 'second']
+    assert item['coverage_receipt']['complete'] is False
+
+
 @pytest.mark.parametrize('interrupted', [False, True])
 def test_vector_gap_retains_lexical_candidates_without_admitting_required_work(lattice_env, monkeypatch, interrupted):
     store = lattice_env['store']

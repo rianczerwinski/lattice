@@ -670,13 +670,17 @@ class CumulativeWorkRegistry:
                 epoch = saved.get('observation', {}).get('collection_started_epoch')
                 now = int(time.time())
                 if type(epoch) is int and 0 <= now - epoch <= proposal.corpus.max_coverage_age_seconds:
-                    completed = (material_corpus.lexical_complete(saved, max_results=top) if lexical
-                                 else validate([saved], max_results=top)[2])
+                    if lexical:
+                        retained = material_corpus.lexical_complete(saved, max_results=top)
+                    else:
+                        _, issues, complete = validate([saved], max_results=top)
+                        retained = complete or material and (material_corpus.vector_gap(saved) or any(
+                            issue['code'] == material_corpus.RENDITION_GAP for issue in issues))
                     # An interrupted collection can retain the known reason a
                     # semantic request failed and continue its independent text
                     # read. An explicit refresh of the published receipt uses a
                     # new registry revision and observes both legs again.
-                    if completed or material and not lexical and material_corpus.vector_gap(saved):
+                    if retained:
                         return saved, {'block_id': row['block_id'], 'sha256': row['content_sha256']}, epoch
             started = int(time.time())
             intent_block = self._block(conn, semantic_type='cumulative-work-search-intent', content=canonical_bytes(intent),
@@ -788,7 +792,7 @@ class CumulativeWorkRegistry:
                     **proposal.corpus.model_dump(mode="json"),
                     "semantic_top": WORK_CORPUS_SEMANTIC_TOP,
                     "delivery_limit": WORK_CORPUS_DELIVERY_LIMIT,
-                    "evaluation_contract_version": 1,
+                    "evaluation_contract_version": material_corpus.TEXT_COVERAGE_VERSION if materials else 1,
                     "selection_bounded": True,
                 },
                 "registry_fingerprint": registry["fingerprint"],
@@ -848,6 +852,32 @@ class CumulativeWorkRegistry:
             raise LatticeConflict("cumulative-work coverage receipt does not bind this work item")
         return value
 
+    def _check_material_text_coverage(self, document, coverage):
+        intent = document['intent']
+        sources = [source for source in intent['corpus']['sources'] if isinstance(source, dict)]
+        if not sources or coverage['corpus_policy'].get('evaluation_contract_version') == material_corpus.TEXT_COVERAGE_VERSION:
+            return
+        # Older receipts did not distinguish a complete search of available
+        # renditions from coverage of the selection. Reuse their sealed local
+        # observations, with no search, model dispatch or freshness change.
+        remaining = {(canonical_bytes(source), query) for source in sources for query in intent['search_queries']}
+        limit = intent['corpus']['max_results_per_query']
+        try:
+            for ref in coverage['generated_object']['sources']:
+                observation = strict_json_loads(self.store.blobs.get(ref['sha256']))
+                if observation.get('source') != 'octopus-materials':
+                    continue
+                key = (canonical_bytes(observation['descriptor']), observation['query'])
+                if key not in remaining or not material_corpus.candidates([observation], max_results=limit)[2]:
+                    break
+                remaining.remove(key)
+            else:
+                if not remaining:
+                    return
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise LatticeConflict('retained material coverage evidence is unavailable; refresh before reservation') from error
+        raise LatticeConflict('retained material coverage does not establish complete renditions; refresh before reservation')
+
     @staticmethod
     def _assert_lease(document: dict[str, Any], lease_id: str, *, allow_expired: bool = False) -> dict[str, Any]:
         lease = document.get("lease")
@@ -877,6 +907,7 @@ class CumulativeWorkRegistry:
             max_age = int(document["intent"]["corpus"]["max_coverage_age_seconds"])
             if int(time.time()) - int(coverage["collection_started_epoch"]) > max_age:
                 raise LatticeConflict("prior-work coverage is stale; refresh it before reservation")
+            self._check_material_text_coverage(document, coverage)
             registry = self._registry_candidates(conn, document, exclude_work_id=work_id)
             if registry["fingerprint"] != coverage["registry_fingerprint"] or not registry["complete"]:
                 raise LatticeConflict("the shared work registry changed after review; refresh coverage before reservation")

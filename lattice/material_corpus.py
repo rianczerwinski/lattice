@@ -28,6 +28,8 @@ RECIPE = 'utf8-cp4000-overlap400-maxcosine/1'
 MAX_REPLY = 32 * 1024 * 1024
 LEXICAL_MODE = 'lexical-only'
 VECTOR_GAP = 'VECTOR_INDEX_PENDING'
+RENDITION_GAP = 'MATERIAL_RENDITION_GAP'
+TEXT_COVERAGE_VERSION = 2
 
 
 def vector_gap(observation):
@@ -209,6 +211,11 @@ def _candidate_pages(searches, *, max_results, verify_lexical=False):
                                              'candidate_sha256': sha256_bytes(canonical_bytes(row)), 'queries': [], 'result': row})
                 if search['query'] not in item['queries']:
                     item['queries'].append(search['query'])
+        if valid and not lexical and coverage['source_text_complete'] is not True:
+            complete = False
+            issues.append({'query': search['query'], 'source': 'octopus-materials', 'code': RENDITION_GAP,
+                           'affectsCompleteness': True, 'text_states': states,
+                           'reason': 'Some selected registered materials have no searchable text rendition.'})
         if lexical and valid and not verify_lexical:
             complete = False
             issues.append({'query': search['query'], 'source': 'octopus-materials', 'code': 'MATERIAL_LEXICAL_ONLY',
