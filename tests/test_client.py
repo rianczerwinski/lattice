@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import importlib
+from io import BytesIO
+import json
 import os
+from pathlib import Path
 import stat
+import sys
+import tomllib
+from urllib.error import HTTPError
 
 import pytest
 
 from lattice.client import LatticeClient, LatticeClientError
 from lattice.contracts import ContextAssemblyV1, ContextSelection, DirectActorBinding, InvocationBatchCreateV1, InvocationBatchPreviewV1, InvocationSpecV1, ProjectCreate, ProviderRoute
 from lattice.outport import OutportService
+
+
+def declared_cli():
+    manifest = Path(__file__).resolve().parents[1] / 'pyproject.toml'
+    module, name = tomllib.loads(manifest.read_text())['project']['scripts']['lattice'].split(':')
+    return getattr(importlib.import_module(module), name)
 
 
 @pytest.fixture
@@ -81,6 +94,72 @@ def test_nonprovisioning_client_rejects_unsafe_credentials(client_credential_pat
         LatticeClient.from_environment(provision_token=False)
     after = path.lstat()
     assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (before.st_ino, before.st_mode, before.st_mtime_ns)
+
+
+@pytest.mark.parametrize('http_status,state,detail,exit_code', [
+    (200, 'succeeded', None, 0),
+    (200, 'failed', None, 1),
+    (200, 'interrupted', None, 1),
+    (404, None, 'not found: fixture.consumer:one-call', 1),
+    (409, None, 'external execution was reserved but has no sealed invocation', 1),
+])
+def test_declared_result_cli_preserves_native_transport_and_avoids_full_cli(
+        client_credential_path, monkeypatch, capsys, http_status, state, detail, exit_code):
+    existing = LatticeClient.from_environment()
+    monkeypatch.setitem(sys.modules, 'lattice.cli', None)
+    args = ['result', '--operation-key', 'one-call', '--external-project-key', 'fixture.consumer']
+    calls = []
+
+    def urlopen(request, *, timeout):
+        assert request.get_method() == 'GET'
+        assert request.full_url == 'http://127.0.0.1:9181/api/v1/executions?external_project_key=fixture.consumer&operation_key=one-call'
+        assert request.get_header('Authorization') == 'Bearer ' + existing.operator_token
+        assert request.get_header('Host') == '127.0.0.1:9181'
+        calls.append(request.full_url)
+        if detail is not None:
+            raise HTTPError(request.full_url, http_status, 'fixture', {}, BytesIO(json.dumps({'detail': detail}).encode()))
+        payload = {'external_project_key': 'fixture.consumer', 'operation_key': 'one-call',
+                   'project_id': 'project_fixture', 'invocation_id': 'invocation_fixture', 'state': state,
+                   'manifest_sha256': 'a' * 64, 'provider_attestation': {}}
+        return BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr('lattice.client.urllib.request.urlopen', urlopen)
+    with pytest.raises(SystemExit) as exited:
+        declared_cli()(args)
+    assert exited.value.code == exit_code and len(calls) == 1
+    output = capsys.readouterr()
+    if detail is None:
+        assert not output.err
+        payload = json.loads(output.out)
+        assert (payload['contract_version'], payload['operation_key'], payload['state']) == ('ExecutionResult/1.0', 'one-call', state)
+    else:
+        assert output.out == ''
+        assert output.err == f'lattice: Lattice returned HTTP {http_status}: {json.dumps({"detail": detail})}\n'
+
+
+def test_declared_result_cli_does_not_create_a_credential(client_credential_path, monkeypatch, capsys):
+    def unexpected_request(*args, **kwargs):
+        pytest.fail('a missing token must prevent an HTTP request')
+
+    monkeypatch.setattr('lattice.client.urllib.request.urlopen', unexpected_request)
+    with pytest.raises(SystemExit) as exited:
+        declared_cli()(['result', '--external-project-key', 'fixture.consumer', '--operation-key', 'one-call'])
+    assert exited.value.code == 1
+    assert not client_credential_path.parent.exists()
+    assert capsys.readouterr().err.startswith('lattice: [Errno 2]')
+
+
+@pytest.mark.parametrize('args', [['result'], ['result', '--help'], ['result', '--external-project-key', 'one'], ['--version']])
+def test_declared_cli_keeps_existing_usage_and_parse_failures(args, capsys):
+    from lattice.cli import main as full_cli
+
+    with pytest.raises(SystemExit) as previous:
+        full_cli(args)
+    expected = capsys.readouterr()
+    with pytest.raises(SystemExit) as current:
+        declared_cli()(args)
+    assert current.value.code == previous.value.code
+    assert capsys.readouterr() == expected
 
 
 def _batch_preview() -> InvocationBatchPreviewV1:

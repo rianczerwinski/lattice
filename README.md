@@ -28,12 +28,14 @@ Submit an ordinary model call as a one-node graph through the same boundary used
 
 ```bash
 lattice invoke --request execution-submission.json --wait
-lattice result <external-project-key> <operation-key>
+lattice result --external-project-key PROJECT --operation-key OPERATION
 ```
 
 Python consumers use `lattice.client.LatticeClient`; local services may submit the same `ExecutionSubmission/1.0` contract to the authenticated execution endpoint. Reusing an external operation key with identical bytes returns the existing invocation, while different bytes fail rather than purchasing a second or ambiguous execution.
 
 Readers that require an already provisioned operator credential use `LatticeClient.from_environment(provision_token=False)`. A missing token fails before any request, without creating the token or its parent directory. Address resolution and credential validation follow the ordinary client path.
+
+The `lattice result` command uses that existing-credential reader and loads only the client needed for the authenticated lookup. Its flags, result document and native error meanings are the same for interactive and programmatic callers.
 
 Run `lattice routes --local-codex-allowance` on the host whose Codex subscription you want to check. It reports the provider's ordinary-usage decision, any reported Codex windows and separate credit availability. `null` means the provider supplied no decision. This command reads the local official account on demand and sends no model request. The result is an observation at the reported time.
 

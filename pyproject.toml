@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.scripts]
-lattice = "lattice.cli:main"
+lattice = "lattice.cli_entry:main"
 
 [tool.uv]
 # Keep the separately qualified, subscription-authenticated CLI as the runtime.

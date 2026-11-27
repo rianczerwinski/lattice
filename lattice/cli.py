@@ -23,6 +23,7 @@ import lattice as lattice_package
 from .execution import installed_adapter_status
 
 from .canonical import canonical_bytes, generated_object, sha256_bytes, strict_json_loads
+from .cli_entry import add_result_arguments, command_execution_result
 from .client import LatticeClient
 from .contracts import ExternalOperationWithdrawalRequestV1, ExecutionSubmissionV1, HistoricalExecutionImportV1, InvocationBatchCreateV1, InvocationBatchPreviewV1
 from .__about__ import __version__
@@ -562,12 +563,6 @@ def command_invoke(args: argparse.Namespace) -> int:
     return 0 if result.state.value not in {"failed", "interrupted"} else 1
 
 
-def command_execution_result(args: argparse.Namespace) -> int:
-    result = LatticeClient.from_environment().result(args.external_project_key, args.operation_key)
-    _emit(result.model_dump(mode="json"), as_json=True)
-    return 0 if result.state.value not in {"failed", "interrupted"} else 1
-
-
 def command_maintenance(args: argparse.Namespace) -> int:
     client = LatticeClient.from_environment()
     if args.request is None:
@@ -817,8 +812,7 @@ def parser() -> argparse.ArgumentParser:
     invoke.set_defaults(handler=command_invoke)
 
     result = subparsers.add_parser("result", help="read one external execution result")
-    result.add_argument("--external-project-key", required=True)
-    result.add_argument("--operation-key", required=True)
+    add_result_arguments(result)
     result.set_defaults(handler=command_execution_result)
 
     maintenance = subparsers.add_parser("maintenance", help="inspect a durable hold or submit an exact identity/revision-bound transition")
