@@ -16,7 +16,7 @@ from .conversation_contracts import ConversationCreate, ConversationSend, Conver
 from .conversation_service import ConversationService
 from .conversations import ConversationStore, admit_captured_interruptions, capture_stop_targets, current as conversation_current, receipt, replay
 from .inquiry_contracts import InquiryAction, InquiryCreate, InquiryControl
-from .inquiry_failures import record_controller_failure
+from .inquiry_failures import attention_status, record_controller_failure, supervising_group_id
 from .maintenance import MaintenanceDeferred
 from .store import LatticeConflict
 
@@ -246,6 +246,7 @@ class InquiryStore:
         created = events[0]['payload']
         state = 'active'
         report = None
+        settlement = None
         checkpoint = None
         last = None
         stop_seq = None
@@ -254,6 +255,7 @@ class InquiryStore:
             if e['event_type'] == 'inquiry.control':
                 state = {'pause': 'paused', 'resume': 'active', 'stop': 'stopped'}[e['payload']['action']]
             elif e['event_type'] == 'inquiry.settled':
+                settlement = e
                 state = e['payload']['state']
                 report = e['payload']['content']
             elif e['event_type'] == 'inquiry.checkpoint':
@@ -277,7 +279,14 @@ class InquiryStore:
                 phase = 'waiting'
             else:
                 phase = 'operator_ready'
-        return {'inquiry_id': inquiry_id, **created, 'state': state, 'phase': phase, 'report': report,
+        attention = None
+        if state == 'needs_attention':
+            parent = created.get('supervising_group_id')
+            if not parent and not settlement['payload'].get('responsible_operator'):
+                with self.store._connect() as conn:
+                    parent = supervising_group_id(conn, inquiry_id, created['request']['project_id'])
+            attention = attention_status(settlement, group_id=parent)
+        return {'inquiry_id': inquiry_id, **created, 'state': state, 'phase': phase, 'report': report, 'attention': attention,
             'event_cursor': events[-1]['seq'], 'last_event': last, 'working_checkpoint': checkpoint,
             'stop_seq': stop_seq, 'stop_errors': stop_errors,
             'recent_execution_warnings': [{'seq': e['seq'], **e['payload']} for e in events

@@ -1,14 +1,14 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { api, ApiError, post } from '../api';
-  import { confirmControl, controlActions, controlIntent, controlKey, controlStateObserved, groupState, parseInquiryGroups, restoreControls, type GroupControlAction, type GroupControlIntent, type InquiryGroup } from '../inquiryGroups';
+  import { confirmControl, controlActions, controlIntent, controlKey, controlStateObserved, groupState, parseInquiryGroups, restoreControls, type GroupControlAction, type GroupControlIntent, type InquiryAttention, type InquiryGroup } from '../inquiryGroups';
   import { renderMarkdown } from '../renderMarkdown';
   import AskerDirection from './AskerDirection.svelte';
   import InquiryCreation from './InquiryCreation.svelte';
 
   export let projectId: string;
   export let selectedConversationId: string | null = null;
-  type Inquiry = { inquiry_id: string; state: string; phase: string; event_cursor: number; operator_conversation_id: string; respondent_conversation_id: string; report: string | null; request: { assignment: string; owning_task_ref: string }; last_event: { kind: string; action?: { rationale: string } } | null; stop_errors?: string[] };
+  type Inquiry = { inquiry_id: string; state: string; phase: string; event_cursor: number; operator_conversation_id: string; respondent_conversation_id: string; report: string | null; attention?: InquiryAttention | null; request: { assignment: string; owning_task_ref: string }; last_event: { kind: string; action?: { rationale: string } } | null; stop_errors?: string[] };
   type AskerControlTarget = Pick<Inquiry, 'inquiry_id' | 'state' | 'event_cursor'>;
   type Saved = { assignment: string; authorization: string; pending: Record<string, unknown> | null; groupControls?: Record<string, GroupControlIntent>; inquiryControls?: Record<string, GroupControlIntent> };
   const storageKey = `lattice.inquiries.v1:${projectId}`;
@@ -161,6 +161,12 @@
   onDestroy(() => { destroyed = true; stream?.close(); });
 </script>
 
+{#snippet handoff(state: string, attention?: InquiryAttention | null)}
+  {#if state === 'needs_attention' && attention}
+    <p role="status"><strong>{attention.responsible_operator === 'lieutenant' ? 'Lieutenant’s next step' : 'Your next step'}</strong> · {attention.next_action}</p>
+  {/if}
+{/snippet}
+
 {#snippet askerControls(item: AskerControlTarget, allowNewControls: boolean, allowStop: boolean)}
   {@const id = item.inquiry_id}
   {#if inquiryControlErrors[id]}<p role="alert" class="surface-failure">{inquiryControlErrors[id]}</p>{/if}
@@ -190,6 +196,7 @@
       {#if group.operator_conversation_id}<a href={link(group.operator_conversation_id)}>Lieutenant conversation</a>
       {:else}<p class="muted">Lieutenant conversation is not connected yet.</p>{/if}
       {#if group.stop_error}<p role="alert" class="surface-failure">Some conversations have not stopped: {group.stop_error.error}</p>{/if}
+      {@render handoff(group.state, group.attention)}
       {#if groupControlErrors[group.group_id]}<p role="alert" class="surface-failure">{groupControlErrors[group.group_id]}</p>{/if}
       <div class="actions">
         {#each controlActions as action}
@@ -211,6 +218,7 @@
         <section class="member" aria-label={`Participant ${member.key}`}>
           <header><strong>{group.request.children?.find(child => child.key === member.key)?.title ?? member.key}</strong><span>{member.phase === 'unassigned' ? 'Not delegated yet' : label(member.phase)}</span></header>
           <nav aria-label={`${member.key} conversations`}><a href={link(member.respondent_conversation_id)}>Respondent conversation</a>{#if member.operator_conversation_id}<a href={link(member.operator_conversation_id)}>Asker conversation</a>{/if}</nav>
+          {@render handoff(member.state, member.attention)}
           {#if member.inquiry_id && member.event_cursor != null}
             {@render askerControls({ inquiry_id: member.inquiry_id, event_cursor: member.event_cursor, state: member.state }, group.state === 'active', false)}
           {/if}
@@ -229,6 +237,7 @@
       <header><strong>{label(item.phase)}</strong><small>{item.request.owning_task_ref}</small></header>
       <p class="assignment">{item.request.assignment}</p>
       <nav aria-label="Inquiry conversations"><a href={link(item.respondent_conversation_id)}>Respondent conversation</a><a href={link(item.operator_conversation_id)}>Asker conversation</a></nav>
+      {@render handoff(item.state, item.attention)}
       {#if item.last_event?.action?.rationale}<p>{item.last_event.action.rationale}</p>{/if}
       {@render askerControls(item, true, true)}
       {#if item.phase === 'stopping' && item.stop_errors?.length}

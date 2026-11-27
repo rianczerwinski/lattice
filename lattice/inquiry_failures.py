@@ -13,6 +13,42 @@ OBSERVATIONAL = frozenset({'read', 'observations', 'context', 'diagnostics', 'wa
     'checkpoint', 'member_read', 'member_asker', 'group_wait', 'group_checkpoint'})
 
 
+def supervising_group_id(conn, inquiry_id, project_id):
+    declared = conn.execute("""SELECT json_extract(payload_json,'$.supervising_group_id') FROM events
+        WHERE subject_type='inquiry' AND subject_id=? AND project_id=? AND event_type='inquiry.created'""",
+        (inquiry_id, project_id)).fetchone()
+    if declared and declared[0]:
+        return declared[0]
+    row = conn.execute("""SELECT subject_id FROM events
+        WHERE subject_type='inquiry-group' AND project_id=? AND
+          ((event_type='inquiry-group.member-linked' AND json_extract(payload_json,'$.inquiry_id')=?)
+           OR (event_type='inquiry-group.created' AND EXISTS
+             (SELECT 1 FROM json_each(payload_json,'$.request.members') m
+              WHERE json_extract(m.value,'$.inquiry_id')=?)))
+        ORDER BY seq DESC LIMIT 1""", (project_id, inquiry_id, inquiry_id)).fetchone()
+    return row[0] if row else None
+
+
+def attention_status(settlement, *, group_id=None):
+    """Project the handoff from the retained settlement, including older events."""
+    payload = settlement['payload']
+    responsible = payload.get('responsible_operator') or ('lieutenant' if group_id else 'owner')
+    attempts = payload.get('attempts', ())
+    attempt = next((a for a in reversed(attempts) if a.get('failure_kind')), {})
+    kind = attempt.get('failure_kind')
+    next_action = payload.get('next_action') or {
+        'authentication': ('Check which subscription requires sign-in and ask its owner to reconnect.' if responsible == 'lieutenant'
+            else 'Reconnect the affected provider subscription, then resume the retained request.'),
+        'subscription_exhausted': 'Check when the selected subscription resets before resuming the retained request.',
+        'harness_failure': 'Inspect the affected conversation’s last execution, repair its harness, then resume.',
+        'policy_refusal': 'Review the refusal and the granted scope before deciding how to proceed.',
+    }.get(kind, 'Inspect the retained conversation, then resume or redirect the work.')
+    return {'responsible_operator': responsible,
+            'responsible_group_id': (payload.get('responsible_group_id') or group_id) if responsible == 'lieutenant' else None,
+            'next_action': next_action, 'source_event_cursor': settlement['seq'],
+            'failure_kind': kind, 'attempt_id': attempt.get('attempt_id')}
+
+
 def _latest_controller_authority(conn, subject_type, subject_id):
     row = conn.execute("""SELECT seq,event_id,event_type,subject_id FROM events
         WHERE subject_type=? AND subject_id=? AND event_type IN
@@ -116,22 +152,14 @@ def settle_failed_controls(store, conn, *, subject_type, subject_id, project_id)
                 previous = identity
     if failures < 3 or not latest_failed_control:
         return
-    parent = None
-    if subject_type == 'inquiry':
-        parent = conn.execute("""SELECT subject_id FROM events
-            WHERE subject_type='inquiry-group' AND
-              ((event_type='inquiry-group.member-linked' AND json_extract(payload_json,'$.inquiry_id')=?)
-               OR (event_type='inquiry-group.created' AND EXISTS
-                 (SELECT 1 FROM json_each(payload_json,'$.request.members') m
-                  WHERE json_extract(m.value,'$.inquiry_id')=?)))
-            ORDER BY seq DESC LIMIT 1""", (subject_id, subject_id)).fetchone()
+    parent = supervising_group_id(conn, subject_id, project_id) if subject_type == 'inquiry' else None
     responsible = 'lieutenant' if parent else 'owner'
     store._event(conn, project_id=project_id, event_type=subject_type + '.settled',
         subject_type=subject_type, subject_id=subject_id,
         payload={'state': 'needs_attention',
             'content': f'Three consecutive failures of the same control require {responsible} assistance.',
             'responsible_operator': responsible,
-            'responsible_group_id': parent[0] if parent else None,
+            'responsible_group_id': parent,
             'next_action': 'Inspect the retained failures, repair or redirect the operation, then explicitly resume.',
             'failure_ceiling': {'operation_sha256': previous, 'consecutive_failures': failures,
                 'operation_keys': keys}})

@@ -16,7 +16,7 @@ from .conversations import ConversationStore, admit_captured_interruptions, capt
 from .inquiries import InquiryStore, InquiryOperator
 from .inquiry_contracts import InquiryCreate, InquiryControl
 from .inquiry_group_contracts import InquiryGroupCreate, InquiryGroupAction, InquiryScheduling
-from .inquiry_failures import record_controller_failure
+from .inquiry_failures import attention_status, record_controller_failure
 from .maintenance import MaintenanceDeferred
 from .store import LatticeConflict
 
@@ -213,6 +213,7 @@ class InquiryGroupStore:
             raise LatticeConflict('unknown inquiry group')
         created = {**events[0]['payload'], 'operator_conversation_id': None}
         state, report, checkpoint = 'provisioning', None, None
+        settlement = None
         cursor, revision = events[0]['seq'] - 1, events[0]['seq']
         links = {m['key']: m['inquiry_id'] for m in created['request']['members'] if m['inquiry_id']}
         specs = list(created['request']['members'])
@@ -225,6 +226,7 @@ class InquiryGroupStore:
             elif kind == 'control':
                 state = {'pause': 'paused', 'resume': 'active', 'stop': 'stopped'}[payload['action']]
             elif kind == 'settled':
+                settlement = event
                 state, report = payload['state'], payload['content']
             elif kind == 'member-linked':
                 links[payload['member']] = payload['inquiry_id']
@@ -247,6 +249,7 @@ class InquiryGroupStore:
                 'phase': inquiry['phase'] if inquiry else 'unassigned',
                 'event_cursor': inquiry['event_cursor'] if inquiry else None,
                 'operator_conversation_id': inquiry['operator_conversation_id'] if inquiry else None,
+                'attention': inquiry['attention'] if inquiry else None,
                 'report': inquiry.get('report') if inquiry else None,
                 'working_checkpoint': inquiry.get('working_checkpoint') if inquiry else None})
         last_control = max((e['seq'] for e in events if e['event_type'] == 'inquiry-group.control'), default=0)
@@ -256,6 +259,7 @@ class InquiryGroupStore:
             conn.execute('BEGIN')
             scheduling = group_status(conn, group_id, created['request'])
         return {'group_id': group_id, **created, 'state': state, 'report': report,
+            'attention': attention_status(settlement) if state == 'needs_attention' else None,
             'scheduling': scheduling,
             'stop_failures': stop_failures, 'stop_error': stop_failures[-1] if stop_failures else None,
             'revision': revision, 'event_cursor': events[-1]['seq'], 'delivery_cursor': cursor,
@@ -275,7 +279,7 @@ class InquiryGroupStore:
 
     def member_view(self, member, *, offset=0, characters=4000):
         result = {k: member[k] for k in ('key', 'inquiry_id', 'respondent_conversation_id',
-            'operator_conversation_id', 'state', 'phase', 'event_cursor')}
+            'operator_conversation_id', 'state', 'phase', 'event_cursor', 'attention')}
         source = {'inquiry_id': member['inquiry_id'], 'event_cursor': member['event_cursor']}
         result['report'] = self.excerpt(member['report'], source=source, offset=offset, characters=characters)
         checkpoint = member['working_checkpoint']
@@ -291,6 +295,7 @@ class InquiryGroupStore:
         group = self.get(group_id)
         checkpoint = group['working_checkpoint']
         return {'group_id': group_id, 'revision': group['revision'], 'state': group['state'],
+            'attention': group['attention'],
             'assignment': group['request']['assignment'], 'authorization': group['request']['authorization'],
             'working_checkpoint': self.excerpt(checkpoint['content'], source={'group_id': group_id,
                 'checkpoint_seq': checkpoint['seq']}) if checkpoint else None,

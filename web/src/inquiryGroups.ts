@@ -5,6 +5,10 @@ export type GroupControlIntent = {
   idempotency_key: string;
   expected_event_cursor: number;
 };
+export type InquiryAttention = {
+  responsible_operator: 'owner' | 'lieutenant';
+  next_action: string;
+};
 export type InquiryGroup = {
   group_id: string;
   state: string;
@@ -13,6 +17,7 @@ export type InquiryGroup = {
   stop_acknowledged: boolean;
   stop_error: { error: string } | null;
   report: string | null;
+  attention?: InquiryAttention | null;
   working_checkpoint: { content: string } | null;
   available_children?: Array<{ key: string; title: string }>;
   request: {
@@ -30,6 +35,7 @@ export type InquiryGroup = {
     respondent_conversation_id: string;
     operator_conversation_id: string | null;
     report: string | null;
+    attention?: InquiryAttention | null;
     working_checkpoint: { content: string } | null;
   }>;
 };
@@ -38,6 +44,9 @@ export function parseInquiryGroups(value: unknown): InquiryGroup[] {
   const record = (item: unknown): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item);
   const text = (item: unknown) => item === undefined || item === null || typeof item === 'string';
   const checkpoint = (item: unknown) => item === undefined || item === null || (record(item) && typeof item.content === 'string');
+  const attention = (item: unknown) => item == null || (record(item) &&
+    (item.responsible_operator === 'owner' || item.responsible_operator === 'lieutenant') &&
+    typeof item.next_action === 'string' && Boolean(item.next_action.trim()));
   const children = (item: unknown) => item === undefined || (Array.isArray(item) && item.every(child =>
     record(child) && typeof child.key === 'string' && typeof child.title === 'string'));
   if (!record(value) || !Array.isArray(value.items) || !value.items.every(group => record(group) &&
@@ -48,14 +57,14 @@ export function parseInquiryGroups(value: unknown): InquiryGroup[] {
       typeof group.request.owning_task_ref === 'string' && record(group.request.operator_route) &&
       typeof group.request.operator_route.model === 'string' && text(group.operator_conversation_id) &&
       children(group.request.children) && children(group.available_children) &&
-      text(group.report) && checkpoint(group.working_checkpoint) &&
+      text(group.report) && checkpoint(group.working_checkpoint) && attention(group.attention) &&
       (group.stop_error == null || (record(group.stop_error) && typeof group.stop_error.error === 'string')) &&
       Array.isArray(group.members) && group.members.every(member => record(member) &&
         typeof member.key === 'string' && typeof member.state === 'string' && typeof member.phase === 'string' &&
         typeof member.respondent_conversation_id === 'string' && text(member.operator_conversation_id) &&
         text(member.inquiry_id) && (member.event_cursor == null ||
           (Number.isSafeInteger(member.event_cursor) && Number(member.event_cursor) > 0)) &&
-        text(member.report) && checkpoint(member.working_checkpoint)))) {
+        text(member.report) && checkpoint(member.working_checkpoint) && attention(member.attention)))) {
     throw new Error('Response has no valid supervision list');
   }
   return value.items as InquiryGroup[];

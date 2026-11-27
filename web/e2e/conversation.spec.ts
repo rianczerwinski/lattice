@@ -796,6 +796,33 @@ function supervisionFixture(id = 'group_planted'): InquiryGroup {
   };
 }
 
+test('supervision: show who can unblock one asker while its sibling works', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const group = supervisionFixture('group_attention');
+  const member = group.members[0];
+  group.members.push({ ...member, key: 'astra', inquiry_id: 'inquiry_healthy_sibling' });
+  member.state = member.phase = 'needs_attention';
+  member.event_cursor = 87;
+  member.attention = { responsible_operator: 'lieutenant', next_action: 'Ask the account owner to reconnect the subscription.' };
+  await page.route('**/api/v1/inquiry-groups**', route => json(route, { items: [group] }));
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Scoped inquiry handoff');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  const lane = surface.getByRole('region', { name: 'Participant opus' });
+  const sibling = surface.getByRole('region', { name: 'Participant astra' });
+  await expect(lane.getByRole('status')).toContainText('Lieutenant’s next step');
+  await expect(lane.getByRole('status')).toContainText('Ask the account owner to reconnect the subscription.');
+  await expect(sibling).toContainText('Respondent working');
+  await expect(sibling.getByRole('status')).toHaveCount(0);
+  member.state = 'active';
+  member.phase = 'recovering_asker';
+  member.attention = null;
+  await surface.getByRole('button', { name: 'Refresh inquiries' }).click();
+  await expect(lane).toContainText('Recovering asker');
+  await expect(lane.getByRole('status')).toHaveCount(0);
+});
+
 test('supervision: failed reads, original conversations and confirmed stop remain distinct', async ({ page }) => {
   await installDeterministicLattice(page);
   const group = supervisionFixture();

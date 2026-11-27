@@ -24,6 +24,36 @@ from test_inquiry_groups import setup, Supervisor, actor, complete, delegate
 
 @pytest.mark.regression
 @pytest.mark.asyncio
+async def test_provider_authentication_handoff_is_linked_and_clears_after_resume(lattice_env):
+    env = lattice_env
+    group, _ = setup(env, count=1)
+    operator = InquiryGroupOperator(env['store'], Supervisor())
+    iid = (await delegate(operator, group))['inquiry_id']
+    asker = InquiryOperator(env['store'], Supervisor())
+    assert await asker.step(iid)
+    assert not await asker.step(iid)
+    cid = operator.inquiries.get(iid)['operator_conversation_id']
+    provider(env, cid, '', [], failure='authentication')
+    assert await asker.step(iid)
+    inquiry = operator.inquiries.get(iid)
+    assert inquiry['state'] == 'needs_attention'
+    attention = inquiry['attention']
+    assert attention['responsible_operator'] == 'lieutenant'
+    assert attention['responsible_group_id'] == group['group_id']
+    assert attention['failure_kind'] == 'authentication' and 'sign-in' in attention['next_action']
+    delivery = operator.groups.mailbox(group['group_id'])['items']
+    settlement = next(e for e in delivery if e['subject_id'] == iid and e['event_type'] == 'inquiry.settled')
+    assert attention['source_event_cursor'] == settlement['seq']
+    original = ConversationStore(env['store']).get(cid)['pending']
+    assert attention['attempt_id'] in original['attempt_ids']
+    assert operator.groups.view(group['group_id'])['members'][0]['attention'] == attention
+    operator.inquiries.control(iid, InquiryControl(action='resume', idempotency_key='owner-reconnected-subscription'))
+    assert operator.groups.get(group['group_id'])['members'][0]['attention'] is None
+    assert ConversationStore(env['store']).get(cid)['pending'] == original
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
 async def test_slow_asker_recovery_leaves_sibling_and_lieutenant_runnable(lattice_env, monkeypatch):
     env = lattice_env
     store = env['store']
