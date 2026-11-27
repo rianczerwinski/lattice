@@ -1,6 +1,6 @@
 # Lattice operations
 
-The installed service runtime is `0.3.1-6197f51c1a59-2d7eb2f7fe9d`. These instructions describe the source interfaces, including repairs awaiting final paired deployment. The scheduled backup retains its prior pinned components; full-size backup, restore and resource qualification remain separate from service readiness.
+These instructions describe the source interfaces. Inspect the installed runtime and its retained publication receipt for current qualification. A service-only upgrade preserves the separately pinned backup components; full-size backup, restore and resource qualification remain separate from service readiness.
 
 ## Install or upgrade
 
