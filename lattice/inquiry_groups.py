@@ -332,9 +332,9 @@ class InquiryGroupStore:
 
     def control(self, group_id, value: InquiryControl):
         # The writer checks terminal state after resolving the original receipt.
-        self.append(group_id, 'control', {'action': value.action, 'key': value.idempotency_key},
+        admitted = self.append(group_id, 'control', {'action': value.action, 'key': value.idempotency_key},
             value.idempotency_key, expected_revision=value.expected_event_cursor)
-        return self.get(group_id)
+        return {**self.get(group_id), 'control_receipt': {**admitted, **value.model_dump(mode='json')}}
 
     @staticmethod
     def _stop_plan(conn, group_id):

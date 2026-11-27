@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { controlIntent, controlStateObserved, groupState, parseInquiryGroups, validControl, type InquiryGroup } from './inquiryGroups';
+import { confirmControl, controlIntent, controlStateObserved, groupState, parseInquiryGroups, restoreControls, validControl, type InquiryGroup } from './inquiryGroups';
 
 const group: InquiryGroup = {
   group_id: 'group_fixture', state: 'active', revision: 41,
@@ -35,6 +35,26 @@ describe('inquiry supervision', () => {
     expect(validControl({ action: 'pause', expected_event_cursor: 41, idempotency_key: 'retained-key' })).toBe(true);
     for (const value of [null, [], { action: 'launch', expected_event_cursor: 41, idempotency_key: 'retained-key' },
       { action: 'pause', expected_event_cursor: -1, idempotency_key: 'retained-key' }]) expect(validControl(value)).toBe(false);
+  });
+
+  it('keeps a legacy saved request and a newer operation independent', () => {
+    const pause = controlIntent(undefined, group, 'pause', () => 'original-pause');
+    const stop = controlIntent(undefined, group, 'stop', () => 'subsequent-stop');
+    expect(restoreControls({ [group.group_id]: pause, [`${group.group_id}:stop`]: stop })).toEqual({
+      [`${group.group_id}:pause`]: pause, [`${group.group_id}:stop`]: stop,
+    });
+  });
+
+  it('requires the exact target and event receipt even if the projected state matches', () => {
+    const intent = controlIntent(undefined, group, 'pause', () => 'original-pause');
+    const result = { ...group, state: 'paused', control_receipt: { ...intent, event_id: 'event_original', event_cursor: 42 } };
+    expect(() => confirmControl(result, 'group_id', group.group_id, intent)).not.toThrow();
+    for (const view of [null, group, { ...result, group_id: 'different-group' },
+      { ...result, control_receipt: { ...result.control_receipt, idempotency_key: 'different-pause' } },
+      { ...result, control_receipt: { ...result.control_receipt, expected_event_cursor: 99 } },
+      { ...result, control_receipt: { ...result.control_receipt, event_id: '' } }]) {
+      expect(() => confirmControl(view, 'group_id', group.group_id, intent)).toThrow('Response did not confirm the saved control');
+    }
   });
 
   it('keeps valid empty results distinct from malformed or unwired supervision', () => {

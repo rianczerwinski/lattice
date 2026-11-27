@@ -523,6 +523,51 @@ async def test_group_controls_use_authenticated_service_and_keep_terminal_state(
 
 
 @pytest.mark.regression
+@pytest.mark.parametrize('target', ['group', 'asker'])
+@pytest.mark.asyncio
+async def test_control_confirmation_identifies_original_admission_after_a_later_control(lattice_env, monkeypatch, target):
+    import httpx
+    from lattice.security import ensure_cli_token
+    from lattice.server import create_app
+    env = lattice_env
+    store = env['store']
+    group, _ = setup(env, count=1)
+    if target == 'group':
+        subject, resource, cursor = group['group_id'], 'inquiry-groups', group['revision']
+        subject_type = 'inquiry-group'
+    else:
+        child = await delegate(InquiryGroupOperator(store, Supervisor()), group)
+        subject, resource = child['inquiry_id'], 'inquiries'
+        cursor = InquiryStore(store).get(subject)['event_cursor']
+        subject_type = 'inquiry'
+    path = f'/api/v1/{resource}/{subject}/control'
+    app = create_app(env['config'])
+    monkeypatch.setattr(app.state.supervisor.inquiries, 'start', lambda: None)
+    headers = {'Authorization': 'Bearer ' + ensure_cli_token(env['config'].operator_token)}
+    original = {'action': 'pause', 'expected_event_cursor': cursor, 'idempotency_key': 'original-browser-pause'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1:9010') as client:
+        pause = await client.post(path, headers=headers, json=original)
+        assert pause.status_code == 200 and pause.json()['state'] == 'paused'
+        confirm = pause.json()['control_receipt']
+        with store._connect() as conn:
+            event = conn.execute('SELECT event_id,seq FROM events WHERE subject_type=? AND subject_id=? AND event_type=?',
+                (subject_type, subject, f'{subject_type}.control')).fetchone()
+        assert confirm == {**original, 'event_id': event['event_id'], 'event_cursor': event['seq']}
+        cursor_field = 'revision' if target == 'group' else 'event_cursor'
+        resume = await client.post(path, headers=headers, json={'action': 'resume',
+            'expected_event_cursor': pause.json()[cursor_field], 'idempotency_key': 'different-owner-resume'})
+        assert resume.status_code == 200 and resume.json()['state'] == 'active'
+        repeat = await client.post(path, headers=headers, json=original)
+        assert repeat.status_code == 200 and repeat.json()['state'] == 'active'
+        assert repeat.json()['control_receipt'] == confirm
+        changed = await client.post(path, headers=headers, json={**original, 'expected_event_cursor': resume.json()[cursor_field]})
+        assert changed.status_code == 409
+    with store._connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM events WHERE subject_id=? AND event_type=?',
+            (subject, f'{subject_type}.control')).fetchone()[0] == 2
+
+
+@pytest.mark.regression
 @pytest.mark.asyncio
 async def test_cancellation_failure_cannot_erase_stop_intent_or_claim_acknowledgement(lattice_env, monkeypatch):
     env = lattice_env

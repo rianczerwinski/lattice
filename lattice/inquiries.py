@@ -371,7 +371,7 @@ class InquiryStore:
                     raise LatticeConflict('completed or stopped inquiries require a new explicit assignment')
                 event = self.store._event(conn, project_id=current['request']['project_id'],
                     event_type='inquiry.control', subject_type='inquiry', subject_id=inquiry_id, payload=payload)
-                receipt(conn, scope, value.idempotency_key, request, {'event_id': event})
+                old = receipt(conn, scope, value.idempotency_key, request, {'event_id': event})
                 if track_stop and value.action == 'stop':
                     if retrying_stop:
                         earlier = self._stop_record(conn, inquiry_id)
@@ -381,7 +381,7 @@ class InquiryStore:
                     self._track_stop(conn, inquiry_id, current, event, targets)
             elif track_stop and value.action == 'stop' and self._pending_stop(conn, inquiry_id) is None:
                 self._recover_legacy_stop(conn, inquiry_id, old['event_id'])
-        return self.get(inquiry_id)
+        return {**self.get(inquiry_id), 'control_receipt': {**old, **value.model_dump(mode='json')}}
 
     def _recover_legacy_stop(self, conn, inquiry_id, event_id):
         # An old client may replay a pre-acknowledgment Stop. It can recover

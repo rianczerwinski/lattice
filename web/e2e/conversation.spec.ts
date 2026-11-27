@@ -31,6 +31,12 @@ function json(route: BrowserRoute, value: unknown, status = 200) {
   return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
 }
 
+function controlResponse(result: object, request: Record<string, unknown>) {
+  return { ...result, control_receipt: { action: request.action, idempotency_key: request.idempotency_key,
+    expected_event_cursor: request.expected_event_cursor, event_id: `event_${request.idempotency_key}`,
+    event_cursor: Number(request.expected_event_cursor) + 1 } };
+}
+
 async function installDeterministicLattice(page: Page, options: { secondaryUnavailable?: boolean; workflowUnavailable?: boolean; nativeApproval?: boolean; lostChildAcknowledgement?: boolean; uncertainChildEffect?: boolean; limitedChildContext?:boolean; onChildContinue?: (request:Record<string,unknown>)=>void; lostChildCreationAcknowledgement?: boolean; onChildCreation?: (key:string)=>void; onChildCreationRequest?: (request:Record<string,unknown>)=>void } = {}) {
   let project: Record<string, unknown> | null = null;
   const invocations: InvocationRecord[] = [];
@@ -665,7 +671,7 @@ test('delegated inquiry: failed reads stay distinct from empty state and control
     lane.event_cursor++;
     lane.state = { pause: 'paused', resume: 'active', stop: 'stopped' }[request.action as 'pause' | 'resume' | 'stop'];
     lane.phase = lane.state === 'active' ? 'respondent_running' : lane.state;
-    return json(route, lane);
+    return json(route, controlResponse(lane, request));
   });
   await page.goto('/');
   await page.getByPlaceholder('New project').fill('Inquiry control fixture');
@@ -756,7 +762,7 @@ test('delegated inquiry: lost control acknowledgment cannot overwrite a later hu
       lane.state = 'active'; lane.phase = 'respondent_running'; lane.event_cursor++;
       return route.abort('connectionreset');
     }
-    return json(route, lane);
+    return json(route, controlResponse(lane, request));
   });
   await page.goto('/');
   await page.getByPlaceholder('New project').fill('Retained standalone control');
@@ -806,7 +812,7 @@ test('supervision: failed reads, original conversations and confirmed stop remai
       group.stop_error = group.stop_acknowledged ? null : { error: 'One participant is still stopping.' };
       if (group.stop_acknowledged) group.members[0].phase = 'stopped';
     }
-    return json(route, group);
+    return json(route, controlResponse(group, request));
   });
   await page.goto('/');
   await page.getByPlaceholder('New project').fill('Supervision fixture');
@@ -843,9 +849,15 @@ test('supervision: an unconfirmed control retains exact request bytes across rel
   await page.route('**/api/v1/inquiry-groups**', async route => {
     if (route.request().method() === 'GET') return json(route, { items: [group] });
     const request = route.request().postDataJSON(); sent.push(request);
-    if (sent.length === 1) return json(route, { detail: 'planted acknowledgement interruption' }, 503);
-    group.state = 'paused'; group.revision++;
-    return json(route, group);
+    if (sent.length === 1) {
+      group.state = 'paused'; group.revision += 3;
+      return json(route, { detail: 'planted acknowledgement interruption' }, 503);
+    }
+    const key = sent.length === 2 ? 'a-different-operators-pause' : request.idempotency_key;
+    return json(route, { ...group, control_receipt: {
+      event_id: 'event_original_group_pause', event_cursor: 42,
+      action: request.action, expected_event_cursor: request.expected_event_cursor, idempotency_key: key,
+    } });
   });
   await page.goto('/');
   await page.getByPlaceholder('New project').fill('Retained supervision control');
@@ -853,13 +865,18 @@ test('supervision: an unconfirmed control retains exact request bytes across rel
   const surface = page.getByRole('region', { name: 'Delegated inquiries' });
   await surface.getByRole('button', { name: 'Pause supervision' }).click();
   await expect(surface.getByRole('alert')).toContainText('Could not confirm pause');
+  await expect(surface.getByText('Supervision paused', { exact: true })).toBeVisible();
+  await page.reload();
+  await surface.getByRole('button', { name: 'Retry pause request' }).click();
+  await expect(surface.getByRole('alert')).toContainText('Response did not confirm the saved control');
   await page.reload();
   await surface.getByRole('button', { name: 'Retry pause request' }).click();
   await expect(surface.getByRole('button', { name: 'Resume supervision' })).toBeVisible();
-  expect(sent).toHaveLength(2); expect(sent[1]).toEqual(sent[0]);
+  await expect(surface.getByRole('button', { name: 'Retry pause request' })).toHaveCount(0);
+  expect(sent).toHaveLength(3); expect(sent[1]).toEqual(sent[0]); expect(sent[2]).toEqual(sent[0]);
   await page.reload();
   await expect(surface.getByRole('button', { name: 'Resume supervision' })).toBeVisible();
-  expect(sent).toHaveLength(2);
+  expect(sent).toHaveLength(3);
 });
 
 test('supervision: a slow control does not disable another inquiry group', async ({ page }) => {
@@ -870,9 +887,10 @@ test('supervision: a slow control does not disable another inquiry group', async
   await page.route('**/api/v1/inquiry-groups**', async route => {
     if (route.request().method() === 'GET') return json(route, { items: [first, second] });
     const target = new URL(route.request().url()).pathname.includes('group_first') ? first : second;
+    const request = route.request().postDataJSON();
     if (target === first) await blocked;
     target.state = 'paused'; target.revision++;
-    return json(route, target);
+    return json(route, controlResponse(target, request));
   });
   await page.goto('/');
   await page.getByPlaceholder('New project').fill('Independent supervision controls');
@@ -919,7 +937,7 @@ test('supervised asker: pause and resume retain participant scope after a lost a
       target.state = 'active'; target.phase = 'respondent_running'; target.event_cursor = 89;
       return route.abort('connectionreset');
     }
-    return json(route, target);
+    return json(route, controlResponse(target, request));
   });
   await page.goto('/');
   await page.getByPlaceholder('New project').fill('Scoped asker control');
@@ -967,7 +985,7 @@ test('standalone Stop shows unfinished cancellation and allows retry', async ({ 
     item.phase = requests.length === 1 ? 'stopping' : 'stopped';
     item.stop_errors = requests.length === 1 ? ['Cancellation is waiting for the old process.'] : [];
     item.event_cursor += 1;
-    return json(route, item);
+    return json(route, controlResponse(item, request));
   });
   await page.goto('/');
   await page.getByPlaceholder('New project').fill('Standalone cancellation scope');

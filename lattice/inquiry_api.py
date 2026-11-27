@@ -33,7 +33,7 @@ def inquiry_router(store, supervisor):
         try:
             if value.action == 'stop':
                 await InquiryGroupOperator(store, supervisor).step(group_id)
-                result = groups.get(group_id)
+                result = {**groups.get(group_id), 'control_receipt': result['control_receipt']}
         finally:
             supervisor.inquiries.start()
         return result
@@ -58,7 +58,7 @@ def inquiry_router(store, supervisor):
         try:
             if value.action == 'stop' and result['phase'] == 'stopping':
                 await InquiryOperator(store, supervisor).settle_stop(result)
-                result = inquiries.get(inquiry_id)
+                result = {**inquiries.get(inquiry_id), 'control_receipt': result['control_receipt']}
         finally:
             supervisor.inquiries.start()
         return result

@@ -1,4 +1,5 @@
-export type GroupControlAction = 'pause' | 'resume' | 'stop';
+export const controlActions = ['pause', 'resume', 'stop'] as const;
+export type GroupControlAction = typeof controlActions[number];
 export type GroupControlIntent = {
   action: GroupControlAction;
   idempotency_key: string;
@@ -79,10 +80,37 @@ export function controlStateObserved(group: Pick<InquiryGroup, 'state'>, intent:
   return group.state === ({ pause: 'paused', resume: 'active', stop: 'stopped' }[intent.action]);
 }
 
+export function confirmControl(value: unknown, identity: 'inquiry_id' | 'group_id', id: string, intent: GroupControlIntent) {
+  const result = value as { [key: string]: unknown; control_receipt?: Partial<GroupControlIntent> & { event_id?: string; event_cursor?: number } } | null;
+  const receipt = result?.control_receipt;
+  if (result?.[identity] !== id || typeof result.state !== 'string' || !receipt ||
+      receipt.idempotency_key !== intent.idempotency_key || receipt.action !== intent.action ||
+      receipt.expected_event_cursor !== intent.expected_event_cursor ||
+      typeof receipt.event_id !== 'string' || !receipt.event_id ||
+      !Number.isSafeInteger(receipt.event_cursor) || Number(receipt.event_cursor) <= 0 ||
+      (identity === 'inquiry_id' && typeof result.phase !== 'string') ||
+      (identity === 'group_id' && typeof result.stop_acknowledged !== 'boolean')) {
+    throw new Error('Response did not confirm the saved control');
+  }
+}
+
+export function controlKey(id: string, action: GroupControlAction) {
+  return `${id}:${action}`;
+}
+
+export function restoreControls(value: unknown): Record<string, GroupControlIntent> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Unsupported saved inquiry controls');
+  return Object.fromEntries(Object.entries(value).map(([key, intent]) => {
+    if (!validControl(intent)) throw new Error('Unsupported saved inquiry control');
+    // Older cockpit versions stored one control directly under the subject ID.
+    return [key.endsWith(`:${intent.action}`) ? key : controlKey(key, intent.action), intent];
+  }));
+}
+
 export function validControl(value: unknown): value is GroupControlIntent {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const intent = value as Record<string, unknown>;
-  return ['pause', 'resume', 'stop'].includes(String(intent.action)) &&
+  return controlActions.some(action => action === intent.action) &&
     typeof intent.idempotency_key === 'string' && intent.idempotency_key.length >= 8 &&
     Number.isSafeInteger(intent.expected_event_cursor) && Number(intent.expected_event_cursor) > 0;
 }
