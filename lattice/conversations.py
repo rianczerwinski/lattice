@@ -235,9 +235,7 @@ class ConversationStore:
             r=pending(conn,conversation_id)
             if r is None:
                 raise LatticeConflict('no unfinished request to interrupt')
-            target=interrupt_target(self.store,conn,r)
-            bump(self.store,conn,conversation,'interrupt-requested',{'round_id':r['round_id'],'attempt_id':target})
-            return receipt(conn,conversation_id,value.idempotency_key,request,{'conversation_id':conversation_id,'round_id':r['round_id'],'attempt_id':target,'revision':conversation['revision']+1})
+            return interrupt_in_transaction(self.store, conn, conversation, r, request)
 
     def withdraw(self, conversation_id: str, value: ConversationMutation) -> dict:
         request = {'action': 'withdraw', **value.model_dump(mode='json')}
@@ -280,6 +278,14 @@ class ConversationStore:
                 round_ids.append(round_id)
                 conversation = current(self.store, conn, conversation_id)
             return receipt(conn, conversation_id, value.idempotency_key, request, {'conversation_id':conversation_id,'round_ids':round_ids,'revision':conversation['revision']})
+
+
+def interrupt_in_transaction(store, conn, conversation, round_, request):
+    cid, round_id = conversation['conversation_id'], round_['round_id']
+    target = interrupt_target(store, conn, round_)
+    bump(store, conn, conversation, 'interrupt-requested', {'round_id': round_id, 'attempt_id': target})
+    return receipt(conn, cid, request['idempotency_key'], request, {'conversation_id': cid, 'round_id': round_id,
+        'attempt_id': target, 'revision': conversation['revision'] + 1})
 
 
 def interrupt_target(store,conn,r):

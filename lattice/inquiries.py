@@ -14,9 +14,10 @@ from .canonical import canonical_bytes, opaque_id, sha256_bytes, stamp
 from .contracts import ContextBlockCreate, OutputContractV2, ProviderRoute, RoleCreate
 from .conversation_contracts import ConversationCreate, ConversationSend, ConversationSteer, ConversationMutation, ConversationContinue
 from .conversation_service import ConversationService
-from .conversations import ConversationStore, current as conversation_current, receipt, replay
+from .conversations import ConversationStore, current as conversation_current, interrupt_in_transaction, pending, receipt, replay
 from .inquiry_contracts import InquiryAction, InquiryCreate, InquiryControl
 from .inquiry_failures import record_controller_failure
+from .maintenance import MaintenanceDeferred
 from .store import LatticeConflict
 
 
@@ -135,6 +136,11 @@ class InquiryStore:
                     {'pause': 'paused', 'resume': 'active', 'stop': 'stopped'}[payload['action']])
             if state not in ('completed', 'stopped'):
                 raise LatticeConflict('conversation is already controlled by an inquiry; attach its existing inquiry explicitly')
+            if state == 'stopped':
+                record = self._stop_record(conn, row['subject_id'])
+                if (record and record['event_type'] == 'inquiry.stop-pending'
+                        or record is None and not previous.get('supervising_group_id') and self._stop_work(conn, previous)):
+                    raise LatticeConflict('the previous inquiry is still stopping its owned work')
         from .inquiry_groups import InquiryGroupStore
         InquiryGroupStore(self.store)._assert_available(conn, conversation_id,
             group_id=supervising_group_id, parent_conversation_id=parent_conversation_id)
@@ -242,6 +248,8 @@ class InquiryStore:
         report = None
         checkpoint = None
         last = None
+        stop_seq = None
+        stop_errors = []
         for e in events[1:]:
             if e['event_type'] == 'inquiry.control':
                 state = {'pause': 'paused', 'resume': 'active', 'stop': 'stopped'}[e['payload']['action']]
@@ -250,8 +258,14 @@ class InquiryStore:
                 report = e['payload']['content']
             elif e['event_type'] == 'inquiry.checkpoint':
                 checkpoint = {'seq': e['seq'], **e['payload']}
+            elif e['event_type'] == 'inquiry.stop-pending':
+                stop_seq, stop_errors = e['seq'], []
+            elif e['event_type'] == 'inquiry.stop-ack':
+                stop_seq, stop_errors = None, []
+            elif e['event_type'] == 'inquiry.stop-error' and e['payload']['stop_seq'] == stop_seq:
+                stop_errors.append(e['payload']['error'])
             last = {'seq': e['seq'], 'kind': e['event_type'], **e['payload']}
-        phase = state
+        phase = 'stopping' if state == 'stopped' and stop_seq is not None else state
         if state == 'active':
             operator = self.conversations.get(created['operator_conversation_id'], limit=1)
             respondent = self.conversations.get(created['respondent_conversation_id'], limit=1)
@@ -265,6 +279,7 @@ class InquiryStore:
                 phase = 'operator_ready'
         return {'inquiry_id': inquiry_id, **created, 'state': state, 'phase': phase, 'report': report,
             'event_cursor': events[-1]['seq'], 'last_event': last, 'working_checkpoint': checkpoint,
+            'stop_seq': stop_seq, 'stop_errors': stop_errors,
             'recent_execution_warnings': [{'seq': e['seq'], **e['payload']} for e in events
                 if e['event_type'] == 'inquiry.execution-limit-warning'][-5:]}
 
@@ -311,7 +326,52 @@ class InquiryStore:
         # Admission, sealing and a lease do not establish an executing attempt.
         return role + ('_running' if attempt and attempt['state'] == 'running' else '_queued')
 
-    def control(self, inquiry_id, value: InquiryControl):
+    @staticmethod
+    def _stop_record(conn, inquiry_id):
+        return conn.execute("""SELECT seq,event_type,payload_json FROM events
+            WHERE subject_type='inquiry' AND subject_id=? AND event_type IN ('inquiry.stop-pending','inquiry.stop-ack')
+            ORDER BY seq DESC LIMIT 1""", (inquiry_id,)).fetchone()
+
+    def _pending_stop(self, conn, inquiry_id):
+        row = self._stop_record(conn, inquiry_id)
+        return row['seq'] if row and row['event_type'] == 'inquiry.stop-pending' else None
+
+    @staticmethod
+    def _stop_work(conn, scope):
+        return conn.execute("""SELECT 1 FROM conversation_rounds r
+            WHERE r.conversation_id IN (?,?) AND (r.state IN ('queued','active') OR EXISTS (
+                SELECT 1 FROM conversation_executions x JOIN attempts a USING(invocation_id)
+                WHERE x.round_id=r.round_id AND a.state IN ('leased','running'))) LIMIT 1""",
+            (scope['operator_conversation_id'], scope['respondent_conversation_id'])).fetchone() is not None
+
+    @staticmethod
+    def _round_execution(conn, round_id):
+        return conn.execute("""SELECT invocation_id,json_extract(recovery_json,'$.continuing') AS continuing
+            FROM conversation_executions WHERE round_id=? ORDER BY ordinal DESC LIMIT 1""", (round_id,)).fetchone()
+
+    def _stop_targets(self, conn, scope, *, legacy_seq=None):
+        targets = []
+        for cid in (scope['operator_conversation_id'], scope['respondent_conversation_id']):
+            round_ = pending(conn, cid)
+            if round_ is None:
+                continue
+            round_id = round_['round_id']
+            if legacy_seq is not None and conn.execute("""SELECT 1 FROM events
+                WHERE subject_type='conversation' AND subject_id=? AND seq>? AND
+                event_type IN ('conversation.request-admitted','conversation.execution-bound') AND
+                json_extract(payload_json,'$.round_id')=? LIMIT 1""", (cid, legacy_seq, round_id)).fetchone():
+                continue
+            execution = self._round_execution(conn, round_id)
+            targets.append({'conversation_id': cid, 'round_id': round_id,
+                            'invocation_id': execution['invocation_id'] if execution else None})
+        return targets
+
+    def _track_stop(self, conn, inquiry_id, scope, event_id, targets):
+        self.store._event(conn, project_id=scope['request']['project_id'],
+            event_type='inquiry.stop-pending', subject_type='inquiry', subject_id=inquiry_id,
+            payload={'control_event_id': event_id, 'targets': targets})
+
+    def control(self, inquiry_id, value: InquiryControl, *, track_stop=False):
         payload = {'action': value.action}
         request = {'kind': 'control', 'payload': payload}
         if value.expected_event_cursor is not None:
@@ -323,12 +383,81 @@ class InquiryStore:
                 current = self.get(inquiry_id)
                 if value.expected_event_cursor is not None and current['event_cursor'] != value.expected_event_cursor:
                     raise LatticeConflict('participant changed before control admission')
-                if current['state'] in ('completed', 'stopped'):
+                retrying_stop = track_stop and value.action == 'stop' and current['phase'] == 'stopping'
+                if current['state'] in ('completed', 'stopped') and not retrying_stop:
                     raise LatticeConflict('completed or stopped inquiries require a new explicit assignment')
                 event = self.store._event(conn, project_id=current['request']['project_id'],
                     event_type='inquiry.control', subject_type='inquiry', subject_id=inquiry_id, payload=payload)
                 receipt(conn, scope, value.idempotency_key, request, {'event_id': event})
+                if track_stop and value.action == 'stop':
+                    if retrying_stop:
+                        earlier = self._stop_record(conn, inquiry_id)
+                        targets = json.loads(earlier['payload_json'])['targets']
+                    else:
+                        targets = self._stop_targets(conn, current)
+                    self._track_stop(conn, inquiry_id, current, event, targets)
+            elif track_stop and value.action == 'stop' and self._pending_stop(conn, inquiry_id) is None:
+                self._recover_legacy_stop(conn, inquiry_id, old['event_id'])
         return self.get(inquiry_id)
+
+    def _recover_legacy_stop(self, conn, inquiry_id, event_id):
+        # An old client may replay a pre-acknowledgment Stop. It can recover
+        # that request only if no newer assignment ever acquired the respondent.
+        stop = conn.execute("SELECT seq FROM events WHERE event_id=?", (event_id,)).fetchone()
+        created = conn.execute("""SELECT payload_json FROM events
+            WHERE subject_type='inquiry' AND subject_id=? AND event_type='inquiry.created'""", (inquiry_id,)).fetchone()
+        scope = json.loads(created[0])
+        if not self._stop_work(conn, scope):
+            return
+        successor = conn.execute("""SELECT 1 FROM events WHERE seq>? AND
+            ((subject_type='inquiry' AND event_type='inquiry.created'
+                AND json_extract(payload_json,'$.respondent_conversation_id')=?)
+             OR (subject_type='inquiry-group' AND event_type='inquiry-group.created' AND EXISTS (
+                SELECT 1 FROM json_each(payload_json,'$.request.members') m
+                WHERE json_extract(m.value,'$.respondent_conversation_id')=?))
+             OR (subject_type='inquiry' AND subject_id=? AND event_type IN ('inquiry.control','inquiry.stop-ack')))
+            LIMIT 1""", (stop['seq'], scope['respondent_conversation_id'], scope['respondent_conversation_id'],
+                         inquiry_id)).fetchone()
+        if successor is None:
+            self._track_stop(conn, inquiry_id, scope, event_id, self._stop_targets(conn, scope, legacy_seq=stop['seq']))
+
+    def admit_stop(self, scope, stop_seq):
+        """Prepare interruptions and release only inside the ownership transaction."""
+        iid = scope['inquiry_id']
+        project = scope['request']['project_id']
+        with self.store.transaction() as conn:
+            record = self._stop_record(conn, iid)
+            if not record or record['event_type'] != 'inquiry.stop-pending' or record['seq'] != stop_seq:
+                return [], False
+            targets = []
+            for captured in json.loads(record['payload_json'])['targets']:
+                cid, round_id = captured['conversation_id'], captured['round_id']
+                key = f'{iid}:stop:{stop_seq}:{cid}'
+                prior = conn.execute('SELECT receipt_json FROM conversation_mutations WHERE scope=? AND idempotency_key=?',
+                                     (cid, key)).fetchone()
+                if prior is None:
+                    round_ = pending(conn, cid)
+                    if round_ is None or round_['round_id'] != round_id:
+                        continue
+                    execution = self._round_execution(conn, round_id)
+                    # A queued round may have been dispatched in the meantime.
+                    # A later explicit continuation belongs to the owner.
+                    if execution and execution['continuing'] and execution['invocation_id'] != captured['invocation_id']:
+                        continue
+                    conversation = conversation_current(self.store, conn, cid)
+                    request = {'action': 'interrupt', 'expected_revision': conversation['revision'],
+                               'idempotency_key': key}
+                    target = interrupt_in_transaction(self.store, conn, conversation, round_, request)['attempt_id']
+                else:
+                    target = json.loads(prior['receipt_json'])['attempt_id']
+                if target and conn.execute("SELECT 1 FROM attempts WHERE attempt_id=? AND state IN ('leased','running')",
+                                           (target,)).fetchone():
+                    targets.append(target)
+            if targets:
+                return targets, False
+            self.store._event(conn, project_id=project, event_type='inquiry.stop-ack',
+                subject_type='inquiry', subject_id=iid, payload={'stop_seq': stop_seq})
+            return [], True
 
     def direct(self, inquiry_id, *, content, expected_event_cursor, key, origin=None):
         """Persist supervision at a compatible asker boundary, never over its head."""
@@ -757,6 +886,8 @@ class InquiryOperator:
 
     async def step(self, inquiry_id):
         inquiry = self.inquiries.get(inquiry_id)
+        if inquiry['phase'] == 'stopping':
+            return await self.settle_stop(inquiry)
         if inquiry['state'] != 'active':
             return False
         from .inquiry_groups import group_for_inquiry
@@ -836,6 +967,23 @@ class InquiryOperator:
         self.inquiries.append(inquiry_id, 'operator-request', {'key': key, 'request': request,
             'respondent_revision': respondent['revision']}, key + ':request')
         return True
+
+    async def settle_stop(self, inquiry):
+        if len(inquiry['stop_errors']) >= 3:
+            return False
+        seq = inquiry['stop_seq']
+        try:
+            targets, settled = self.inquiries.admit_stop(inquiry, seq)
+            for attempt_id in targets:
+                await self.supervisor.cancel(attempt_id)
+        except MaintenanceDeferred:
+            raise
+        except Exception as error:
+            self.inquiries.append(inquiry['inquiry_id'], 'stop-error',
+                {'stop_seq': seq, 'error': type(error).__name__ + ': ' + str(error)},
+                f"stop-error:{seq}:{len(inquiry['stop_errors'])}")
+            return True
+        return settled
 
     async def _native_step(self, inquiry, *, parent):
         """Native tools own actions; a terminal prose reply is never an action packet."""

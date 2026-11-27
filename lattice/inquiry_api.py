@@ -2,9 +2,8 @@
 import asyncio
 from fastapi import APIRouter
 
-from .inquiries import InquiryStore
+from .inquiries import InquiryOperator, InquiryStore
 from .inquiry_contracts import InquiryCreate, InquiryControl, InquiryDirection
-from .conversation_contracts import ConversationMutation
 from .inquiry_group_contracts import InquiryGroupCreate
 from .inquiry_groups import InquiryGroupStore, InquiryGroupOperator
 
@@ -55,16 +54,13 @@ def inquiry_router(store, supervisor):
 
     @router.post('/inquiries/{inquiry_id}/control')
     async def control(inquiry_id: str, value: InquiryControl):
-        result = inquiries.control(inquiry_id, value)
-        if value.action == 'stop':
-            for cid in (result['operator_conversation_id'], result['respondent_conversation_id']):
-                state = inquiries.conversations.get(cid, limit=1)
-                if state['pending']:
-                    stopped = inquiries.conversations.interrupt(cid, ConversationMutation(
-                        expected_revision=state['revision'], idempotency_key=value.idempotency_key + ':' + cid))
-                    if stopped.get('attempt_id'):
-                        await supervisor.cancel(stopped['attempt_id'])
-        supervisor.inquiries.start()
+        result = inquiries.control(inquiry_id, value, track_stop=True)
+        try:
+            if value.action == 'stop' and result['phase'] == 'stopping':
+                await InquiryOperator(store, supervisor).settle_stop(result)
+                result = inquiries.get(inquiry_id)
+        finally:
+            supervisor.inquiries.start()
         return result
 
     @router.post('/inquiries/{inquiry_id}/direction')

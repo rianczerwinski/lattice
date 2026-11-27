@@ -949,6 +949,40 @@ test('supervised asker: pause and resume retain participant scope after a lost a
   expect(requests[3].expected_event_cursor).toBe(90);
 });
 
+test('standalone Stop shows unfinished cancellation and allows retry', async ({ page }) => {
+  await installDeterministicLattice(page);
+  const item = {
+    inquiry_id: 'inquiry_standalone_stop', state: 'active', phase: 'respondent_running', event_cursor: 20,
+    operator_conversation_id: 'conversation_asker', respondent_conversation_id: 'conversation_respondent',
+    request: { assignment: 'Investigate one proposal.', owning_task_ref: 'task:standalone-stop' },
+    report: null, last_event: null, stop_errors: [] as string[],
+  };
+  const requests: Array<{ action: string; idempotency_key: string; expected_event_cursor: number }> = [];
+  await page.route('**/api/v1/inquiries?*', route => json(route, { items: [item] }));
+  await page.route('**/api/v1/inquiries/*/control', route => {
+    const request = route.request().postDataJSON();
+    expect(request.expected_event_cursor).toBe(item.event_cursor);
+    requests.push(request);
+    item.state = 'stopped';
+    item.phase = requests.length === 1 ? 'stopping' : 'stopped';
+    item.stop_errors = requests.length === 1 ? ['Cancellation is waiting for the old process.'] : [];
+    item.event_cursor += 1;
+    return json(route, item);
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('New project').fill('Standalone cancellation scope');
+  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  const surface = page.getByRole('region', { name: 'Delegated inquiries' });
+  await surface.getByRole('button', { name: 'Stop inquiry', exact: true }).click();
+  await expect(surface.getByText('Stopping conversations', { exact: true })).toBeVisible();
+  await expect(surface.getByRole('alert')).toContainText('Cancellation is waiting for the old process.');
+  await surface.getByRole('button', { name: 'Retry stopping conversations', exact: true }).click();
+  await expect(surface.getByText('Stopped', { exact: true })).toBeVisible();
+  await expect(surface.getByRole('button', { name: 'Retry stopping conversations' })).toHaveCount(0);
+  expect(requests.map(request => request.action)).toEqual(['stop', 'stop']);
+  expect(requests[1].idempotency_key).not.toBe(requests[0].idempotency_key);
+});
+
 test('supervised asker direction survives a lost acknowledgment and a later cursor', async ({ page }) => {
   await installDeterministicLattice(page);
   const group = supervisionFixture('group_direct');

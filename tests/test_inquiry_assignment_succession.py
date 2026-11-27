@@ -1,17 +1,20 @@
 """Explicit new assignments retain respondent history without reviving old authority."""
+import asyncio
 from threading import Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from lattice.contracts import AttemptState
-from lattice.conversation_contracts import ConversationSend
+from lattice.conversation_contracts import ConversationContinue, ConversationMutation, ConversationSend
 from lattice.conversation_service import ConversationService
 from lattice.conversations import ConversationStore
 from lattice.inquiries import InquiryOperator, InquiryStore
 from lattice.inquiry_contracts import InquiryAction, InquiryControl, InquiryCreate
 from lattice.inquiry_gateway import InquiryGatewayRequest
 from lattice.inquiry_groups import InquiryGroupOperator, InquiryGroupStore
+from lattice.inquiry_supervisor import InquirySupervisor
 from lattice.security import ensure_cli_token
 from lattice.server import create_app
 from lattice.store import LatticeConflict
@@ -73,6 +76,123 @@ def test_unfinished_assignment_keeps_exclusive_control(lattice_env, state):
         settle(records, old['inquiry_id'], state)
     with pytest.raises(LatticeConflict, match='already controlled'):
         records.create(successor(request))
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+@pytest.mark.parametrize('work', ['respondent-running', 'asker-running', 'respondent-queued', 'respondent-legacy'])
+async def test_standalone_stop_does_not_release_until_owned_work_settles(lattice_env, monkeypatch, work):
+    env = lattice_env
+    store = env['store']
+    prior, request = setup_inquiry(env)
+    records = InquiryStore(store)
+    conversations = ConversationStore(store)
+    role, phase = work.split('-')
+    cid = prior['respondent_conversation_id' if role == 'respondent' else 'operator_conversation_id']
+    retained = conversations.send(cid, ConversationSend(expected_revision=1,
+        idempotency_key='last-pending-work', prompt='Do not repeat this request.'))
+    app = create_app(env['config'])
+    monkeypatch.setattr(app.state.supervisor.inquiries, 'start', lambda: None)
+    attempt = None
+    cancel = Event()
+    if phase == 'running':
+        invocation = ConversationService(store).seal(cid)['invocation_id']
+        attempt = store.create_attempt(invocation, 'standalone-stop-owner', 'old-process', 2_000_000_000)
+        store.mark_attempt_running(attempt['attempt_id'])
+        app.state.supervisor._cancellations[attempt['attempt_id']] = cancel
+    stop = InquiryControl(action='stop', idempotency_key='settle-standalone-stop')
+    parent = '/api/v1/inquiries'
+    path = f"{parent}/{prior['inquiry_id']}/control"
+    headers = {'Authorization': 'Bearer ' + ensure_cli_token(env['config'].operator_token)}
+    followup = successor(request).model_dump(mode='json')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1:9010') as client:
+        if attempt:
+            stopped = await client.post(path, headers=headers, json=stop.model_dump(mode='json'))
+            assert stopped.status_code == 200 and stopped.json()['phase'] == 'stopping'
+            assert cancel.is_set()
+            before_retry = conversations.get(cid)['revision']
+            repeated = await client.post(path, headers=headers, json=stop.model_dump(mode='json'))
+            assert repeated.status_code == 200 and not repeated.json()['stop_errors']
+            assert conversations.get(cid)['revision'] == before_retry
+        else:
+            # An interrupted caller committed Stop before advancing cancellation.
+            records.control(prior['inquiry_id'], stop, track_stop=phase != 'legacy')
+        refused = await client.post(parent, headers=headers, json=followup)
+        assert refused.status_code == 409
+        if attempt:
+            store.finish_attempt(attempt['attempt_id'], state=AttemptState.interrupted,
+                failure_kind='operator_interruption', error_text='Planted process settled after cancellation.')
+        if phase == 'queued':
+            replacement = InquirySupervisor(store, SimpleNamespace(boot_id='new-stop-owner'))
+            assert replacement.has_work()
+            await asyncio.wait_for(replacement._run(), 5)
+            assert records.get(prior['inquiry_id'])['phase'] == 'stopped'
+        acknowledged = await client.post(path, headers=headers, json=stop.model_dump(mode='json'))
+        assert acknowledged.status_code == 200 and acknowledged.json()['phase'] == 'stopped'
+        admitted = await client.post(parent, headers=headers, json=followup)
+        assert admitted.status_code == 200
+        pending = conversations.get(cid)['pending']
+        assert pending['round_id'] == retained['round_id'] and pending['state'] == 'needs_attention'
+        if role == 'respondent':
+            service = ConversationService(store)
+            preview = service.preview(cid, policy='portable')
+            following = service.seal(cid, continuation=ConversationContinue(expected_revision=preview['revision'],
+                expected_preview_sha256=preview['preview_sha256'], idempotency_key='successor-owns-exact-round',
+                policy='portable'))['invocation_id']
+            new_attempt = store.create_attempt(following, 'successor-attempt', 'new-process', 2_000_000_000)
+            store.mark_attempt_running(new_attempt['attempt_id'])
+            successor_cancel = Event()
+            app.state.supervisor._cancellations[new_attempt['attempt_id']] = successor_cancel
+            replayed = await client.post(path, headers=headers, json=stop.model_dump(mode='json'))
+            assert replayed.status_code == 200 and replayed.json() == acknowledged.json()
+            assert not successor_cancel.is_set()
+    assert admitted.json()['respondent_conversation_id'] == prior['respondent_conversation_id']
+    assert admitted.json()['operator_conversation_id'] != prior['operator_conversation_id']
+
+
+@pytest.mark.regression
+@pytest.mark.asyncio
+@pytest.mark.parametrize('new_work', ['new-round', 'continuation', 'queued-continuation'])
+async def test_pending_stop_does_not_cancel_later_direct_owner_work(lattice_env, new_work):
+    store = lattice_env['store']
+    old, _ = setup_inquiry(lattice_env)
+    records = InquiryStore(store)
+    conversations = ConversationStore(store)
+    service = ConversationService(store)
+    cid = old['respondent_conversation_id']
+    conversations.send(cid, ConversationSend(expected_revision=1,
+        idempotency_key='older-work-at-stop', prompt='Keep the original questions.'))
+    if new_work != 'queued-continuation':
+        service.seal(cid)
+    stop = records.control(old['inquiry_id'], InquiryControl(action='stop',
+        idempotency_key='record-stop-before-caller-exit'), track_stop=True)
+    assert stop['phase'] == 'stopping'
+    conversations.interrupt(cid, ConversationMutation(expected_revision=conversations.get(cid)['revision'],
+        idempotency_key='direct-owner-interrupt'))
+    if new_work == 'new-round':
+        conversations.withdraw(cid, ConversationMutation(expected_revision=conversations.get(cid)['revision'],
+            idempotency_key='direct-owner-withdraw'))
+        conversations.send(cid, ConversationSend(expected_revision=conversations.get(cid)['revision'],
+            idempotency_key='direct-owner-next-round', prompt='This later work belongs to the owner.'))
+        invocation = service.seal(cid)
+    else:
+        preview = service.preview(cid, policy='portable')
+        invocation = service.seal(cid, continuation=ConversationContinue(expected_revision=preview['revision'],
+            expected_preview_sha256=preview['preview_sha256'], idempotency_key='direct-owner-continuation',
+            policy='portable'))
+    attempt = store.create_attempt(invocation['invocation_id'], 'later-owner', 'fake-process', 2_000_000_000)
+    store.mark_attempt_running(attempt['attempt_id'])
+
+    cancelled = []
+
+    async def cancel(identity):
+        cancelled.append(identity)
+
+    owner = InquiryOperator(store, SimpleNamespace(cancel=cancel))
+    await owner.step(old['inquiry_id'])
+    assert not cancelled
+    assert records.get(old['inquiry_id'])['phase'] == 'stopped'
+    assert store.get_attempt(attempt['attempt_id'])['state'] == 'running'
 
 
 @pytest.mark.contract

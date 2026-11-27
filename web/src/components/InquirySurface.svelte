@@ -8,7 +8,7 @@
 
   export let projectId: string;
   export let selectedConversationId: string | null = null;
-  type Inquiry = { inquiry_id: string; state: string; phase: string; event_cursor: number; operator_conversation_id: string; respondent_conversation_id: string; report: string | null; request: { assignment: string; owning_task_ref: string }; last_event: { kind: string; action?: { rationale: string } } | null };
+  type Inquiry = { inquiry_id: string; state: string; phase: string; event_cursor: number; operator_conversation_id: string; respondent_conversation_id: string; report: string | null; request: { assignment: string; owning_task_ref: string }; last_event: { kind: string; action?: { rationale: string } } | null; stop_errors?: string[] };
   type AskerControlTarget = Pick<Inquiry, 'inquiry_id' | 'state' | 'event_cursor'>;
   type Saved = { assignment: string; authorization: string; pending: Record<string, unknown> | null; groupControls?: Record<string, GroupControlIntent>; inquiryControls?: Record<string, GroupControlIntent> };
   const storageKey = `lattice.inquiries.v1:${projectId}`;
@@ -35,7 +35,7 @@
   let refreshAgain = false;
   const failure = (cause: unknown) => cause instanceof ApiError ? `HTTP ${cause.status}: ${cause.message}` : cause instanceof Error ? cause.message : String(cause);
   const link = (id: string) => `?project=${encodeURIComponent(projectId)}&conversation=${encodeURIComponent(id)}`;
-  const label = (phase: string) => ({ operator_ready: 'Asker choosing next action', asker_queued: 'Asker waiting to start', respondent_queued: 'Respondent waiting to start', asker_running: 'Asker working', respondent_running: 'Respondent working', recovering_asker: 'Recovering asker', recovery_pending: 'Respondent needs recovery', needs_attention: 'Needs assistance', paused: 'Paused', stopped: 'Stopped', completed: 'Completed', waiting: 'Waiting' }[phase] ?? phase);
+  const label = (phase: string) => ({ operator_ready: 'Asker choosing next action', asker_queued: 'Asker waiting to start', respondent_queued: 'Respondent waiting to start', asker_running: 'Asker working', respondent_running: 'Respondent working', recovering_asker: 'Recovering asker', recovery_pending: 'Respondent needs recovery', needs_attention: 'Needs assistance', paused: 'Paused', stopping: 'Stopping conversations', stopped: 'Stopped', completed: 'Completed', waiting: 'Waiting' }[phase] ?? phase);
   $: grouped = new Set(groups.flatMap(group => group.members.map(member => member.inquiry_id).filter(Boolean)));
   $: standalone = items.filter(item => !grouped.has(item.inquiry_id));
 
@@ -178,7 +178,7 @@
     } catch (cause: unknown) { persistenceError = `Saved inquiry draft unavailable: ${failure(cause)}`; }
     void refresh();
     stream = new EventSource(`/api/v1/projects/${encodeURIComponent(projectId)}/events/stream?after=0`);
-    for (const event of ['inquiry.created', 'inquiry.operator-request', 'inquiry.decision', 'inquiry.action-result', 'inquiry.settled', 'inquiry.control', 'inquiry.checkpoint', 'inquiry.direction', 'inquiry-group.created', 'inquiry-group.operator-bound', 'inquiry-group.member-linked', 'inquiry-group.member-created', 'inquiry-group.scheduling', 'inquiry-group.checkpoint', 'inquiry-group.control', 'inquiry-group.settled', 'inquiry-group.stop-error', 'inquiry-group.stop-ack', 'conversation.request-admitted', 'conversation.execution-bound', 'attempt.running', 'conversation.round-completed', 'conversation.needs-attention']) stream.addEventListener(event, () => { void refresh(); });
+    for (const event of ['inquiry.created', 'inquiry.operator-request', 'inquiry.decision', 'inquiry.action-result', 'inquiry.settled', 'inquiry.control', 'inquiry.checkpoint', 'inquiry.direction', 'inquiry.stop-pending', 'inquiry.stop-error', 'inquiry.stop-ack', 'inquiry-group.created', 'inquiry-group.operator-bound', 'inquiry-group.member-linked', 'inquiry-group.member-created', 'inquiry-group.scheduling', 'inquiry-group.checkpoint', 'inquiry-group.control', 'inquiry-group.settled', 'inquiry-group.stop-error', 'inquiry-group.stop-ack', 'conversation.request-admitted', 'conversation.execution-bound', 'attempt.running', 'conversation.round-completed', 'conversation.needs-attention']) stream.addEventListener(event, () => { void refresh(); });
     stream.onerror = () => { liveError = 'Live inquiry updates interrupted. Showing last retrieved state; reconnecting…'; };
     stream.onopen = () => { liveError = ''; void refresh(); };
   });
@@ -246,6 +246,10 @@
       <nav aria-label="Inquiry conversations"><a href={link(item.respondent_conversation_id)}>Respondent conversation</a><a href={link(item.operator_conversation_id)}>Asker conversation</a></nav>
       {#if item.last_event?.action?.rationale}<p>{item.last_event.action.rationale}</p>{/if}
       {@render askerControls(item, true)}
+      {#if item.phase === 'stopping' && item.stop_errors?.length}
+        <p role="alert" class="surface-failure">{item.stop_errors.at(-1)}</p>
+        <button disabled={inquiryBusy.has(item.inquiry_id)} on:click={() => control(item, 'stop')}>Retry stopping conversations</button>
+      {/if}
       <AskerDirection inquiryId={item.inquiry_id} eventCursor={item.event_cursor}
         acceptsDirection={!['completed', 'stopped'].includes(item.state)} onSaved={refresh} />
       {#if item.report}<details open={item.state === 'needs_attention'}><summary>{item.state === 'completed' ? 'Result' : 'Latest report'}</summary><div class="markdown">{@html renderMarkdown(item.report)}</div></details>{/if}

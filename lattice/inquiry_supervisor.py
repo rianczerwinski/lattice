@@ -28,7 +28,7 @@ class InquirySupervisor:
         self._wake.set()
 
     def has_work(self):
-        return (any(item['state'] == 'active' for item in InquiryStore(self.store).list()) or
+        return (any(item['state'] == 'active' or item['phase'] == 'stopping' for item in InquiryStore(self.store).list()) or
             any(item['state'] in ('active', 'provisioning') or (item['state'] == 'stopped' and not item['stop_acknowledged'])
                 for item in InquiryGroupStore(self.store).list()))
 
@@ -58,7 +58,8 @@ class InquirySupervisor:
         while not self._stopping:
             self._wake.clear()
             if not await asyncio.to_thread(Maintenance(self.store).held):
-                active = [item for item in await asyncio.to_thread(inquiries.list) if item['state'] == 'active']
+                active = [item for item in await asyncio.to_thread(inquiries.list)
+                          if item['state'] == 'active' or item['phase'] == 'stopping']
                 coordinated = [item for item in await asyncio.to_thread(groups.list) if item['state'] in ('active', 'provisioning')
                     or (item['state'] == 'stopped' and not item['stop_acknowledged'])]
                 if not active and not coordinated:
@@ -68,10 +69,8 @@ class InquirySupervisor:
                 for inquiry in active:
                     if self._stopping:
                         return
-                    if inquiry['state'] != 'active':
-                        continue
                     parent = await asyncio.to_thread(group_for_inquiry, self.store, inquiry['inquiry_id'])
-                    if parent and parent['state'] != 'active':
+                    if inquiry['phase'] != 'stopping' and parent and parent['state'] != 'active':
                         continue
                     try:
                         from .inquiry_limits import observe_execution_limits
