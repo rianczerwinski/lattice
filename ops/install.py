@@ -2689,8 +2689,8 @@ def prepare_scheduled_components(target: Path, sources: ScheduledSources | None)
     home.mkdir(parents=True, mode=0o700)
     for name, raw in contents.items():
         write_atomic(home / name, raw, mode=0o400)
-    # Use the installed candidate's real parser and verifier assembly, not the
-    # installer's imported source. This code never starts a backup or a service.
+    # Use the candidate's own parser, verifier and protected-domain checker.
+    # Preparation can precede marker publication. It does not admit writes.
     run([*candidate_python(target, '-c'),
          "import sys; from pathlib import Path; from lattice import backup_operator as o; "
          "_,c=o.configuration(Path(sys.argv[1])); root=Path(sys.argv[2]).resolve(); "
@@ -2700,7 +2700,10 @@ def prepare_scheduled_components(target: Path, sources: ScheduledSources | None)
          "p=next(x for x in (p,*p.parents) if x.exists()); "
          "assert p.stat().st_dev==root.stat().st_dev, 'control volume differs'; "
          "o.verifier_module(); "
-         "o.launch_adapter(c)",
+         "o.launch_adapter(c)\n"
+         "if c.get('writer_boundary') is not None:\n"
+         "    from lattice.production_writer_boundary import admission\n"
+         "    admission(c, require_markers=False)\n",
          str(home / 'operator.json'), str(DEFAULT_DATA_ROOT)], cwd=target, capture=True)
     if (exact_sha256(target / 'runtime.json') != runtime_hash
             or exact_sha256(target / '.venv/bin/python') != interpreter_hash
