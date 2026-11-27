@@ -16,6 +16,7 @@ from .conversations import ConversationStore, replay, receipt
 from .inquiries import InquiryStore, InquiryOperator
 from .inquiry_contracts import InquiryCreate, InquiryControl
 from .inquiry_group_contracts import InquiryGroupCreate, InquiryGroupAction, InquiryScheduling
+from .inquiry_failures import record_controller_failure
 from .store import LatticeConflict
 
 
@@ -476,9 +477,8 @@ class InquiryGroupOperator:
                 result = await self._continue(group_id, group['operator_conversation_id'],
                     payload['key'] + ':recover:' + str(len(row['executions'])))
                 if result.get('ok') is False:
-                    self.groups.append(group_id, 'settled', {'state': 'needs_attention',
-                        'content': 'Lieutenant recovery has unresolved effects.', 'recovery': result},
-                        payload['key'] + ':blocked')
+                    return record_controller_failure(self.store, group,
+                        'Lieutenant recovery could not continue the retained request.', recovery=result)
                 return True
             if row['state'] != 'completed':
                 return False

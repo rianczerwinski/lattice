@@ -16,6 +16,7 @@ from .conversation_contracts import ConversationCreate, ConversationSend, Conver
 from .conversation_service import ConversationService
 from .conversations import ConversationStore, current as conversation_current, receipt, replay
 from .inquiry_contracts import InquiryAction, InquiryCreate, InquiryControl
+from .inquiry_failures import record_controller_failure
 from .store import LatticeConflict
 
 
@@ -763,7 +764,7 @@ class InquiryOperator:
         if parent and parent['state'] != 'active':
             return False
         if inquiry['request']['operator_route'].get('execution_profile') == 'conversation-operator':
-            return await self._native_step(inquiry)
+            return await self._native_step(inquiry, parent=parent)
         events = self.inquiries.events(inquiry_id)
         requests = [e['payload'] for e in events if e['event_type'] == 'inquiry.operator-request']
         decisions = {e['payload']['key']: e['payload'] for e in events if e['event_type'] == 'inquiry.decision'}
@@ -789,8 +790,8 @@ class InquiryOperator:
                     return True
                 recovery = await self._continue(inquiry_id, inquiry['operator_conversation_id'], latest['key'] + ':operator-recovery:' + str(len(row['executions'])))
                 if recovery.get('ok') is False:
-                    self.inquiries.append(inquiry_id, 'settled', {'state': 'needs_attention',
-                        'content': 'Asker recovery needs lieutenant assistance.', 'recovery': recovery}, latest['key'] + ':recovery-blocked')
+                    return record_controller_failure(self.store, inquiry,
+                        'Asker recovery could not continue the retained request.', parent=parent, recovery=recovery)
                 return True
             return False
         if latest and latest['key'] not in results:
@@ -836,7 +837,7 @@ class InquiryOperator:
             'respondent_revision': respondent['revision']}, key + ':request')
         return True
 
-    async def _native_step(self, inquiry):
+    async def _native_step(self, inquiry, *, parent):
         """Native tools own actions; a terminal prose reply is never an action packet."""
         iid = inquiry['inquiry_id']
         events = self.inquiries.events(iid)
@@ -896,8 +897,8 @@ class InquiryOperator:
                     return True
                 result = await self._continue(iid, inquiry['operator_conversation_id'], latest['key'] + ':recovery:' + str(len(row['executions'])))
                 if result.get('ok') is False:
-                    self.inquiries.append(iid, 'settled', {'state': 'needs_attention',
-                        'content': 'Native asker recovery requires lieutenant assistance.', 'recovery': result}, latest['key'] + ':recovery-blocked')
+                    return record_controller_failure(self.store, inquiry,
+                        'Native asker recovery could not continue the retained request.', parent=parent, recovery=result)
                 return True
             if row['state'] != 'completed':
                 return False

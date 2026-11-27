@@ -5,8 +5,9 @@ import asyncio
 import logging
 
 from .inquiries import InquiryOperator, InquiryStore
+from .inquiry_failures import record_controller_failure
 from .inquiry_groups import InquiryGroupStore, InquiryGroupOperator, group_for_inquiry
-from .maintenance import Maintenance
+from .maintenance import Maintenance, MaintenanceDeferred
 
 
 class InquirySupervisor:
@@ -36,6 +37,18 @@ class InquirySupervisor:
         self.kick()
         if self._task:
             await self._task
+
+    async def _failure(self, observed, error, *, parent=None):
+        logging.getLogger(__name__).exception('Inquiry controller failed: %s',
+            observed.get('inquiry_id') or observed.get('group_id'))
+        try:
+            content = type(error).__name__ + ': ' + str(error)
+            if await asyncio.to_thread(record_controller_failure, self.store, observed, content, parent=parent):
+                self.kick()
+        except MaintenanceDeferred:
+            # The owner transaction remains authoritative. The next service
+            # cycle reconciles the same retained work after release.
+            pass
 
     async def _run(self):
         operator = InquiryOperator(self.store, self.execution)
@@ -68,12 +81,11 @@ class InquirySupervisor:
                             lambda: asyncio.create_task(operator.step(inquiry['inquiry_id'])))
                         if await unit:
                             self.kick()
+                    except MaintenanceDeferred:
+                        continue
                     except Exception as error:
                         # A failed controller must not strand or terminate siblings.
-                        logging.getLogger(__name__).exception('Inquiry operator failed: %s', inquiry['inquiry_id'])
-                        await asyncio.to_thread(inquiries.append, inquiry['inquiry_id'], 'settled',
-                            {'state': 'needs_attention', 'content': type(error).__name__ + ': ' + str(error)},
-                            'controller-error:' + str(inquiry['event_cursor']))
+                        await self._failure(inquiry, error, parent=parent)
                 for group in coordinated:
                     if self._stopping:
                         return
@@ -85,11 +97,10 @@ class InquirySupervisor:
                             lambda: asyncio.create_task(lieutenant.step(group['group_id'])))
                         if await unit:
                             self.kick()
+                    except MaintenanceDeferred:
+                        continue
                     except Exception as error:
-                        logging.getLogger(__name__).exception('Inquiry lieutenant failed: %s', group['group_id'])
-                        await asyncio.to_thread(groups.append, group['group_id'], 'settled',
-                            {'state': 'needs_attention', 'content': type(error).__name__ + ': ' + str(error)},
-                            'controller-error:' + str(group['event_cursor']))
+                        await self._failure(group, error)
             if self._wake.is_set():
                 await asyncio.sleep(0)
                 continue

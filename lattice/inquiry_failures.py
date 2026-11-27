@@ -4,12 +4,57 @@ from __future__ import annotations
 import json
 
 from .canonical import canonical_bytes, sha256_bytes
+from .conversations import receipt, replay
 
 
 # Inspection and working notes neither repeat a control nor repair it. In
 # particular, an expected diagnostic refusal must not exhaust recovery.
 OBSERVATIONAL = frozenset({'read', 'observations', 'context', 'diagnostics', 'wait',
     'checkpoint', 'member_read', 'member_asker', 'group_wait', 'group_checkpoint'})
+
+
+def _latest_controller_authority(conn, subject_type, subject_id):
+    row = conn.execute("""SELECT seq,event_id,event_type,subject_id FROM events
+        WHERE subject_type=? AND subject_id=? AND event_type IN
+        ('inquiry.control','inquiry.direction','inquiry.settled','inquiry-group.control','inquiry-group.settled')
+        ORDER BY seq DESC LIMIT 1""", (subject_type, subject_id)).fetchone()
+    return dict(row) if row else None
+
+
+def record_controller_failure(store, observed, content, *, parent=None, recovery=None):
+    """Retain a failed step without displacing a newer control or direction."""
+    subject_type = 'inquiry' if 'inquiry_id' in observed else 'inquiry-group'
+    subject_id = observed['inquiry_id'] if subject_type == 'inquiry' else observed['group_id']
+    with store.transaction() as conn:
+        authority = _latest_controller_authority(conn, subject_type, subject_id)
+        newer = authority if authority and authority['seq'] > observed['event_cursor'] else None
+        if parent:
+            supervising = _latest_controller_authority(conn, 'inquiry-group', parent['group_id'])
+            if supervising and supervising['seq'] > max(parent['event_cursor'], newer['seq'] if newer else 0):
+                newer = supervising
+        payload = {'content': content}
+        if recovery is not None:
+            payload['recovery'] = recovery
+        if newer or observed['state'] == 'stopped':
+            # The separate stop operation owns its acknowledgments and retries.
+            kind = 'controller-failure'
+            boundary = newer or authority
+            payload.update(newer_authority=newer, preserved_stop=observed['state'] == 'stopped')
+            key = sha256_bytes(canonical_bytes([kind, boundary, payload]))
+        else:
+            kind = 'settled'
+            payload.update(state='needs_attention', responsible_operator='lieutenant' if parent else 'owner',
+                           responsible_group_id=parent['group_id'] if parent else None,
+                           next_action='Inspect the retained controller failure, repair or redirect work, then resume.')
+            key = 'controller-error:' + str(observed['event_cursor'])
+        scope = 'inquiry-controller:' + subject_id
+        request = {'kind': kind, 'payload': payload}
+        if replay(conn, scope, key, request) is not None:
+            return False
+        event = store._event(conn, project_id=observed['request']['project_id'],
+            event_type=subject_type + '.' + kind, subject_type=subject_type, subject_id=subject_id, payload=payload)
+        receipt(conn, scope, key, request, {'event_id': event})
+        return True
 
 
 def settle_failed_controls(store, conn, *, subject_type, subject_id, project_id):

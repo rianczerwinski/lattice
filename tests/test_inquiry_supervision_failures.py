@@ -1,17 +1,123 @@
 """A failed asker reaches its lieutenant before its inquiry is exhausted."""
 import hashlib
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
 from lattice.conversation_contracts import ConversationCreate, ConversationSend
 from lattice.conversations import ConversationStore
-from lattice.inquiries import InquiryOperator
+from lattice.inquiries import InquiryOperator, InquiryStore
+from lattice.inquiry_contracts import InquiryControl
 from lattice.inquiry_gateway import InquiryGatewayRequest
 from lattice.inquiry_group_contracts import InquiryGroupAction
 from lattice.inquiry_groups import InquiryGroupOperator
-from test_inquiries import provider
+from lattice.inquiry_supervisor import InquirySupervisor
+from lattice.maintenance import MaintenanceDeferred
+from lattice.store import LatticeConflict
+from test_inquiries import provider, setup_inquiry
 from test_inquiry_groups import setup, Supervisor, actor, complete, delegate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['asker-pause', 'asker-direction', 'group-stop', 'parent-stop',
+                                     'current-asker', 'already-stopped', 'maintenance'])
+async def test_late_controller_error_retains_newer_authority(lattice_env, monkeypatch, boundary):
+    env = lattice_env
+    group, _ = setup(env, count=1)
+    operator = InquiryGroupOperator(env['store'], Supervisor())
+    child = None if boundary in {'group-stop', 'already-stopped'} else await delegate(operator, group)
+    service = InquirySupervisor(env['store'], SimpleNamespace(boot_id='controller-failure-oracle'))
+    if boundary == 'already-stopped':
+        operator.groups.control(group['group_id'], InquiryControl(action='stop', idempotency_key='existing-stop'))
+
+    async def fail(_controller, identity):
+        if boundary == 'asker-pause':
+            operator.inquiries.control(identity, InquiryControl(action='pause', idempotency_key='new-owner-pause'))
+        elif boundary == 'asker-direction':
+            child_state = operator.inquiries.get(identity)
+            operator.inquiries.direct(identity, content='Read the retained contradiction first.',
+                expected_event_cursor=child_state['event_cursor'], key='new-owner-direction', origin='operator-api')
+        elif boundary in {'parent-stop', 'group-stop'}:
+            operator.groups.control(group['group_id'], InquiryControl(action='stop', idempotency_key='new-owner-stop'))
+        service._stopping = True
+        if boundary == 'maintenance':
+            raise MaintenanceDeferred({'phase': 'draining'}, 'operator mutation')
+        raise LatticeConflict('planted late controller failure')
+
+    monkeypatch.setattr(InquiryGroupOperator if child is None else InquiryOperator, 'step', fail)
+    await service._run()
+    records = operator.inquiries if child else operator.groups
+    identity = child['inquiry_id'] if child else group['group_id']
+    expected = {'asker-pause': 'paused', 'asker-direction': 'active', 'group-stop': 'stopped',
+                'parent-stop': 'active', 'current-asker': 'needs_attention',
+                'already-stopped': 'stopped', 'maintenance': 'active'}
+    assert records.get(identity)['state'] == expected[boundary]
+    failures = [e for e in records.events(identity) if e['event_type'].split('.')[-1] in {'controller-failure', 'settled'}]
+    if boundary == 'maintenance':
+        assert not failures
+        return
+    assert len(failures) == 1
+    diagnostic = failures[0]['payload']
+    assert 'planted late controller failure' in diagnostic['content']
+    if boundary == 'current-asker':
+        assert diagnostic['responsible_group_id'] == group['group_id']
+        assert diagnostic['next_action']
+        assert any(e['event_id'] for e in operator.groups.mailbox(group['group_id'])['items']
+            if e['event_type'] == 'inquiry.settled' and e['subject_id'] == identity)
+    elif boundary == 'already-stopped':
+        assert diagnostic['preserved_stop'] is True
+        assert records.get(identity)['stop_acknowledged'] is False
+    else:
+        authority = diagnostic['newer_authority']
+        scope = group['group_id'] if boundary in {'parent-stop', 'group-stop'} else identity
+        event_kind = 'direction' if boundary == 'asker-direction' else 'control'
+        with env['store']._connect() as connection:
+            saved = connection.execute('SELECT seq,event_type,subject_id FROM events WHERE event_id=?',
+                                       (authority['event_id'],)).fetchone()
+        assert saved is not None and tuple(saved) == (authority['seq'], authority['event_type'], scope)
+        assert authority['event_type'].endswith('.' + event_kind)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['asker', 'structured-asker', 'lieutenant'])
+async def test_late_recovery_refusal_preserves_pause_and_retains_exact_failure(lattice_env, monkeypatch, role):
+    env = lattice_env
+    if role == 'structured-asker':
+        member, _ = setup_inquiry(env)
+        records = InquiryStore(env['store'])
+        recovering = InquiryOperator(env['store'], Supervisor())
+        iid = member['inquiry_id']
+    else:
+        group, _ = setup(env, count=1)
+        roles = InquiryGroupOperator(env['store'], Supervisor())
+        if role == 'asker':
+            member = await delegate(roles, group)
+            records = roles.inquiries
+            iid = member['inquiry_id']
+            recovering = InquiryOperator(env['store'], Supervisor())
+        else:
+            records = roles.groups
+            iid = group['group_id']
+            recovering = roles
+    assert await recovering.step(iid)
+    assert not await recovering.step(iid)
+    calls = []
+    provider(env, records.get(iid)['operator_conversation_id'], '', calls, failure='timeout')
+    refusal = {'ok': False, 'error': 'planted portable continuation refusal'}
+
+    async def late_refusal(*_args, **_kwargs):
+        records.control(iid, InquiryControl(action='pause', idempotency_key='new-owner-pause'))
+        return refusal
+
+    monkeypatch.setattr(recovering, '_continue', late_refusal)
+    assert await recovering.step(iid)
+    assert records.get(iid)['state'] == 'paused'
+    failures = [e for e in records.events(iid) if e['event_type'].endswith('.controller-failure')]
+    assert len(failures) == 1
+    assert failures[0]['payload']['recovery'] == refusal
+    assert failures[0]['payload']['newer_authority']['event_type'].endswith('.control')
+    assert len(calls) == 1
 
 
 @pytest.mark.oracle
