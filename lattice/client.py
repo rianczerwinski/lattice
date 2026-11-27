@@ -15,7 +15,7 @@ from .canonical import canonical_bytes
 from .config import LatticeConfig
 from .contracts import ExternalOperationWithdrawalRequestV1, ExternalOperationWithdrawalV1, DurableRunDeclarationV1, DurableRunDeclarationV2, ExecuteRequest, ExecutionResultV1, ExecutionSubmissionV1, HistoricalExecutionImportResultV1, HistoricalExecutionImportV1, InvocationBatchCreateV1, InvocationBatchPreviewV1, ProjectCreate
 from .outport import resolve_lattice_service
-from .security import ensure_cli_token
+from .security import ensure_cli_token, read_cli_token
 
 
 class LatticeClientError(RuntimeError):
@@ -29,12 +29,14 @@ class LatticeClient:
     host_header: str
 
     @classmethod
-    def from_environment(cls) -> "LatticeClient":
+    def from_environment(cls, *, provision_token: bool = True) -> "LatticeClient":
+        """Resolve installed authority; readers can require an existing credential."""
         config = LatticeConfig.from_environment()
         service = resolve_lattice_service(config.axisvi_root) if config.axisvi_root else None
         base_url = service.loopback_url if service is not None else (config.public_url or f"http://127.0.0.1:{config.port}")
         host = f"127.0.0.1:{service.port}" if service is not None else urllib.parse.urlsplit(base_url).netloc
-        return cls(base_url.rstrip("/"), ensure_cli_token(config.operator_token), host)
+        token = (ensure_cli_token if provision_token else read_cli_token)(config.operator_token)
+        return cls(base_url.rstrip("/"), token, host)
 
     def maintenance_status(self) -> dict[str, Any]:
         return self._request("GET", "/api/v1/maintenance")

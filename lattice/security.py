@@ -75,32 +75,40 @@ class ServiceInstanceLock:
         os.close(descriptor)
 
 
+def read_cli_token(path: Path) -> str:
+    """Read an existing private credential without provisioning operator state."""
+    try:
+        # A non-regular path such as a FIFO must reach fstat without blocking.
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise PermissionError("Lattice operator token must be a non-symlink regular file") from error
+    try:
+        metadata = os.fstat(descriptor)
+        mode = stat.S_IMODE(metadata.st_mode)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise PermissionError("Lattice operator token must be a regular file")
+        if mode != 0o600:
+            raise PermissionError(f"Lattice operator token must be mode 0600, found {mode:o}")
+        if metadata.st_size > 4096:
+            raise ValueError("Lattice operator token is malformed")
+        raw = os.read(descriptor, metadata.st_size + 1)
+    finally:
+        os.close(descriptor)
+    try:
+        token = raw.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as error:
+        raise ValueError("Lattice operator token is malformed") from error
+    if len(token) < 32:
+        raise ValueError("Lattice operator token is malformed")
+    return token
+
+
 def ensure_cli_token(path: Path) -> str:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.exists():
-        try:
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except OSError as error:
-            raise PermissionError("Lattice operator token must be a non-symlink regular file") from error
-        try:
-            metadata = os.fstat(descriptor)
-            mode = stat.S_IMODE(metadata.st_mode)
-            if not stat.S_ISREG(metadata.st_mode):
-                raise PermissionError("Lattice operator token must be a regular file")
-            if mode != 0o600:
-                raise PermissionError(f"Lattice operator token must be mode 0600, found {mode:o}")
-            if metadata.st_size > 4096:
-                raise ValueError("Lattice operator token is malformed")
-            raw = os.read(descriptor, metadata.st_size + 1)
-        finally:
-            os.close(descriptor)
-        try:
-            token = raw.decode("utf-8", errors="strict").strip()
-        except UnicodeDecodeError as error:
-            raise ValueError("Lattice operator token is malformed") from error
-        if len(token) < 32:
-            raise ValueError("Lattice operator token is malformed")
-        return token
+        return read_cli_token(path)
     token = secrets.token_urlsafe(48)
     descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:

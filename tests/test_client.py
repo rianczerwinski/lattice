@@ -2,10 +2,85 @@
 
 from __future__ import annotations
 
+import os
+import stat
+
 import pytest
 
 from lattice.client import LatticeClient, LatticeClientError
 from lattice.contracts import ContextAssemblyV1, ContextSelection, DirectActorBinding, InvocationBatchCreateV1, InvocationBatchPreviewV1, InvocationSpecV1, ProjectCreate, ProviderRoute
+from lattice.outport import OutportService
+
+
+@pytest.fixture
+def client_credential_path(tmp_path, monkeypatch):
+    workspace = tmp_path / 'workspace'
+    (workspace / 'axis').mkdir(parents=True)
+    (workspace / 'sui').mkdir()
+    monkeypatch.setenv('AXISVI_ROOT', str(workspace))
+    state = tmp_path / 'private-state'
+    monkeypatch.setenv('LATTICE_DATA_DIR', str(state))
+
+    def outport(root):
+        assert root == workspace
+        return OutportService('fixture', 'test', 'lattice', 9181, 'local.test', 'http://local.test', True)
+
+    monkeypatch.setattr('lattice.client.resolve_lattice_service', outport)
+    return state / 'operator-token'
+
+
+@pytest.mark.parametrize('parent_exists', [False, True])
+def test_nonprovisioning_client_leaves_missing_credential_absent(client_credential_path, parent_exists):
+    path = client_credential_path
+    if parent_exists:
+        path.parent.mkdir()
+    with pytest.raises(FileNotFoundError):
+        LatticeClient.from_environment(provision_token=False)
+    assert path.parent.is_dir() == parent_exists
+    assert not path.exists()
+
+
+def test_client_can_read_an_existing_credential_without_reprovisioning(client_credential_path):
+    path = client_credential_path
+    # The existing default remains able to bootstrap a new local installation.
+    bootstrapped = LatticeClient.from_environment()
+    before = path.stat()
+    original = path.read_bytes()
+    assert stat.S_IMODE(before.st_mode) == 0o600
+    client = LatticeClient.from_environment(provision_token=False)
+    assert client == bootstrapped
+    assert (client.base_url, client.host_header) == ('http://127.0.0.1:9181', '127.0.0.1:9181')
+    after = path.stat()
+    assert (after.st_ino, after.st_mtime_ns, path.read_bytes()) == (before.st_ino, before.st_mtime_ns, original)
+
+
+@pytest.mark.parametrize('fault,exception,diagnostic', [
+    ('mode', PermissionError, 'mode 0600'),
+    ('symlink', PermissionError, 'non-symlink'),
+    ('fifo', PermissionError, 'regular file'),
+    ('too-short', ValueError, 'malformed'),
+    ('invalid-utf8', ValueError, 'malformed'),
+    ('too-large', ValueError, 'malformed'),
+])
+def test_nonprovisioning_client_rejects_unsafe_credentials(client_credential_path, fault, exception, diagnostic):
+    path = client_credential_path
+    path.parent.mkdir()
+    if fault == 'symlink':
+        original = path.with_name('different-token')
+        original.write_text('x' * 48, encoding='utf-8')
+        original.chmod(0o600)
+        path.symlink_to(original)
+    elif fault == 'fifo':
+        os.mkfifo(path, 0o600)
+    else:
+        contents = {'too-short': b'short', 'invalid-utf8': b'\xff' * 48, 'too-large': b'x' * 4097}
+        path.write_bytes(contents.get(fault, b'x' * 48))
+        path.chmod(0o644 if fault == 'mode' else 0o600)
+    before = path.lstat()
+    with pytest.raises(exception, match=diagnostic):
+        LatticeClient.from_environment(provision_token=False)
+    after = path.lstat()
+    assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (before.st_ino, before.st_mode, before.st_mtime_ns)
 
 
 def _batch_preview() -> InvocationBatchPreviewV1:
