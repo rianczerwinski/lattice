@@ -3,10 +3,12 @@ from pathlib import Path
 import json
 import os
 import shutil
+import sys
 import time
 
 import pytest
 
+from lattice.snapshot_index import SnapshotResourceRefusal
 from lattice.snapshot_repository import Repository, RepositoryLimits, document, sha, native_error_record
 from lattice.repository_checkpoint import Checkpoints
 from lattice.repository_verification import Scrubber, verify_namespace
@@ -31,6 +33,28 @@ def test_native_error_record_retains_completed_topology_diagnostics():
 def repo(tmp_path):
     return Repository.initialize(tmp_path / 'repository', tmp_path / 'recovery-kit', tmp_path / 'control', binary=native_restic(),
                                  limits=RepositoryLimits(command_seconds=30, min_free_bytes=1024))
+
+
+@pytest.mark.parametrize(('stream', 'descriptor'), [('stdout', 1), ('stderr', 2)])
+def test_native_command_retains_only_its_bounded_output(repo, tmp_path, stream, descriptor):
+    cap = 64 * 1024
+    repo.limits = RepositoryLimits(command_seconds=10, command_output_bytes=cap, min_free_bytes=1024)
+    producer = tmp_path / 'fast-native-output'
+    producer.write_text(f'#!{sys.executable}\nimport os\n'
+                        f'for _ in range(64): os.write({descriptor}, b"x" * {cap})\n')
+    producer.chmod(0o700)
+    repo.binary = producer
+
+    prior = set(repo.control.glob('native-*'))
+    with pytest.raises(SnapshotResourceRefusal, match='native command output budget'):
+        repo.run(['snapshots', '--json'])
+
+    operation, = set(repo.control.glob('native-*')) - prior
+    retained = document(operation / 'result.json')
+    assert (operation / stream).stat().st_size == cap
+    assert (operation / stream).read_bytes() == b'x' * cap
+    assert retained[stream + '_bytes'] == cap
+    assert retained['returncode'] is not None
 
 
 def files(tmp_path, **values):

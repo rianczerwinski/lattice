@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import stat
@@ -407,8 +408,8 @@ class Repository:
     def run(self, arguments, *, cwd=None, output_limit=None):
         """Finite native command, persistent logs, cooperative cancellation.
 
-        Disk and free space are sampled once per second. No hard native RSS or
-        total-job disk cap is claimed. The enclosing worker must supervise it.
+        Output caps are enforced before appending bytes. Other disk effects
+        and free space are sampled once per second by the enclosing worker.
         """
         from .allocation_retirement import _ACTIVE
         from .protected_recovery import RecoveryCoverage
@@ -451,11 +452,12 @@ class Repository:
         out = err = None
         execution_error = None
         try:
-            with stdout.open('xb') as out, stderr.open('xb') as err:
+            with stdout.open('xb', buffering=0) as out, stderr.open('xb', buffering=0) as err:
                 if payload is not None:
                     payload.created(stdout)
                 launch = native.launch if native is not None and hasattr(native, 'launch') else subprocess.Popen
-                process = launch(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                process = launch(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                                            start_new_session=native is None and not getattr(self, "restore_foreground", False), pass_fds=descriptors)
                 command_error = settlement_error = None
                 try:
@@ -469,26 +471,7 @@ class Repository:
                             # session's descriptors; named outputs still sampled.
                             pgid = process.pid
                         observer.native_started(process.pid, home, pgid=pgid)
-                    while True:
-                        if observer is not None:
-                            observer.tick()
-                        if self.cancel is not None and self.cancel():
-                            raise SnapshotCancelled('native repository command cancelled; intent retained')
-                        if time.monotonic() - started > self.limits.command_seconds:
-                            raise SnapshotResourceRefusal('native command deadline; intent retained')
-                        if stdout.stat().st_size > limit or stderr.stat().st_size > self.limits.command_output_bytes:
-                            raise SnapshotResourceRefusal('native command output budget')
-                        if shutil.disk_usage(self.control).free < self.limits.min_free_bytes:
-                            raise SnapshotResourceRefusal('native command free space budget')
-                        try:
-                            process.wait(timeout=1.0)
-                            break
-                        except subprocess.TimeoutExpired:
-                            atomic(home / 'progress.json', {'pid': process.pid, 'elapsed_seconds': time.monotonic()-started,
-                                   'stdout_bytes': stdout.stat().st_size, 'stderr_bytes': stderr.stat().st_size,
-                                   'cpu_seconds': None, 'rss_bytes': None, 'resource_basis': 'sampled output/free space; native CPU/RSS unknown'})
-                    if stdout.stat().st_size > limit or stderr.stat().st_size > self.limits.command_output_bytes:
-                        raise SnapshotResourceRefusal('native command output budget')
+                    self._drain_output(process, home, started, observer, out, err, limit)
                     if process.returncode != 0:
                         raise NativeCommandFailure(arguments[0], process.returncode, home)
                 except BaseException as error:
@@ -505,6 +488,8 @@ class Repository:
                         command_error = BaseExceptionGroup('native command and termination failed', [error, termination])
                 finally:
                     try:
+                        process.stdout.close()
+                        process.stderr.close()
                         if native is not None:
                             native.finish(process)
                         elif observer is not None:
@@ -542,6 +527,55 @@ class Repository:
         if payload is not None:
             payload.ready(stdout)
         return stdout
+
+    def _drain_output(self, process, home, started, observer, out, err, limit):
+        deadline = started + self.limits.command_seconds
+        next_sample = started
+        stdout_bytes = stderr_bytes = 0
+        with selectors.DefaultSelector() as selector:
+            for source, target, ceiling in ((process.stdout, out, limit),
+                                            (process.stderr, err, self.limits.command_output_bytes)):
+                os.set_blocking(source.fileno(), False)
+                selector.register(source, selectors.EVENT_READ, (target, ceiling))
+            while selector.get_map() or process.poll() is None:
+                now = time.monotonic()
+                if self.cancel is not None and self.cancel():
+                    raise SnapshotCancelled('native repository command cancelled; intent retained')
+                if now >= deadline:
+                    raise SnapshotResourceRefusal('native command deadline; intent retained')
+                if now >= next_sample:
+                    if observer is not None:
+                        observer.tick()
+                    if shutil.disk_usage(self.control).free < self.limits.min_free_bytes:
+                        raise SnapshotResourceRefusal('native command free space budget')
+                    if next_sample != started:
+                        atomic(home / 'progress.json', {'pid': process.pid, 'elapsed_seconds': now - started,
+                               'stdout_bytes': stdout_bytes, 'stderr_bytes': stderr_bytes,
+                               'cpu_seconds': None, 'rss_bytes': None, 'resource_basis': 'sampled output/free space; native CPU/RSS unknown'})
+                    next_sample = now + 1.0
+                remaining_time = max(0.0, min(deadline, next_sample) - time.monotonic())
+                if not selector.get_map():
+                    try:
+                        process.wait(timeout=remaining_time)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    break
+                for key, _ in selector.select(remaining_time):
+                    target, ceiling = key.data
+                    remaining_bytes = ceiling - (stdout_bytes if target is out else stderr_bytes)
+                    chunk = os.read(key.fd, min(64 * 1024, remaining_bytes + 1))
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    retained = chunk[:remaining_bytes]
+                    if retained and target.write(retained) != len(retained):
+                        raise OSError('short native output write')
+                    if len(chunk) > remaining_bytes:
+                        raise SnapshotResourceRefusal('native command output budget')
+                    if target is out:
+                        stdout_bytes += len(retained)
+                    else:
+                        stderr_bytes += len(retained)
 
     def check(self):
         """Observe allocation/cancellation at bounded streaming boundaries."""
