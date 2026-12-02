@@ -367,11 +367,14 @@ def test_completed_round_and_pending_request_admitted_after_online_trial_survive
 
 
 @pytest.mark.parametrize('budget', ['deadline', 'spool'])
-def test_early_copy_exhaustion_releases_unchanged_schema17_gate(isolated, monkeypatch, budget):
+@pytest.mark.parametrize('capture_method', ['sqlite-backup', 'filesystem-clone'])
+def test_early_copy_exhaustion_releases_unchanged_schema17_gate(isolated, monkeypatch, budget, capture_method):
     from test_installer_recovery_budget import held_copy
     from lattice.migration_permit import PreparationDeferred
     from lattice.snapshot_index import SnapshotResourceRefusal
-    store, target, prior, actions, client, seen = held_copy(isolated, monkeypatch, budget=budget)
+    store, target, prior, actions, client, seen = held_copy(
+        isolated, monkeypatch, budget=budget, capture_method=capture_method
+    )
     with install.maintenance_lock(), pytest.raises((PreparationDeferred, SnapshotResourceRefusal), match=budget):
         execute(target)
     assert seen and not install.maintenance_record_path().exists()

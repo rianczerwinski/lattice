@@ -12,6 +12,7 @@ import sqlite3
 
 import pytest
 
+from lattice import snapshot_capture
 from lattice.contracts import ProjectCreate
 from lattice.maintenance import MaintenanceDeferred, gate
 from lattice.migration_permit import PreparationDeferred, PreparationLimits, preparation_scope
@@ -24,17 +25,30 @@ from test_migration_permit import candidate
 from test_restricted_upgrade import predecessor, rows
 
 
-def held_copy(isolated, monkeypatch, *, budget='deadline'):
+def held_copy(isolated, monkeypatch, *, budget='deadline', capture_method='sqlite-backup'):
     store, target = isolated
     prior, actions = publication_seams(monkeypatch, target, loaded=True)
     client = Endpoint(store, target)
     monkeypatch.setattr(install, 'installer_maintenance_client', lambda: client)
     original_status = local.status
     observations = []
+    native_clone = snapshot_capture._try_clone_extent
+
+    def clone(source_fd, destination):
+        if capture_method == 'sqlite-backup':
+            return False
+        if not native_clone(source_fd, destination):
+            pytest.skip('test volume cannot clone')
+        return True
+
+    monkeypatch.setattr(snapshot_capture, '_try_clone_extent', clone)
 
     def status(i, home, phase, **extra):
         original_status(i, home, phase, **extra)
-        if phase == 'copying-local-database' and 'pages_complete' in extra and not observations:
+        copying_pages = phase == 'copying-local-database' and 'pages_complete' in extra
+        cloned_image = phase == 'checking-local-image-integrity' and extra.get('capture_method') == 'filesystem-clone'
+        at_copy_boundary = copying_pages if capture_method == 'sqlite-backup' else cloned_image
+        if at_copy_boundary and not observations:
             assert client.maintenance_status()['phase'] == 'frozen'
             with store._connect() as db, pytest.raises(MaintenanceDeferred):
                 gate(db, store=store)
