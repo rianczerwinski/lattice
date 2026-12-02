@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from .canonical import sha256_bytes
 
@@ -63,11 +63,32 @@ class WorkUtilityV1(StrictModel):
         return _validate_unique_printable(value, info.field_name.replace("_", " "))
 
 
+class WorkMaterialRepresentationSelection(StrictModel):
+    producer: str = Field(pattern=r"^[a-z][a-z0-9._-]{0,63}$")
+    kind: str = Field(min_length=1, max_length=128)
+
+
 class WorkMaterialSourceV1(StrictModel):
     source: Literal["octopus-materials"]
     scopes: list[str] = Field(min_length=1, max_length=128)
     producer: str | None = Field(default=None, min_length=1, max_length=64)
     kind: str | None = Field(default=None, min_length=1, max_length=128)
+
+    representation: WorkMaterialRepresentationSelection | None = None
+
+    @model_validator(mode="after")
+    def exclusive_source_selector(self):
+        if self.representation is not None and (self.producer is not None or self.kind is not None):
+            raise ValueError("choose a representation selector or a resource producer and kind")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        result = handler(self)
+        if self.representation is None:
+            # Historical descriptors remain valid request and coverage identities.
+            result.pop("representation", None)
+        return result
 
     @field_validator('scopes')
     @classmethod

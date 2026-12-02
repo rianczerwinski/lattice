@@ -1336,6 +1336,7 @@ class CumulativeWorkRegistry:
             "expired_lease_work_ids": expired,
             "supported_corpus_sources": ["octopus", "octopus-materials"],
             "material_source_qualification": "explicit declared scope; complete native text/vector coverage required per proposal",
+            "material_source_selectors": ["resource", "representation"],
             "material_partial_discovery": {"mode": material_corpus.LEXICAL_MODE, "trigger": material_corpus.VECTOR_GAP},
             "coverage_reuse_complete": True,
         }

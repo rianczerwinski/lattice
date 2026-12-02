@@ -44,11 +44,14 @@ class OctopusMaterialSearch:
 
     @staticmethod
     def request_for(query, top, source):
-        return {'query': {'query': {'op': 'bool', 'should': [
+        body = {'query': {'query': {'op': 'bool', 'should': [
             {'op': 'text', 'query': query},
             {'op': 'semantic', 'query': query, 'level': 'segment', 'top': WORK_CORPUS_SEMANTIC_TOP},
         ], 'minimum_should_match': 1}, 'limit': WORK_CORPUS_DELIVERY_LIMIT, 'after': 0,
             'producer': source.producer, 'kind': source.kind}, 'scopes': source.scopes}
+        if source.representation is not None:
+            body['query']['representation'] = source.representation.model_dump(mode='json')
+        return body
 
     def __call__(self, query, top, source):
         return self._execute(query, top, source, self.request_for(query, top, source), self.timeout)
@@ -166,16 +169,22 @@ def _candidate_pages(searches, *, max_results, verify_lexical=False):
                  and type(page.get('ceiling')) is int and page['ceiling'] >= 0
                  and all(leg.get('complete') is True for leg in legs)
                  and coverage_valid and len(text) == 1 and text[0].get('textCoverage') == coverage)
-        if lexical:
+        selected = descriptor.get('representation')
+        selection_matches = selected is None or (not legacy and evaluation.get('representation') == selected)
+        if lexical or selected is not None:
             try:
-                request = OctopusMaterialSearch.lexical_request_for(
-                    search['query'], max_results, WorkMaterialSourceV1.model_validate(descriptor))
+                request_for = (OctopusMaterialSearch.lexical_request_for if lexical
+                               else OctopusMaterialSearch.request_for)
+                request = request_for(search['query'], max_results, WorkMaterialSourceV1.model_validate(descriptor))
                 request_bytes = canonical_bytes(request)
                 bound = (canonical_bytes(search.get('request')) == request_bytes
                          and search.get('request_sha256') == sha256_bytes(request_bytes))
             except (ValueError, TypeError, KeyError):
                 bound = False
-            valid = valid and not legacy and len(legs) == 1 and bound
+            selection_matches = selection_matches and bound
+        valid = valid and selection_matches
+        if lexical:
+            valid = valid and not legacy and len(legs) == 1
         else:
             valid = (valid and len(semantic) == 1
                      and semantic[0].get('space_id') == SPACE and semantic[0].get('recipe') == RECIPE
@@ -197,14 +206,16 @@ def _candidate_pages(searches, *, max_results, verify_lexical=False):
                         or not isinstance(row.get('sha256'), str) or re.fullmatch(r'[0-9a-f]{64}', row['sha256']) is None
                         or row.get('scope') not in descriptor['scopes']
                         or descriptor.get('producer') is not None and row.get('producer') != descriptor['producer']
-                        or descriptor.get('kind') is not None and row.get('kind') != descriptor['kind']):
+                        or descriptor.get('kind') is not None and row.get('kind') != descriptor['kind']
+                        or selected is not None and (row.get('producer') != 'material-representations'
+                                                     or row.get('kind') != 'representation-output')):
                     valid = False
                     continue
                 if row['id'] in seen:
                     valid = False
                 seen.add(row['id'])
                 matching_rows.append(row)
-        if not lexical or valid:
+        if selection_matches and (not lexical or valid):
             for row in matching_rows:
                 ref = 'octopus:material:' + row['id']
                 item = by_ref.setdefault(ref, {'candidate_ref': ref, 'source': 'octopus-materials',

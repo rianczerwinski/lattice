@@ -60,10 +60,59 @@ def test_old_policy_serialization_is_unchanged_and_material_scopes_are_explicit(
         WorkCorpusPolicyV1(sources=[SOURCE, SOURCE])
 
 
+@pytest.mark.parametrize("fault", [None, "missing selector", "substituted selector", "changed request", "foreign wrapper"])
+def test_registered_representation_coverage_is_bound_to_the_named_family(lattice_env, fault):
+    selection = {"producer": "field-populator", "kind": "retained-field-verification-record"}
+    value = material_proposal("representation-" + str(fault)).model_dump(mode="json")
+    value["corpus"]["sources"] = [{"source": "octopus-materials", "scopes": ["private"],
+                                   "representation": selection}]
+    requested = WorkProposalV1.model_validate(value)
+    assert SOURCE.model_dump(mode="json") == {
+        "source": "octopus-materials", "scopes": ["canon"], "producer": None, "kind": None,
+    }
+    with pytest.raises(ValueError, match="choose a representation"):
+        WorkMaterialSourceV1.model_validate(value["corpus"]["sources"][0] | {"producer": "field-populator"})
+
+    def search(query, top, source):
+        observation = material_search(query, top, source)
+        wire = observation["request"]["query"]
+        assert wire["representation"] == selection and wire["producer"] is None
+        response = observation["response"]
+        response.update(contract="MaterialSearchPage/1", delivery_complete=True, matched=1, omitted=0,
+                        request_id="msearch_" + "c"*64)
+        response["evaluation"].update(scope="selected-registered-materials", representation=dict(selection))
+        response["legs"][1]["selection"] = "max-chunk-cosine-within-selected-library"
+        response["results"][0].update(scope="private", producer="material-representations", kind="representation-output")
+        if fault == "missing selector":
+            del response["evaluation"]["representation"]
+        elif fault == "substituted selector":
+            response["evaluation"]["representation"]["producer"] = "other-producer"
+        elif fault == "changed request":
+            wire["representation"]["kind"] = "other-kind"
+            observation["request_sha256"] = sha256_bytes(canonical_bytes(observation["request"]))
+        elif fault == "foreign wrapper":
+            response["results"][0]["producer"] = "field-populator"
+        return observation
+
+    registry = CumulativeWorkRegistry(lattice_env["store"], lambda *args: pytest.fail("material-only request"), search)
+    item = registry.propose(requested)
+    receipt = item["coverage_receipt"]
+    if fault is None:
+        assert receipt["complete"] is True
+        assert len(receipt["candidates"]) == 1
+        assert registry.reserve(item["work_id"], reserve_request(item))["state"] == "active"
+    else:
+        assert receipt["complete"] is False
+        assert receipt["candidates"] == []
+        with pytest.raises(LatticeConflict, match="coverage is incomplete"):
+            registry.reserve(item["work_id"], reserve_request(item))
+
+
 def test_new_operator_can_discover_loaded_source_support(lattice_env):
     status = CumulativeWorkRegistry(lattice_env['store']).status()
     assert status['supported_corpus_sources'] == ['octopus', 'octopus-materials']
     assert 'per proposal' in status['material_source_qualification']
+    assert status['material_source_selectors'] == ['resource', 'representation']
     assert status['material_partial_discovery'] == {'mode': 'lexical-only', 'trigger': 'VECTOR_INDEX_PENDING'}
 
 
