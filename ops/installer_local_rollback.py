@@ -20,10 +20,11 @@ import uuid
 
 
 CONTRACT = 'LatticeLocalUpgradeRollback/1.0'
+INTEGRITY_REPORT_SECONDS = 15
 
 
 @contextmanager
-def _bounded_reads(*connections):
+def _bounded_reads(*connections, observe_sql=None):
     """Use the enclosing preparation allowance, including Python iteration.
 
     This is the existing bounded SQLite reader policy. Progress callbacks
@@ -34,11 +35,18 @@ def _bounded_reads(*connections):
     deadline = preparation_deadline()
     def check():
         remaining_seconds(deadline)
+    def progress():
+        now = time.monotonic()
+        if now >= deadline:
+            return 1
+        if observe_sql is not None:
+            observe_sql(now)
+        return 0
     for db in connections:
         db.execute('PRAGMA cache_size=-2048')
         db.execute('PRAGMA temp_store=FILE')
         db.execute('PRAGMA mmap_size=0')
-        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        db.set_progress_handler(progress, 1000)
     try:
         check()
         yield check
@@ -244,10 +252,30 @@ def capture(i, home, target, *, writer_guarded=False):
     with _bounded_reads():
         cloned = writer_guarded and _clone_quiet_database(database, candidate)
     last_progress = None
+    integrity_started = integrity_reported = None
+    integrity_callbacks = 0
+
+    def report_integrity(now, phase, state):
+        status(i, home, phase, active_candidate=str(candidate),
+               capture_method='filesystem-clone' if cloned else 'sqlite-backup',
+               sqlite_integrity={'state': state, 'progress_callbacks': integrity_callbacks,
+                                 'elapsed_seconds': now - integrity_started,
+                                 'candidate_bytes': candidate.stat().st_size})
+
+    def observe_sql(now):
+        nonlocal integrity_callbacks, integrity_reported
+        if integrity_started is None:
+            return
+        integrity_callbacks += 1
+        if now - integrity_reported >= INTEGRITY_REPORT_SECONDS:
+            report_integrity(now, 'checking-local-image-integrity', 'running')
+            integrity_reported = now
+
     with ExitStack() as stack:
         source = None if cloned else stack.enter_context(closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)))
         destination = stack.enter_context(closing(sqlite3.connect(candidate)))
-        check = stack.enter_context(_bounded_reads(destination) if cloned else _bounded_reads(source, destination))
+        readers = (destination,) if cloned else (source, destination)
+        check = stack.enter_context(_bounded_reads(*readers, observe_sql=observe_sql))
         def progress(code, remaining, total):
             nonlocal last_progress
             check()
@@ -261,9 +289,11 @@ def capture(i, home, target, *, writer_guarded=False):
             source.backup(destination, pages=256, progress=progress)
         if destination.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
             raise OSError('local rollback image did not seal standalone')
-        status(i, home, 'checking-local-image-integrity', capture_method='filesystem-clone' if cloned else 'sqlite-backup')
+        integrity_started = integrity_reported = time.monotonic()
+        report_integrity(integrity_started, 'checking-local-image-integrity', 'running')
         if destination.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
             raise OSError('local rollback image integrity failure')
+        report_integrity(time.monotonic(), 'sealing-local-image', 'checked')
     candidate.chmod(0o600)
     with candidate.open('rb') as stream:
         i.sync_file(stream.fileno())

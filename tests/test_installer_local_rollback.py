@@ -54,6 +54,34 @@ def test_wal_image_includes_last_accepted_commit_and_reuses_sealed_copy(isolated
         assert (home/'lattice.sqlite3').stat().st_ino==inode
 
 
+def test_rollback_integrity_reports_real_sql_progress_before_sealing(isolated, tmp_path, monkeypatch):
+    store, target = isolated
+    home = tmp_path / 'image-progress'
+    monkeypatch.setattr(local, 'INTEGRITY_REPORT_SECONDS', 0)
+    records = []
+    publish_status = local.status
+
+    def observe(i, path, phase, **fields):
+        publish_status(i, path, phase, **fields)
+        if phase in ('checking-local-image-integrity', 'sealing-local-image'):
+            assert not (path / 'snapshot.json').exists()
+            records.append(json.loads((path / 'status.json').read_bytes()))
+
+    monkeypatch.setattr(local, 'status', observe)
+    with install.upgrade_quiescence():
+        local.capture(install, home, target)
+    running = [record['sqlite_integrity'] for record in records
+               if record['phase'] == 'checking-local-image-integrity']
+    assert len(running) > 1 and running[0]['progress_callbacks'] == 0
+    assert running[-1]['progress_callbacks'] > 0
+    assert all(entry['candidate_bytes'] > 0 and entry['state'] == 'running' for entry in running)
+    checked = records[-1]['sqlite_integrity']
+    assert checked['state'] == 'checked'
+    assert checked['progress_callbacks'] == running[-1]['progress_callbacks']
+    assert json.loads((home / 'snapshot.json').read_bytes())['image_sha256'] == install.exact_sha256(
+        home / 'lattice.sqlite3')
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='APFS clone capture')
 @pytest.mark.parametrize('transport', ['clone', 'unsupported', 'changed'])
 def test_quiet_capture_seals_or_refuses_before_publication(isolated, tmp_path, monkeypatch, transport):
