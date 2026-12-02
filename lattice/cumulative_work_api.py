@@ -24,6 +24,10 @@ def cumulative_work_router(store: LatticeStore) -> APIRouter:
     router = APIRouter(prefix="/api/v1/work", tags=["cumulative-work"])
     registry = CumulativeWorkRegistry(store)
 
+    @router.post("/preflight")
+    async def preflight(value: WorkProposalV1, limit: int = Query(default=100, ge=1, le=1000)):
+        return await asyncio.to_thread(registry.preflight, value, limit=limit)
+
     @router.post("/proposals")
     async def propose(value: WorkProposalV1):
         return await asyncio.to_thread(registry.propose, value)

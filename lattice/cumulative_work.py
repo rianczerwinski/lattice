@@ -420,7 +420,7 @@ class CumulativeWorkRegistry:
         )
         return round(score, 6), None
 
-    def _registry_candidates(self, conn, proposal: dict[str, Any], *, exclude_work_id: str) -> dict[str, Any]:
+    def _registry_candidates(self, conn, proposal: dict[str, Any], *, exclude_work_id: str | None) -> dict[str, Any]:
         candidates: list[dict[str, Any]] = []
         for stored in self._current_rows(conn):
             if stored["work_id"] == exclude_work_id:
@@ -566,6 +566,32 @@ class CumulativeWorkRegistry:
                     candidate["queries"].append(search["query"])
         candidates = sorted(by_ref.values(), key=lambda item: item["candidate_ref"])
         return candidates, issues, complete
+
+    def preflight(self, value: WorkProposalV1, *, limit: int = 100) -> dict[str, Any]:
+        """Rank saved work before collecting a corpus or recording an intent."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("cumulative-work preflight limit must be between 1 and 1000")
+        proposal = {
+            "title": value.title,
+            "objective": value.objective,
+            "intent": value.model_dump(mode="json"),
+            "intent_sha256": sha256_bytes(canonical_bytes(_logical_intent(value))),
+        }
+        with self.store._connect(set_journal_mode=False) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            # Include an already-recorded exact request so a replacement can
+            # open that work rather than creating another proposal.
+            registry = self._registry_candidates(conn, proposal, exclude_work_id=None)
+        items = registry["candidates"][:limit]
+        return {
+            "contract_version": "CumulativeWorkRegistryPreflight/1.0",
+            "items": items,
+            "matched": registry["matched"],
+            "returned": len(items),
+            "truncated": registry["matched"] > len(items),
+            "corpus_checked": False,
+            "reservation_authorized": False,
+        }
 
     def propose(self, value: WorkProposalV1) -> dict[str, Any]:
         proposal = value.model_dump(mode="json")
@@ -1339,5 +1365,6 @@ class CumulativeWorkRegistry:
             "material_source_selectors": ["resource", "representation"],
             "material_partial_discovery": {"mode": material_corpus.LEXICAL_MODE, "trigger": material_corpus.VECTOR_GAP},
             "coverage_reuse_complete": True,
+            "registry_preflight": True,
         }
 

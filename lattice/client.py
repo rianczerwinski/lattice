@@ -118,6 +118,13 @@ class LatticeClient:
         payload = request.model_dump(mode='json') if hasattr(request, 'model_dump') else request
         return self._request('POST', '/api/v1/inquiry-groups/' + urllib.parse.quote(group_id, safe='') + '/control', payload)
 
+    def work_preflight(self, request: Any, *, limit: int = 100) -> dict[str, Any]:
+        from .cumulative_work_contracts import WorkProposalV1
+
+        value = request if isinstance(request, WorkProposalV1) else WorkProposalV1.model_validate(request)
+        query = urllib.parse.urlencode({"limit": limit})
+        return self._request("POST", "/api/v1/work/preflight?" + query, value.model_dump(mode="json"))
+
     def work_propose(self, request: Any) -> dict[str, Any]:
         from .cumulative_work_contracts import (
             WorkProposalV1, WORK_CORPUS_QUERY_TIMEOUT_SECONDS, WORK_MATERIAL_COLLECTION_STEP_TIMEOUT_SECONDS, cumulative_work_id,

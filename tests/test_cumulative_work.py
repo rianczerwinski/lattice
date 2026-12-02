@@ -645,6 +645,108 @@ def test_authenticated_api_exposes_the_complete_lifecycle_surface(lattice_env, m
         assert reserved.json()["state"] == "active"
 
 
+def test_registry_preflight_returns_empty_without_creating_work_project(lattice_env):
+    def forbid_search(*_args, **_kwargs):
+        pytest.fail("preflight dispatched corpus search")
+
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, forbid_search, material_search=forbid_search)
+    assert registry.preflight(proposal("unrecorded")) == {
+        "contract_version": "CumulativeWorkRegistryPreflight/1.0",
+        "items": [],
+        "matched": 0,
+        "returned": 0,
+        "truncated": False,
+        "corpus_checked": False,
+        "reservation_authorized": False,
+    }
+    with store._connect() as connection:
+        assert connection.execute(
+            "SELECT 1 FROM projects WHERE project_id='project_cumulative_work'"
+        ).fetchone() is None
+
+
+def test_registry_preflight_uses_native_utility_without_search_or_writes(lattice_env, monkeypatch, tmp_path, capsys):
+    from argparse import ArgumentParser
+
+    from lattice.client import LatticeClient
+    from lattice.cumulative_work import OctopusCorpusSearch
+    from lattice.cumulative_work_cli import add_parser
+    from lattice.material_corpus import OctopusMaterialSearch
+
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, successful_search())
+    original = proposal("existing-prior-contract", title="Archived mechanism survey")
+    original.utility.stable_key = "mechanism-survey"
+    item = registry.propose(original)
+    active = registry.reserve(item["work_id"], reserve_request(item))
+    result = registry.finish(item["work_id"], WorkFinishV1(
+        expected_revision=active["revision"], lease_id=active["lease"]["lease_id"],
+        outcome="completed", result_kind="result", summary="Retained synthesis",
+        content="Audited mechanism and source references",
+    ))
+    registry.propose(proposal("unrelated-contender", subject="different requirement"))
+    next_request = original.model_copy(deep=True)
+    next_request.idempotency_key = "new-parent-different-query"
+    next_request.title = "Find corroborating earlier work"
+    next_request.search_queries = ["different terminology"]
+    next_request.owning_task_ref = "task:new-parent"
+    path = tmp_path / "draft.json"
+    path.write_text(next_request.model_dump_json())
+
+    def forbid_search(*_args, **_kwargs):
+        pytest.fail("preflight dispatched corpus search")
+
+    monkeypatch.setattr(OctopusCorpusSearch, "__call__", forbid_search)
+    monkeypatch.setattr(OctopusMaterialSearch, "__call__", forbid_search)
+    token = ensure_cli_token(lattice_env["config"].operator_token)
+    headers = {"Authorization": f"Bearer {token}", "Host": "127.0.0.1:9010"}
+    app = create_app(lattice_env["config"])
+    parser = ArgumentParser()
+    add_parser(parser.add_subparsers(dest="command", required=True))
+
+    def native_rows():
+        with store._connect() as connection:
+            return tuple(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                         for table in ("events", "artifacts", "context_blocks", "projects"))
+
+    with TestClient(app, base_url="http://127.0.0.1:9010", headers=headers) as http:
+        def local_request(_self, method, route, payload=None, **_kwargs):
+            response = http.request(method, route, json=payload)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        client = LatticeClient("http://127.0.0.1:9010", token, "127.0.0.1:9010")
+        def no_provision(*, provision_token):
+            assert provision_token is False
+            return client
+
+        monkeypatch.setattr(LatticeClient, "from_environment", no_provision)
+        monkeypatch.setattr(LatticeClient, "_request", local_request)
+        before = native_rows()
+        blobs = set(lattice_env["config"].blobs.rglob("*"))
+        assert http.get("/api/v1/work/status").json()["registry_preflight"] is True
+        args = parser.parse_args(["work", "preflight", "--request", str(path), "--limit", "1", "--json"])
+        assert args.handler(args) == 0
+        preview = json.loads(capsys.readouterr().out)
+        assert preview["matched"] == 2 and preview["returned"] == 1 and preview["truncated"] is True
+        assert preview["corpus_checked"] is False and preview["reservation_authorized"] is False
+        candidate, = preview["items"]
+        assert candidate["identity_match"] == "exact-intent"
+        assert candidate["work_id"] == result["work_id"]
+        assert candidate["result_block_id"] == result["result_block_id"]
+        assert client.work_preflight(original, limit=1)["items"][0] == candidate
+
+        shifted = next_request.model_copy(deep=True)
+        shifted.utility.acceptance_criteria.append("independently verify a later period")
+        changed = client.work_preflight(shifted, limit=1)
+        assert changed["items"][0]["identity_match"] == "stable-key"
+        assert changed["corpus_checked"] is False
+        assert changed["reservation_authorized"] is False
+        assert native_rows() == before
+        assert set(lattice_env["config"].blobs.rglob("*")) == blobs
+
+
 @pytest.mark.parametrize("winner_index", [0, 1])
 def test_identical_unreserved_contenders_elect_one_worker(lattice_env, winner_index):
     from concurrent.futures import ThreadPoolExecutor

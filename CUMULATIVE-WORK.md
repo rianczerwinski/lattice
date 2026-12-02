@@ -25,7 +25,9 @@ lattice work list --scope PROJECT_OR_WORKFRAME_REF
 lattice work list --query "plain-language utility"
 ```
 
-If the existing results leave work to do, author a proposal. Use the stable utility fields to describe what another operator could observe and reuse, not the implementation you currently expect to perform.
+If the existing results leave work to do, draft a proposal. Use the stable utility fields to describe what another operator could observe and reuse, independently of the implementation you currently expect to perform.
+
+When `lattice work status --json` advertises `registry_preflight`, pass the draft to `lattice work preflight --request proposal.json --json` before collecting corpus coverage. It ranks the current saved work by the same utility comparison used in proposals, including an already-recorded submission of the same request. Open promising completed results with `lattice work result WORK_ID` and inspect active or waiting work before creating another proposal. A preflight neither searches the corpus nor saves a proposal. An empty or truncated candidate list is only a registry observation. Fresh corpus coverage and reservation still use the ordinary proposal and review procedure when new work remains.
 
 `lattice work status --json` reports the corpus source types supported by the running backend. Source support does not establish complete coverage or activate mandatory admission for a new scope. Keep the installed-runtime and qualification boundary below; an older backend without material source support cannot accept the descriptor that follows.
 

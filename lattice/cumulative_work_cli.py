@@ -39,6 +39,8 @@ def _display(value, *, as_json: bool) -> None:
         print(json.dumps(value, ensure_ascii=False, indent=2))
         return
     if isinstance(value, dict) and "items" in value:
+        if value.get("contract_version") == "CumulativeWorkRegistryPreflight/1.0":
+            print("Saved work candidates. Corpus coverage and reservation are unchecked.")
         for item in value["items"]:
             owner = f" · {item['owner_ref']}" if item.get("owner_ref") else ""
             print(f"{item['work_id']}  [{item['state']}]  {item['title']}{owner}")
@@ -102,6 +104,11 @@ def command(args) -> int:
         result = read_result(LatticeClient.from_environment(provision_token=False), args.work_id)
         _display(result, as_json=args.json)
         return 0
+    if action == "preflight":
+        value = _read(args.request, WorkProposalV1)
+        client = LatticeClient.from_environment(provision_token=False)
+        _display(client.work_preflight(value, limit=args.limit), as_json=args.json)
+        return 0
     client = LatticeClient.from_environment()
     if action == "status":
         result = client.work_status()
@@ -144,6 +151,12 @@ def add_parser(subparsers) -> None:
     result.add_argument("work_id")
     result.add_argument("--json", action="store_true")
     result.set_defaults(handler=command)
+
+    preflight = actions.add_parser("preflight", help="find prior work without collecting corpus coverage")
+    preflight.add_argument("--request", required=True, help="CumulativeWorkProposal/1.0 JSON file")
+    preflight.add_argument("--limit", type=int, default=100)
+    preflight.add_argument("--json", action="store_true")
+    preflight.set_defaults(handler=command)
 
     propose = actions.add_parser("propose", help="persist intent and resolve it against prior work and Octopus")
     propose.add_argument("--request", required=True, help="CumulativeWorkProposal/1.0 JSON file")
