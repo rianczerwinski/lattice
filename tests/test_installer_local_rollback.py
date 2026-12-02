@@ -32,15 +32,17 @@ def isolated(predecessor,candidate,monkeypatch,tmp_path):
     return predecessor,candidate
 
 
-def test_wal_image_includes_last_accepted_commit_and_reuses_sealed_copy(isolated,tmp_path):
+def test_wal_image_includes_last_accepted_commit_and_reuses_sealed_copy(isolated,tmp_path,monkeypatch):
     store,target=isolated
     home=tmp_path/'image'
+    monkeypatch.setattr('lattice.snapshot_capture._try_clone_extent',
+                        lambda *_: pytest.fail('pending WAL cannot be omitted'))
     with store._connect() as keeper:
         keeper.execute('PRAGMA wal_autocheckpoint=0')
         store.create_project(ProjectCreate(title='accepted-before-boundary'))
         assert Path(str(store.config.database)+'-wal').stat().st_size>0
         with install.upgrade_quiescence():
-            local.capture(install,home,target)
+            local.capture(install,home,target,writer_guarded=True)
             local.compare(install,home,migrated=False)
         with closing(sqlite3.connect(home/'lattice.sqlite3')) as db:
             assert db.execute("SELECT title FROM projects WHERE title='accepted-before-boundary'").fetchone()
@@ -50,6 +52,57 @@ def test_wal_image_includes_last_accepted_commit_and_reuses_sealed_copy(isolated
         (home/'status.json').write_text(json.dumps(status))
         local.capture(install,home,target)
         assert (home/'lattice.sqlite3').stat().st_ino==inode
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='APFS clone capture')
+@pytest.mark.parametrize('transport', ['clone', 'unsupported', 'changed'])
+def test_quiet_capture_seals_or_refuses_before_publication(isolated, tmp_path, monkeypatch, transport):
+    from lattice import snapshot_capture
+
+    store, target = isolated
+    database = store.config.database
+    home = tmp_path/'quiet-image'
+    attempted = []
+    native_clone = snapshot_capture._try_clone_extent
+
+    def clone(fd, candidate):
+        attempted.append(os.fstat(fd).st_ino)
+        if transport == 'unsupported':
+            return False
+        if not native_clone(fd, candidate):
+            pytest.skip('test volume cannot clone')
+        if transport == 'changed':
+            before = database.stat()
+            os.utime(database, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+        return True
+
+    monkeypatch.setattr(snapshot_capture, '_try_clone_extent', clone)
+    with closing(sqlite3.connect(database, isolation_level=None)) as keeper:
+        assert keeper.execute('PRAGMA journal_mode=WAL').fetchone()==('wal',)
+        store.create_project(ProjectCreate(title='quiet-accepted-commit'))
+        assert keeper.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()==(0,0,0)
+        with install.upgrade_quiescence():
+            if transport == 'changed':
+                with pytest.raises(OSError, match='clone source changed during capture'):
+                    local.capture(install, home, target, writer_guarded=True)
+            else:
+                local.capture(install, home, target, writer_guarded=True)
+                local.compare(install, home, migrated=False)
+
+    assert attempted == [database.stat().st_ino]
+    if transport == 'changed':
+        assert not (home/'snapshot.json').exists()
+        assert not (home/'capture-ready.json').exists()
+        assert not (home/'lattice.sqlite3').exists()
+        return
+    status = json.loads((home/'status.json').read_bytes())
+    assert status['capture_method'] == ('filesystem-clone' if transport == 'clone' else 'sqlite-backup')
+    image = home/'lattice.sqlite3'
+    assert not image.samefile(database)
+    with closing(sqlite3.connect(image.as_uri()+'?mode=ro&immutable=1', uri=True)) as sealed:
+        assert sealed.execute('PRAGMA journal_mode').fetchone()==('delete',)
+        assert sealed.execute("SELECT title FROM projects WHERE title='quiet-accepted-commit'").fetchone()
+    assert not Path(str(image)+'-wal').exists()
 
 
 def execute(target):
@@ -414,10 +467,11 @@ def test_main_prepares_release_before_local_quiet_boundary(isolated, monkeypatch
     monkeypatch.setattr(install, 'install_runtime', build)
     monkeypatch.setattr(install, 'migrate_legacy_data', lambda *args: None)
     capture = local.capture
-    def observe(i, home, candidate):
+    def observe(i, home, candidate, *, writer_guarded=False):
         assert chronology == ['source', 'build'] and not actions
+        assert writer_guarded
         chronology.append('quiet-copy')
-        return capture(i, home, candidate)
+        return capture(i, home, candidate, writer_guarded=writer_guarded)
     monkeypatch.setattr(local, 'capture', observe)
     install.main()
     assert chronology == ['source', 'build', 'quiet-copy']
@@ -619,6 +673,8 @@ if mode=='restore-interrupt':
         die()
     snapshot_capture.copy_extent=interrupt
 if mode=='capture-mid-copy':
+    # Exercise a partial write by forcing the ordinary non-cloning fallback.
+    local._clone_quiet_database=lambda *_:False
     # Observe the real Backup API batch boundary. Status is sampled for
     # operators and may legitimately coalesce all intermediate updates.
     import sqlite3
@@ -744,7 +800,16 @@ def test_interrupted_capture_resumes_unfinished_unit_in_fresh_operator(isolated,
     result = copy_operator(store, target, 'resume', tmp_path)
     assert result.returncode == 0, result.stderr
     assert candidates[0].read_bytes() == retained
-    assert (home/'lattice.sqlite3').read_bytes() == expected.read_bytes()
+    image = home/'lattice.sqlite3'
+    actual = json.loads((home/'snapshot.json').read_bytes())
+    assert actual['image_sha256'] == install.exact_sha256(image)
+    if json.loads((home/'status.json').read_bytes())['capture_method'] == 'filesystem-clone':
+        # The SQLite Backup API can normalize the header. Compare the schema,
+        # sequence table and every row independently of that encoding.
+        with closing(sqlite3.connect(image)) as captured, closing(sqlite3.connect(expected)) as reference:
+            assert list(captured.iterdump()) == list(reference.iterdump())
+    else:
+        assert image.read_bytes() == expected.read_bytes()
     assert len((store.config.data_root/'dispatches.jsonl').read_text().splitlines()) == 1
     assert not install.maintenance_record_path().exists()
     if boundary != 'mid-copy':

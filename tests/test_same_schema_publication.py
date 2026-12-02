@@ -64,12 +64,13 @@ def test_ordinary_entry_preserves_latest_work_without_archive_during_hold(isolat
     before, declarations = rows(store), schema(store)
     saved = {}
     capture = local.capture
-    def observe(i, home, target):
+    def observe(i, home, target, *, writer_guarded=False):
+        assert writer_guarded
         assert client.maintenance_status()['phase'] == 'frozen'
         assert not actions
         saved['home'] = home
         saved['before'] = rows(store)  # Includes owned drain/freeze events.
-        return capture(i, home, target)
+        return capture(i, home, target, writer_guarded=writer_guarded)
     monkeypatch.setattr(local, 'capture', observe)
     execute(target)
     after = rows(store)

@@ -556,7 +556,7 @@ def upgrade_quiescence():
     """
     database = DEFAULT_DATA_ROOT / "lattice.sqlite3"
     if not database.exists():
-        yield
+        yield False
         return
     import_source_modules()
     from lattice.run_journal import DURABLE_RUNS_LOCK
@@ -579,7 +579,7 @@ def upgrade_quiescence():
                     print(f"Waiting for a service startup, snapshot or journal writer to release {lock}", flush=True)
                     report_at = time.monotonic() + QUIESCENCE_REPORT_SECONDS
                 time.sleep(QUIESCENCE_POLL_SECONDS)
-        yield
+        yield True
 
 
 class MaintenanceOwned(RuntimeError):
@@ -3597,12 +3597,12 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
         else:
             print('Old runtime has no enforced drain: callers must finish active work; final writer reservation fences database commits',flush=True)
         with snapshot_maintenance_exclusion() as lease:
-            with upgrade_quiescence():
+            with upgrade_quiescence() as writer_guarded:
                 local.status(i,home,'quiet-local-copy',completed=[],remaining=['copy','migration','startup'])
                 identity=CutoverIdentity(DEFAULT_DATA_ROOT/'lattice.sqlite3')
                 write_maintenance_record(phase='local-preparing',prior=prior,snapshot=home,target=target,
                     target_version=installed_runtime_version(target),extra=dict(local_rollback=str(home),migration_evidence=str(home)))
-                local.capture(i,home,target)
+                local.capture(i,home,target,writer_guarded=writer_guarded)
                 local.compare(i,home,migrated=False)
                 identity.assert_unchanged()
                 identity.qualified=True

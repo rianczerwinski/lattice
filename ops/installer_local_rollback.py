@@ -5,6 +5,7 @@ reservation authorize migration; persisted metadata never grants that authority.
 """
 from contextlib import closing
 from contextlib import contextmanager
+from contextlib import ExitStack
 from itertools import zip_longest
 import json
 import os
@@ -12,6 +13,8 @@ import resource
 import re
 from pathlib import Path
 import sqlite3
+import stat
+import sys
 import time
 import uuid
 
@@ -178,8 +181,41 @@ def _retain_unsealed(i, home, path, kind):
             i.sync_directory(home)
 
 
-def capture(i, home, target):
-    """Caller holds native quiescence's IMMEDIATE reservation and journal lock."""
+def _no_pending_journal(source):
+    if os.path.lexists(str(source) + '-journal'):
+        return False
+    try:
+        wal = Path(str(source) + '-wal').lstat()
+    except FileNotFoundError:
+        return True
+    return stat.S_ISREG(wal.st_mode) and wal.st_size == 0
+
+
+def _clone_quiet_database(source, candidate):
+    """Clone the opened database while the caller holds the SQLite writer fence."""
+    from lattice.snapshot_capture import _identity, _try_clone_extent
+
+    if sys.platform != 'darwin' or not _no_pending_journal(source):
+        return False
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb'):
+        before = os.fstat(fd)
+        identity = _identity(before)
+        if not stat.S_ISREG(before.st_mode) or identity != _identity(source.lstat()):
+            raise OSError('local rollback clone source changed before capture')
+        if not _try_clone_extent(fd, candidate):
+            return False
+        cloned = candidate.lstat()
+        if not stat.S_ISREG(cloned.st_mode) or os.path.samestat(before, cloned):
+            raise OSError('local rollback clone requires an independent file')
+        if (identity != _identity(os.fstat(fd)) or identity != _identity(source.lstat())
+                or not _no_pending_journal(source)):
+            raise OSError('local rollback clone source changed during capture')
+    return True
+
+
+def capture(i, home, target, *, writer_guarded=False):
+    """Allow a raw clone only within native quiescence's held writer fence."""
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     manifest = home/'snapshot.json'
     if manifest.exists():
@@ -204,8 +240,14 @@ def capture(i, home, target):
         _retain_unsealed(i, home, image, 'capture')
     candidate = _candidate(i, home, 'capture', 'lattice.sqlite3')
     status(i, home, 'copying-local-database', completed=[], remaining=['copy','migration','startup'])
+    database = i.DEFAULT_DATA_ROOT/'lattice.sqlite3'
+    with _bounded_reads():
+        cloned = writer_guarded and _clone_quiet_database(database, candidate)
     last_progress = None
-    with closing(sqlite3.connect((i.DEFAULT_DATA_ROOT/'lattice.sqlite3').as_uri()+'?mode=ro', uri=True)) as source, closing(sqlite3.connect(candidate)) as destination, _bounded_reads(source, destination) as check:
+    with ExitStack() as stack:
+        source = None if cloned else stack.enter_context(closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)))
+        destination = stack.enter_context(closing(sqlite3.connect(candidate)))
+        check = stack.enter_context(_bounded_reads(destination) if cloned else _bounded_reads(source, destination))
         def progress(code, remaining, total):
             nonlocal last_progress
             check()
@@ -215,10 +257,11 @@ def capture(i, home, target):
             if last_progress is None or remaining == 0 or now-last_progress >= 1:
                 status(i, home, 'copying-local-database', active_candidate=str(candidate), pages_complete=total-remaining, pages_total=total)
                 last_progress = now
-        source.backup(destination, pages=256, progress=progress)
+        if source is not None:
+            source.backup(destination, pages=256, progress=progress)
         if destination.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
             raise OSError('local rollback image did not seal standalone')
-        status(i, home, 'checking-local-image-integrity')
+        status(i, home, 'checking-local-image-integrity', capture_method='filesystem-clone' if cloned else 'sqlite-backup')
         if destination.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
             raise OSError('local rollback image integrity failure')
     candidate.chmod(0o600)
