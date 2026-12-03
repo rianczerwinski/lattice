@@ -2432,7 +2432,8 @@ def installer_maintenance_client():
     return LatticeClient(service.loopback_url, ensure_cli_token(config.operator_token), f"127.0.0.1:{service.port}")
 
 
-def recover_maintenance(*, preparation_limits=None, local_preparation_identity=None) -> bool:
+def recover_maintenance(*, preparation_limits=None, local_preparation_identity=None, published_target: Path | None = None) -> bool:
+    """Resolve retained maintenance and optionally require that exact candidate to be published."""
     from lattice.migration_permit import PreparationLimits, preparation_scope
     # Validating a retained entry hashes its installer files. That first read
     # needs a fresh allowance too, before its exact retained limits are known.
@@ -2447,22 +2448,22 @@ def recover_maintenance(*, preparation_limits=None, local_preparation_identity=N
     # Recovery owns a fresh allowance with the exact retained limits, rather
     # than inheriting the failed operation's exhausted deadline or spool charge.
     with preparation_scope(accepted, independent=True):
-        return _recover_maintenance(local_preparation_identity=local_preparation_identity)
+        return _recover_maintenance(local_preparation_identity=local_preparation_identity, published_target=published_target)
 
 
-def _recover_maintenance(*, local_preparation_identity=None) -> bool:
+def _recover_maintenance(*, local_preparation_identity=None, published_target: Path | None = None) -> bool:
     """Consume an interrupted maintenance record. Caller holds `maintenance_lock`.
 
-    Returns True when a record was found and resolved. A candidate that answers
-    exact health is retained. Otherwise `protected_rollback` applies the same
-    admission guard, writer exclusion, and restore as in-process failure.
+    An exact healthy candidate is retained. Otherwise `protected_rollback`
+    applies the same admission guard, writer exclusion, and restore as in-process
+    failure. With `published_target`, success requires keeping that candidate.
     """
     record = read_maintenance_record()
     if record is None:
         return False
     if record['phase'] == 'backup-selecting':
         from ops.installer_backup_selection import recover
-        return recover(sys.modules[__name__], record)
+        return recover(sys.modules[__name__], record) and published_target is None
     if record['phase'] == 'production-admitting':
         raise MaintenanceRecoveryRefused('production marker transition retained; resume admit_production_writers with its exact plan, qualification and reviewed validator; rollback is forbidden')
     phase = record["phase"]
@@ -2478,11 +2479,11 @@ def _recover_maintenance(*, local_preparation_identity=None) -> bool:
             raise MaintenanceRecoveryRefused('local preparation publication controls changed; retained image not consumed')
         if local_preparation_identity is not None:
             release_unchanged_local_preparation(record, local_preparation_identity)
-            return True
+            return published_target is None
         # No migration has been dispatched. Ordinary entry rebinds exact inputs
         # and compares current source to the retained image under quiescence.
         print('Local preparation retained for ordinary installer resume; no copy or migration repeated',flush=True)
-        return True
+        return published_target is None
     if phase == "admission":
         # No canonical migration or publication is authorized by this phase.
         # Never send it through the database-restoration branch below.
@@ -2491,7 +2492,7 @@ def _recover_maintenance(*, local_preparation_identity=None) -> bool:
         AdmissionHandover(installer_maintenance_client(), record).transition("release")
         clear_maintenance_record()
         print("Pre-cutover admission released; prior publication and database retained", flush=True)
-        return True
+        return published_target is None
     if phase == "launching":
         try:
             if record.get('admission') is not None:
@@ -2509,7 +2510,7 @@ def _recover_maintenance(*, local_preparation_identity=None) -> bool:
             verify_preserved_backup(prior)
             clear_maintenance_record()
             print("Interrupted publication released and healthy; keeping the candidate", flush=True)
-            return True
+            return published_target is None or target == published_target
     if phase in ("stopped", "restored") and prior.service_loaded and (prior.current_target is not None or prior.linux is not None) and prior_publication_matches(prior):
         # Loaded controls are not readiness. A held endpoint is the boundary
         # before local identity adoption and owned public release.
@@ -2524,14 +2525,14 @@ def _recover_maintenance(*, local_preparation_identity=None) -> bool:
             finish_prior_publication(prior)
             clear_maintenance_record()
             print("Prior publication released and healthy; nothing to restore", flush=True)
-            return True
+            return published_target is None
     if record.get('local_rollback') and phase == 'migrating' and not (Path(record['local_rollback'])/'authorized.json').exists():
         # No grant was sent. A late old-runtime commit must survive a refused
         # handshake; the child lock is still excluded before restarting jobs.
         snapshot = None
     protected_rollback(prior=prior, snapshot=snapshot if phase not in ("stopped", "restored") else None, target=target, started=phase == "launching", baseline_heads=record.get("post_migration_heads"), record=True, exclude_writers=phase not in ("stopped", "restored"))
     print("Interrupted maintenance recovered; prior publication restored", flush=True)
-    return True
+    return published_target is None
 
 
 def release_unchanged_local_preparation(record, identity):
@@ -3519,9 +3520,12 @@ def _perform_upgrade(target: Path, *, rollback_snapshot: Path | None, verify_can
         if read_maintenance_record() is not None:
             try:
                 with rollback_section():
-                    recover_maintenance()
+                    published = recover_maintenance(published_target=target)
             except BaseException as rollback_error:
                 raise BaseExceptionGroup('Lattice upgrade and recovery both failed',[upgrade_error,rollback_error])
+            if published and isinstance(upgrade_error, Exception):
+                print(f'Initial publication error: {type(upgrade_error).__name__}: {upgrade_error}', file=sys.stderr, flush=True)
+                return
         raise
     finally:
         inputs.close()
@@ -3623,15 +3627,21 @@ def _perform_restricted_upgrade(target, *, historical_snapshot, before_cutover, 
             publish_runtime(target,snapshot=home,prior=prior,record=True,migration_permit=permit,finish_preparation=finish_preparation,provider_execution_seconds=duration)
         local.status(i,home,'published',completed=['copy','migration','startup'],remaining=[])
     except BaseException as error:
-        local.status(i,home,'failed',error=type(error).__name__+': '+str(error))
+        initial_error = f'{type(error).__name__}: {error}'
+        local.status(i,home,'failed',error=initial_error)
         try:
             with rollback_section():
                 from lattice.migration_permit import PreparationDeferred
                 from lattice.snapshot_index import SnapshotResourceRefusal
                 recovery_identity = identity if isinstance(error, (PreparationDeferred, SnapshotResourceRefusal, TimeoutError)) else None
-                recover_maintenance(local_preparation_identity=recovery_identity)
+                published = recover_maintenance(local_preparation_identity=recovery_identity, published_target=target)
         except BaseException as recovery_error:
             raise BaseExceptionGroup('restricted upgrade and recovery failed',[error,recovery_error])
+        if published and isinstance(error, Exception):
+            local.status(i, home, 'published', completed=['copy', 'migration', 'startup'], remaining=[],
+                         error=None, publication_recovery={'initial_error': initial_error})
+            print(f'Initial publication error: {initial_error}', file=sys.stderr, flush=True)
+            return
         raise
     finally:
         if identity is not None:

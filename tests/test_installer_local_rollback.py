@@ -17,7 +17,7 @@ from ops import install
 from ops import installer_local_rollback as local
 from test_restricted_upgrade import predecessor, rows
 from test_migration_permit import candidate
-from test_installer_publication import publication_seams
+from test_installer_publication import Endpoint, publication_seams
 
 
 @pytest.fixture
@@ -155,6 +155,65 @@ def test_ordinary_entry_routes_restricted_without_full_backup_or_fresh_rehearsal
     home=next((store.config.data_root/'acceptance/local-upgrades').iterdir())
     assert json.loads((home/'status.json').read_bytes())['phase']=='published'
     assert LatticeStore(store.config).open_validation['mode']=='history-validated'
+
+
+def test_late_candidate_startup_completes_the_original_upgrade(isolated, monkeypatch, capsys):
+    from lattice.client import LatticeClientError
+
+    store, target = isolated
+    _prior, actions = publication_seams(monkeypatch, target)
+    client = Endpoint(store, target)
+    monkeypatch.setattr(install, 'installer_maintenance_client', lambda: client)
+    # The controlled interruption is after a successful migration outcome.
+    # Preserve the real image, manifest, lease, row comparison and admission
+    # release while keeping this test independent of allowed schema versions.
+    migrate = []
+    make_permit = local.Permit
+
+    def verified_migration(*args, **kwargs):
+        permit = make_permit(*args, **kwargs)
+
+        def verify_outcome():
+            permit.verify_lease()
+            permit.inputs.verify()
+            local.compare(install, permit.home, migrated=False)
+
+        permit.verify_outcome = verify_outcome
+        return permit
+
+    def migrate_once(selected, snapshot, *, migration_permit):
+        assert install.read_maintenance_record()['phase'] == 'migrating'
+        assert migration_permit.target == selected == target
+        assert snapshot == migration_permit.home
+        migrate.append(snapshot)
+
+    monkeypatch.setattr(local, 'Permit', verified_migration)
+    monkeypatch.setattr(install, 'migrate_database_for_publication', migrate_once)
+    wait = install.wait_publication_endpoint
+    observed = []
+
+    def delayed_endpoint(selected, version):
+        observed.append(selected)
+        if len(observed) == 1:
+            raise LatticeClientError('planted initial readiness timeout') from ConnectionRefusedError()
+        return wait(selected, version)
+
+    monkeypatch.setattr(install, 'wait_publication_endpoint', delayed_endpoint)
+    original = rows(store)['external_operations']
+    execute(target)
+
+    assert len(migrate) == 1
+    assert [step for step, _ in actions if step in {'start', 'links', 'restore'}] == ['links', 'start']
+    assert len(observed) >= 2 and set(observed) == {target}
+    assert [request['action'] for request in client.requests] == ['drain', 'freeze', 'release']
+    assert client.maintenance_status()['phase'] == 'serving'
+    assert rows(store)['external_operations'] == original
+    assert not install.maintenance_record_path().exists()
+    home, = (store.config.data_root/'acceptance/local-upgrades').iterdir()
+    outcome = json.loads((home/'status.json').read_bytes())
+    assert outcome['phase'] == 'published' and outcome['remaining'] == []
+    assert outcome['publication_recovery']['initial_error'] == 'LatticeClientError: planted initial readiness timeout'
+    assert 'planted initial readiness timeout' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('candidate_work',[False,True])

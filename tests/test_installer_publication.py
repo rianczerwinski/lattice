@@ -89,6 +89,40 @@ def test_public_entry_freezes_before_capture_releases_after_verified_canonical(s
     assert result['preserved']['projects'] == 1 and result['schema_version'] == 17
 
 
+def test_general_upgrade_accepts_recovered_ready_candidate(setup, monkeypatch, capsys):
+    from lattice.client import LatticeClientError
+
+    env, target = setup
+    store = env['store']
+    shutil.copytree(install.SOURCE_ROOT/'workflow_packs', target/'package/workflow_packs')
+    _prior, actions = publication_seams(monkeypatch, target)
+    client = Endpoint(store, target)
+    monkeypatch.setattr(install, 'installer_maintenance_client', lambda: client)
+    monkeypatch.setattr(install, 'backup_before_upgrade', lambda: snapshot(store.config.data_root))
+    wait = install.wait_publication_endpoint
+    checked = []
+
+    def delayed_endpoint(selected, version):
+        checked.append(selected)
+        if len(checked) == 1:
+            raise LatticeClientError('planted transport deadline') from ConnectionRefusedError()
+        return wait(selected, version)
+
+    def verify_candidate(selected, image):
+        assert selected == target and image.is_dir()
+        assert env['store'].get_project(env['project']['project_id'])['title'] == 'Test lattice'
+
+    monkeypatch.setattr(install, 'wait_publication_endpoint', delayed_endpoint)
+    run_upgrade(target, verify=verify_candidate)
+
+    assert [step for step, _ in actions if step in {'start', 'links', 'restore'}] == ['links', 'start']
+    assert set(checked) == {target} and len(checked) >= 2
+    assert client.maintenance_status()['phase'] == 'serving'
+    assert [x['action'] for x in client.requests] == ['drain', 'freeze', 'release']
+    assert not install.maintenance_record_path().exists()
+    assert 'planted transport deadline' in capsys.readouterr().err
+
+
 def test_pre_cutover_verification_failure_releases_without_stopping(setup, monkeypatch):
     env, target = setup
     _prior, actions = publication_seams(monkeypatch, target)

@@ -61,6 +61,37 @@ def test_invalid_native_binding_refuses_before_recovery_mutation(retained, monke
     assert install.maintenance_record_path().read_bytes() == raw
 
 
+@pytest.mark.parametrize('ready,requested,published', [
+    (True, '/runtime/candidate', True),
+    (True, '/runtime/other', False),
+    (False, '/runtime/candidate', False),
+    (False, None, True),
+])
+def test_recovery_result_distinguishes_named_publication_from_rollback(retained, monkeypatch, ready, requested, published):
+    _, prior = retained
+    candidate = Path('/runtime/candidate')
+    install.write_maintenance_record(phase='launching', prior=prior, snapshot=None,
+                                     target=candidate, target_version='0.3.1')
+    events = []
+
+    def health(runtime_id, version):
+        assert (runtime_id, version) == (candidate.name, '0.3.1')
+        events.append('checked')
+        if not ready:
+            raise RuntimeError('candidate did not start')
+
+    def rollback(**expected):
+        assert expected['target'] == candidate and expected['prior'] == prior
+        events.append('rolled back')
+        install.clear_maintenance_record()
+
+    monkeypatch.setattr(install, 'verify_live_service', health)
+    monkeypatch.setattr(install, 'protected_rollback', rollback)
+    assert install.recover_maintenance(published_target=Path(requested) if requested else None) is published
+    assert events == (['checked'] if ready else ['checked', 'rolled back'])
+    assert not install.maintenance_record_path().exists()
+
+
 def test_replacement_operator_uses_native_main_recover(retained, monkeypatch):
     _, prior = retained
     record = install.write_maintenance_record(phase='admission', prior=prior, snapshot=None,

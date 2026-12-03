@@ -68,7 +68,7 @@ def test_retained_limits_recover_exactly_and_refuse_change(tmp_path,monkeypatch)
     record={'preparation':PreparationLimits(files=900000).identity()}
     monkeypatch.setattr(install,'read_maintenance_record',lambda:record)
     observed=[]
-    monkeypatch.setattr(install,'_recover_maintenance',lambda *,local_preparation_identity=None:observed.append(current_preparation_limits()) or True)
+    monkeypatch.setattr(install,'_recover_maintenance',lambda *,local_preparation_identity=None,published_target=None:observed.append(current_preparation_limits()) or True)
     assert install.recover_maintenance()
     assert observed==[PreparationLimits(files=900000)]
     with pytest.raises(install.MaintenanceRecoveryRefused,match='differ'):

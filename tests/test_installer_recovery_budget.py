@@ -130,7 +130,7 @@ def test_recovery_initial_record_hash_does_not_inherit_expired_parent(tmp_path, 
         loaded.append(current_resources())
         return {'preparation': limits.identity()}
 
-    def recover(*, local_preparation_identity=None):
+    def recover(*, local_preparation_identity=None, published_target=None):
         recovered.append(current_resources())
         return True
 
