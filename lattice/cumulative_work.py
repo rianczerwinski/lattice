@@ -712,19 +712,12 @@ class CumulativeWorkRegistry:
                 continue
             saved = strict_json_loads(self.store.blobs.get(row['content_sha256']))
             observation = saved.get('observation', {})
-            epoch, fact = observation.get('collection_started_epoch'), observation.get('intent_block')
+            epoch = observation.get('collection_started_epoch')
             if type(epoch) is not int or not 0 <= int(time.time()) - epoch <= proposal.corpus.max_coverage_age_seconds:
                 continue
-            if not isinstance(fact, dict):
-                raise LatticeConflict('retained search is missing its request evidence')
-            original = conn.execute('''SELECT b.content_sha256 FROM context_blocks b JOIN block_status s ON s.block_id=b.block_id
-                WHERE b.block_id=? AND b.project_id=? AND b.semantic_type='cumulative-work-search-intent'
-                AND b.source_ref=? AND b.issuer_kind='cumulative-work-registry' AND b.issuer_ref='CumulativeWork/1.0'
-                AND s.status='active' ''', (fact['block_id'], PROJECT_ID, row['source_ref'] + '/intent')).fetchone()
-            if original is None:
+            fact = self._search_request_block(saved)
+            if not self._active_search_request(conn, fact, row['source_ref']):
                 continue
-            if original['content_sha256'] != fact['sha256']:
-                raise LatticeConflict('retained search request digest does not match its original evidence')
             captured = strict_json_loads(self.store.blobs.get(fact['sha256']))
             captured_revision = captured.pop('revision', None)
             if (type(captured_revision) is not int or not 1 <= captured_revision < intent['revision']
@@ -767,9 +760,11 @@ class CumulativeWorkRegistry:
                 saved = strict_json_loads(self.store.blobs.get(row['content_sha256']))
                 if not isinstance(saved, dict):
                     raise LatticeConflict('retained corpus observation is not an inspectable object')
+                active_request = ('observation' in saved
+                                  and self._active_search_request(conn, self._search_request_block(saved), key))
                 epoch = saved.get('observation', {}).get('collection_started_epoch')
                 now = int(time.time())
-                if type(epoch) is int and 0 <= now - epoch <= proposal.corpus.max_coverage_age_seconds:
+                if active_request and type(epoch) is int and 0 <= now - epoch <= proposal.corpus.max_coverage_age_seconds:
                     if lexical:
                         retained = material_corpus.lexical_complete(saved, max_results=top)
                     else:
@@ -861,7 +856,8 @@ class CumulativeWorkRegistry:
             if document["revision"] != expected_revision:
                 raise LatticeConflict("cumulative-work revision changed while corpus coverage was being gathered")
             response_blocks = [item[1] for item in observations]
-            self._require_active_coverage_evidence(conn, response_blocks)
+            request_blocks = [self._search_request_block(item[0]) for item in observations]
+            self._require_active_coverage_evidence(conn, [*response_blocks, *request_blocks])
             registry = self._registry_candidates(conn, document, exclude_work_id=work_id)
             registry_snapshot = {
                 "contract_version": "CumulativeWorkRegistrySnapshot/1.0",
@@ -908,6 +904,7 @@ class CumulativeWorkRegistry:
                 "registry_fingerprint": registry["fingerprint"],
                 "candidates": candidates,
                 "issues": [*registry["issues"], *corpus_issues, *admission_issues],
+                "search_request_blocks": request_blocks,
             }
             if reuse_completed:
                 prior_ids = {row['block_id'] for group in retained_rows.values() for row in group}
@@ -966,6 +963,56 @@ class CumulativeWorkRegistry:
         return value
 
     @staticmethod
+    def _search_request_block(observation):
+        try:
+            block = observation['observation']['intent_block']
+            return {"block_id": block['block_id'], "sha256": block['sha256']}
+        except (KeyError, TypeError) as error:
+            raise LatticeConflict("cumulative-work coverage evidence lacks its original search request; refresh coverage") from error
+
+    @staticmethod
+    def _active_search_request(conn, fact, source_ref):
+        original = conn.execute("""SELECT b.content_sha256
+            FROM context_blocks b JOIN block_status s ON s.block_id=b.block_id
+            WHERE b.block_id=? AND b.project_id=? AND b.semantic_type='cumulative-work-search-intent'
+              AND b.source_ref=? AND b.issuer_kind='cumulative-work-registry' AND b.issuer_ref='CumulativeWork/1.0'
+              AND s.status='active'
+            """, (fact['block_id'], PROJECT_ID, source_ref + '/intent')).fetchone()
+        if original is None:
+            return False
+        if original['content_sha256'] != fact['sha256']:
+            raise LatticeConflict('retained search request digest does not match its original evidence')
+        return True
+
+    def _reservation_evidence(self, document, coverage):
+        sources = coverage['generated_object']['sources']
+        if not 1 <= len(sources) <= 1 + 2 * MAX_WORK_CORPUS_SOURCES * MAX_WORK_QUERIES:
+            raise LatticeConflict("cumulative-work coverage evidence has an invalid observation count; refresh coverage")
+        request_blocks = coverage.get('search_request_blocks')
+        if request_blocks is None:
+            # Older receipts only name the replies. Their immutable bytes
+            # bind the original request, so resolve it before the writer fence.
+            request_blocks = []
+            try:
+                for source in sources[1:]:
+                    saved = strict_json_loads(self.store.blobs.get(source['sha256']))
+                    if not isinstance(saved, dict):
+                        raise ValueError('original corpus observation is not an object')
+                    # Releases before the request journal embedded the request
+                    # directly in the response block, covered by its own status.
+                    if 'observation' in saved:
+                        request_blocks.append(self._search_request_block(saved))
+            except (OSError, ValueError, KeyError) as error:
+                raise LatticeConflict("cumulative-work coverage evidence could not be opened; refresh coverage") from error
+        elif not isinstance(request_blocks, list) or len(request_blocks) != len(sources) - 1:
+            raise LatticeConflict("cumulative-work coverage evidence has an invalid request roster; refresh coverage")
+        return [
+            {"block_id": document["coverage"]["block_id"], "sha256": document["coverage"]["sha256"]},
+            *({"block_id": source["ref"].removeprefix("lattice:block/"), "sha256": source["sha256"]} for source in sources),
+            *request_blocks,
+        ]
+
+    @staticmethod
     def _require_active_coverage_evidence(conn, blocks):
         # The same writer transaction orders evidence status changes against
         # coverage publication or lease admission. It only seeks block metadata.
@@ -1016,31 +1063,37 @@ class CumulativeWorkRegistry:
         return lease
 
     def reserve(self, work_id: str, value: WorkReserveV1) -> dict[str, Any]:
+        with self.store._connect(set_journal_mode=False) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            preflight = self._current_in_transaction(conn, work_id)
+        prepared = preflight["document"]
+        if prepared["state"] != "proposed":
+            raise LatticeConflict("only proposed cumulative work can be resolved and reserved")
+        if prepared["revision"] != value.expected_revision:
+            raise LatticeConflict("cumulative-work revision changed before reservation")
+        coverage = self._read_coverage(prepared)
+        if prepared["coverage"]["sha256"] != value.expected_coverage_sha256:
+            raise LatticeConflict("reservation names stale cumulative-work coverage")
+        if coverage["contract_version"] != "CumulativeWorkCoverage/3.0":
+            raise LatticeConflict("legacy coverage lacks declared query evaluation assurance; refresh coverage before reservation")
+        if not coverage["complete"] or any(
+            _octopus_issue_blocks_evaluation(issue) for issue in coverage["issues"]
+        ):
+            raise LatticeConflict("prior-work coverage is incomplete; inspect issues, refine over-capacity queries or refresh after failed retrieval legs recover")
+        max_age = int(prepared["intent"]["corpus"]["max_coverage_age_seconds"])
+        deadline = int(coverage["collection_started_epoch"]) + max_age
+        if int(time.time()) > deadline:
+            raise LatticeConflict("prior-work coverage is stale; refresh it before reservation")
+        evidence = self._reservation_evidence(prepared, coverage)
+        self._check_material_text_coverage(prepared, coverage)
         with self.store.transaction() as conn:
             current = self._current_in_transaction(conn, work_id)
             document = current["document"]
-            if document["state"] != "proposed":
-                raise LatticeConflict("only proposed cumulative work can be resolved and reserved")
-            if document["revision"] != value.expected_revision:
+            if current["artifact_id"] != preflight["artifact_id"]:
                 raise LatticeConflict("cumulative-work revision changed before reservation")
-            coverage = self._read_coverage(document)
-            if document["coverage"]["sha256"] != value.expected_coverage_sha256:
-                raise LatticeConflict("reservation names stale cumulative-work coverage")
-            if coverage["contract_version"] != "CumulativeWorkCoverage/3.0":
-                raise LatticeConflict("legacy coverage lacks declared query evaluation assurance; refresh coverage before reservation")
-            if not coverage["complete"] or any(
-                _octopus_issue_blocks_evaluation(issue) for issue in coverage["issues"]
-            ):
-                raise LatticeConflict("prior-work coverage is incomplete; inspect issues, refine over-capacity queries or refresh after failed retrieval legs recover")
-            max_age = int(document["intent"]["corpus"]["max_coverage_age_seconds"])
-            if int(time.time()) - int(coverage["collection_started_epoch"]) > max_age:
+            if int(time.time()) > deadline:
                 raise LatticeConflict("prior-work coverage is stale; refresh it before reservation")
-            self._require_active_coverage_evidence(conn, [
-                {"block_id": document["coverage"]["block_id"], "sha256": document["coverage"]["sha256"]},
-                *({"block_id": source["ref"].removeprefix("lattice:block/"), "sha256": source["sha256"]}
-                  for source in coverage["generated_object"]["sources"]),
-            ])
-            self._check_material_text_coverage(document, coverage)
+            self._require_active_coverage_evidence(conn, evidence)
             registry = self._registry_candidates(conn, document, exclude_work_id=work_id)
             if registry["fingerprint"] != coverage["registry_fingerprint"] or not registry["complete"]:
                 raise LatticeConflict("the shared work registry changed after review; refresh coverage before reservation")
@@ -1391,6 +1444,7 @@ class CumulativeWorkRegistry:
             "material_partial_discovery": {"mode": material_corpus.LEXICAL_MODE, "trigger": material_corpus.VECTOR_GAP},
             "coverage_reuse_complete": True,
             "coverage_requires_active_evidence": True,
+            "coverage_requires_active_search_requests": True,
             "registry_preflight": True,
         }
 

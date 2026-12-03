@@ -154,7 +154,8 @@ def test_review_must_cover_every_corpus_candidate(lattice_env):
         registry.reserve(item["work_id"], request)
 
 
-def test_disputed_search_cannot_authorize_reservation(lattice_env):
+@pytest.mark.parametrize(("disputed_part", "legacy"), [("response", False), ("request", False), ("request", True)])
+def test_disputed_search_cannot_authorize_reservation(lattice_env, monkeypatch, disputed_part, legacy):
     from lattice.canonical import canonical_bytes, sha256_bytes
     from lattice.contracts import BlockStatus
 
@@ -170,12 +171,39 @@ def test_disputed_search_cannot_authorize_reservation(lattice_env):
     registry = CumulativeWorkRegistry(store, search)
     value = proposal("disputed-reservation-evidence")
     value.search_queries = ["retained result", "challenged result"]
-    item = registry.propose(value)
-    _, accepted, disputed = item["coverage_receipt"]["generated_object"]["sources"]
-    store.set_block_status(disputed["ref"].removeprefix("lattice:block/"), BlockStatus.disputed)
+    with monkeypatch.context() as fixture:
+        if legacy:
+            publish_block = registry._block
 
-    with pytest.raises(LatticeConflict, match="coverage evidence.*refresh"):
-        registry.reserve(item["work_id"], reserve_request(item))
+            def legacy_receipt(connection, **options):
+                if options["semantic_type"] == "cumulative-work-coverage":
+                    content = json.loads(options["content"])
+                    content.pop("search_request_blocks", None)
+                    options["content"] = canonical_bytes(content)
+                return publish_block(connection, **options)
+
+            fixture.setattr(registry, "_block", legacy_receipt)
+        item = registry.propose(value)
+    assert ("search_request_blocks" in item["coverage_receipt"]) is not legacy
+    _, accepted, disputed = item["coverage_receipt"]["generated_object"]["sources"]
+    block_id = disputed["ref"].removeprefix("lattice:block/")
+    if disputed_part == "request":
+        reply = json.loads(store.blobs.get(disputed["sha256"]))
+        block_id = reply["observation"]["intent_block"]["block_id"]
+    with monkeypatch.context() as timing:
+        if legacy:
+            transaction = store.transaction
+
+            def dispute_at_writer_boundary():
+                timing.setattr(store, "transaction", transaction)
+                store.set_block_status(block_id, BlockStatus.disputed)
+                return transaction()
+
+            timing.setattr(store, "transaction", dispute_at_writer_boundary)
+        else:
+            store.set_block_status(block_id, BlockStatus.disputed)
+        with pytest.raises(LatticeConflict, match="coverage evidence.*refresh"):
+            registry.reserve(item["work_id"], reserve_request(item))
     assert registry.get(item["work_id"])["revision"] == item["revision"]
     assert requests == value.search_queries
 
@@ -187,7 +215,8 @@ def test_disputed_search_cannot_authorize_reservation(lattice_env):
     assert registry.reserve(item["work_id"], reserve_request(successor))["state"] == "active"
 
 
-def test_dispute_while_collecting_cannot_publish_complete_coverage(lattice_env, monkeypatch):
+@pytest.mark.parametrize("disputed_part", ["response", "request"])
+def test_dispute_while_collecting_cannot_publish_complete_coverage(lattice_env, monkeypatch, disputed_part):
     from lattice.contracts import BlockStatus
 
     store = lattice_env["store"]
@@ -198,7 +227,8 @@ def test_dispute_while_collecting_cannot_publish_complete_coverage(lattice_env, 
 
     def dispute_at_delivery(*args, **kwargs):
         response = observe(*args, **kwargs)
-        store.set_block_status(response[1]["block_id"], BlockStatus.disputed)
+        block = response[1] if disputed_part == "response" else response[0]["observation"]["intent_block"]
+        store.set_block_status(block["block_id"], BlockStatus.disputed)
         return response
 
     monkeypatch.setattr(registry, "_observe_search", dispute_at_delivery)
@@ -207,6 +237,31 @@ def test_dispute_while_collecting_cannot_publish_complete_coverage(lattice_env, 
     current = registry.get(accepted["work_id"])
     assert current["revision"] == accepted["revision"]
     assert current["coverage"] == accepted["coverage"]
+    monkeypatch.setattr(registry, "_observe_search", observe)
+    successor = registry.refresh(accepted["work_id"], expected_revision=accepted["revision"])
+    assert successor["coverage_receipt"]["complete"] is True
+
+
+def test_legacy_coverage_with_embedded_request_remains_reservable(lattice_env, monkeypatch):
+    from lattice.canonical import canonical_bytes
+
+    registry = CumulativeWorkRegistry(lattice_env["store"], successful_search())
+    publish_block = registry._block
+
+    def embedded_request_receipt(connection, **options):
+        remove = {"cumulative-work-coverage": "search_request_blocks",
+                  "cumulative-work-corpus-search": "observation"}
+        name = remove.get(options["semantic_type"])
+        if name:
+            content = json.loads(options["content"])
+            content.pop(name)
+            options["content"] = canonical_bytes(content)
+        return publish_block(connection, **options)
+
+    monkeypatch.setattr(registry, "_block", embedded_request_receipt)
+    item = registry.propose(proposal("legacy-embedded-request"))
+    assert "search_request_blocks" not in item["coverage_receipt"]
+    assert registry.reserve(item["work_id"], reserve_request(item))["state"] == "active"
 
 
 def test_truncated_octopus_window_is_not_complete_coverage(lattice_env):
@@ -965,6 +1020,7 @@ def test_cli_coverage_repair_retains_only_matching_complete_observations(lattice
         status = http.get('/api/v1/work/status').json()
         assert status['coverage_reuse_complete'] is True
         assert status['coverage_requires_active_evidence'] is True
+        assert status['coverage_requires_active_search_requests'] is True
         created = client.work_propose(value)
         assert created['coverage_receipt']['complete'] is False
         assert dispatched == [(query, query) for query in value.search_queries]
