@@ -860,6 +860,8 @@ class CumulativeWorkRegistry:
             document = current["document"]
             if document["revision"] != expected_revision:
                 raise LatticeConflict("cumulative-work revision changed while corpus coverage was being gathered")
+            response_blocks = [item[1] for item in observations]
+            self._require_active_coverage_evidence(conn, response_blocks)
             registry = self._registry_candidates(conn, document, exclude_work_id=work_id)
             registry_snapshot = {
                 "contract_version": "CumulativeWorkRegistrySnapshot/1.0",
@@ -872,7 +874,6 @@ class CumulativeWorkRegistry:
                 content=canonical_bytes(registry_snapshot),
                 evidence_level="transactional-registry-snapshot",
             )
-            response_blocks = [item[1] for item in observations]
             required_complete = registry["complete"] and (corpus_complete or not proposal.corpus.required)
             candidates = [*registry["candidates"], *corpus_candidates]
             candidate_refs = [item["candidate_ref"] for item in candidates]
@@ -964,6 +965,21 @@ class CumulativeWorkRegistry:
             raise LatticeConflict("cumulative-work coverage receipt does not bind this work item")
         return value
 
+    @staticmethod
+    def _require_active_coverage_evidence(conn, blocks):
+        # The same writer transaction orders evidence status changes against
+        # coverage publication or lease admission. It only seeks block metadata.
+        matched = conn.execute("""SELECT count(*)
+            FROM json_each(?) AS refs
+            JOIN context_blocks b ON b.block_id=json_extract(refs.value,'$.block_id')
+            JOIN block_status s ON s.block_id=b.block_id
+            WHERE b.content_sha256=json_extract(refs.value,'$.sha256')
+              AND b.project_id=? AND b.issuer_kind='cumulative-work-registry'
+              AND b.issuer_ref='CumulativeWork/1.0' AND s.status='active'
+            """, (canonical_bytes(blocks).decode(), PROJECT_ID)).fetchone()[0]
+        if matched != len(blocks):
+            raise LatticeConflict("cumulative-work coverage evidence changed or is unavailable; refresh coverage before proceeding")
+
     def _check_material_text_coverage(self, document, coverage):
         intent = document['intent']
         sources = [source for source in intent['corpus']['sources'] if isinstance(source, dict)]
@@ -1019,6 +1035,11 @@ class CumulativeWorkRegistry:
             max_age = int(document["intent"]["corpus"]["max_coverage_age_seconds"])
             if int(time.time()) - int(coverage["collection_started_epoch"]) > max_age:
                 raise LatticeConflict("prior-work coverage is stale; refresh it before reservation")
+            self._require_active_coverage_evidence(conn, [
+                {"block_id": document["coverage"]["block_id"], "sha256": document["coverage"]["sha256"]},
+                *({"block_id": source["ref"].removeprefix("lattice:block/"), "sha256": source["sha256"]}
+                  for source in coverage["generated_object"]["sources"]),
+            ])
             self._check_material_text_coverage(document, coverage)
             registry = self._registry_candidates(conn, document, exclude_work_id=work_id)
             if registry["fingerprint"] != coverage["registry_fingerprint"] or not registry["complete"]:
@@ -1369,6 +1390,7 @@ class CumulativeWorkRegistry:
             "material_source_selectors": ["resource", "representation"],
             "material_partial_discovery": {"mode": material_corpus.LEXICAL_MODE, "trigger": material_corpus.VECTOR_GAP},
             "coverage_reuse_complete": True,
+            "coverage_requires_active_evidence": True,
             "registry_preflight": True,
         }
 

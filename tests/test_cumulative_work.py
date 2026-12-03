@@ -154,6 +154,61 @@ def test_review_must_cover_every_corpus_candidate(lattice_env):
         registry.reserve(item["work_id"], request)
 
 
+def test_disputed_search_cannot_authorize_reservation(lattice_env):
+    from lattice.canonical import canonical_bytes, sha256_bytes
+    from lattice.contracts import BlockStatus
+
+    requests = []
+
+    def search(query, top):
+        requests.append(query)
+        request = {"query": query, "proposal_max_results_per_query": top}
+        result = successful_search([{"id": query, "title": query}])(query, top)
+        return {**result, "request": request, "request_sha256": sha256_bytes(canonical_bytes(request))}
+
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, search)
+    value = proposal("disputed-reservation-evidence")
+    value.search_queries = ["retained result", "challenged result"]
+    item = registry.propose(value)
+    _, accepted, disputed = item["coverage_receipt"]["generated_object"]["sources"]
+    store.set_block_status(disputed["ref"].removeprefix("lattice:block/"), BlockStatus.disputed)
+
+    with pytest.raises(LatticeConflict, match="coverage evidence.*refresh"):
+        registry.reserve(item["work_id"], reserve_request(item))
+    assert registry.get(item["work_id"])["revision"] == item["revision"]
+    assert requests == value.search_queries
+
+    successor = registry.refresh(item["work_id"], expected_revision=item["revision"], reuse_completed=True)
+    assert successor["coverage_receipt"]["reused_observations"] == [
+        {"block_id": accepted["ref"].removeprefix("lattice:block/"), "sha256": accepted["sha256"]},
+    ]
+    assert requests == [*value.search_queries, "challenged result"]
+    assert registry.reserve(item["work_id"], reserve_request(successor))["state"] == "active"
+
+
+def test_dispute_while_collecting_cannot_publish_complete_coverage(lattice_env, monkeypatch):
+    from lattice.contracts import BlockStatus
+
+    store = lattice_env["store"]
+    registry = CumulativeWorkRegistry(store, successful_search())
+    value = proposal("dispute-at-coverage-publication")
+    accepted = registry.propose(value)
+    observe = registry._observe_search
+
+    def dispute_at_delivery(*args, **kwargs):
+        response = observe(*args, **kwargs)
+        store.set_block_status(response[1]["block_id"], BlockStatus.disputed)
+        return response
+
+    monkeypatch.setattr(registry, "_observe_search", dispute_at_delivery)
+    with pytest.raises(LatticeConflict, match="coverage evidence.*refresh"):
+        registry.refresh(accepted["work_id"], expected_revision=accepted["revision"])
+    current = registry.get(accepted["work_id"])
+    assert current["revision"] == accepted["revision"]
+    assert current["coverage"] == accepted["coverage"]
+
+
 def test_truncated_octopus_window_is_not_complete_coverage(lattice_env):
     def truncated(query: str, top: int):
         exchange = successful_search([{"id": "visible-prior"}])(query, top)
@@ -907,7 +962,9 @@ def test_cli_coverage_repair_retains_only_matching_complete_observations(lattice
         client = LatticeClient('http://127.0.0.1:9010', token, '127.0.0.1:9010')
         monkeypatch.setattr(LatticeClient, 'from_environment', lambda: client)
         monkeypatch.setattr(LatticeClient, '_request', local_request)
-        assert http.get('/api/v1/work/status').json()['coverage_reuse_complete'] is True
+        status = http.get('/api/v1/work/status').json()
+        assert status['coverage_reuse_complete'] is True
+        assert status['coverage_requires_active_evidence'] is True
         created = client.work_propose(value)
         assert created['coverage_receipt']['complete'] is False
         assert dispatched == [(query, query) for query in value.search_queries]
