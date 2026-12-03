@@ -582,7 +582,11 @@ class CumulativeWorkRegistry:
             # Include an already-recorded exact request so a replacement can
             # open that work rather than creating another proposal.
             registry = self._registry_candidates(conn, proposal, exclude_work_id=None)
-        items = registry["candidates"][:limit]
+        # Prioritize identity matches before truncating the operator's view.
+        # Keep the existing order within each group and the coverage fingerprint unchanged.
+        identity_priority = {"exact-intent": 0, "stable-key": 1}
+        ranked = sorted(registry["candidates"], key=lambda item: identity_priority.get(item["identity_match"], 2))
+        items = ranked[:limit]
         return {
             "contract_version": "CumulativeWorkRegistryPreflight/1.0",
             "items": items,

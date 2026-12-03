@@ -691,6 +691,12 @@ def test_registry_preflight_uses_native_utility_without_search_or_writes(lattice
     next_request.title = "Find corroborating earlier work"
     next_request.search_queries = ["different terminology"]
     next_request.owning_task_ref = "task:new-parent"
+    similar = next_request.model_copy(deep=True)
+    similar.idempotency_key = "same-score-contender"
+    similar.utility.stable_key = None
+    similar.utility.acceptance_criteria = ["unverified secondary summary"]
+    similar_work = registry.propose(similar)
+    assert similar_work["work_id"] < result["work_id"]
     path = tmp_path / "draft.json"
     path.write_text(next_request.model_dump_json())
 
@@ -729,7 +735,7 @@ def test_registry_preflight_uses_native_utility_without_search_or_writes(lattice
         args = parser.parse_args(["work", "preflight", "--request", str(path), "--limit", "1", "--json"])
         assert args.handler(args) == 0
         preview = json.loads(capsys.readouterr().out)
-        assert preview["matched"] == 2 and preview["returned"] == 1 and preview["truncated"] is True
+        assert preview["matched"] == 3 and preview["returned"] == 1 and preview["truncated"] is True
         assert preview["corpus_checked"] is False and preview["reservation_authorized"] is False
         candidate, = preview["items"]
         assert candidate["identity_match"] == "exact-intent"
@@ -741,6 +747,11 @@ def test_registry_preflight_uses_native_utility_without_search_or_writes(lattice
         shifted.utility.acceptance_criteria.append("independently verify a later period")
         changed = client.work_preflight(shifted, limit=1)
         assert changed["items"][0]["identity_match"] == "stable-key"
+        all_changed = client.work_preflight(shifted)["items"]
+        assert all_changed[0]["work_id"] == result["work_id"]
+        assert all_changed[1]["work_id"] == similar_work["work_id"]
+        assert all_changed[1]["identity_match"] is None
+        assert all_changed[1]["score"] == 1.0
         assert changed["corpus_checked"] is False
         assert changed["reservation_authorized"] is False
         assert native_rows() == before

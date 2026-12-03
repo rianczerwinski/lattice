@@ -29,6 +29,8 @@ If the existing results leave work to do, draft a proposal. Use the stable utili
 
 When `lattice work status --json` advertises `registry_preflight`, pass the draft to `lattice work preflight --request proposal.json --json` before collecting corpus coverage. It ranks the current saved work by the same utility comparison used in proposals, including an already-recorded submission of the same request. Open promising completed results with `lattice work result WORK_ID` and inspect active or waiting work before creating another proposal. A preflight neither searches the corpus nor saves a proposal. An empty or truncated candidate list is only a registry observation. Fresh corpus coverage and reservation still use the ordinary proposal and review procedure when new work remains.
 
+Check `identity_match` and `selection_reason` before interpreting the numerical score. A similarity score can reach 1.0 even when an acceptance criterion differs. Preflight prioritizes an exact intent, then the declared stable key, then similarity. Open the earlier result and compare its evidence with any new criterion before deciding whether work remains.
+
 `lattice work status --json` reports the corpus source types supported by the running backend. Source support does not establish complete coverage or activate mandatory admission for a new scope. Keep the installed-runtime and qualification boundary below; an older backend without material source support cannot accept the descriptor that follows.
 
 When the registry already contains a completed result for the purpose, read it before proposing or refreshing work. See [Open a retained result](#open-a-retained-result) for the installed path from a work item to the source evidence.
