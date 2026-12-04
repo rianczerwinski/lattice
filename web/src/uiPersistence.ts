@@ -1,3 +1,5 @@
+import { conversationRoutes, type ConversationRoute } from './contextActions';
+
 export const UI_STATE_STORAGE_KEY = 'lattice.ui-state.v1';
 
 export type PersistedExecutionProfile = 'compiled-fresh' | 'workspace-agent';
@@ -8,9 +10,10 @@ export type ProjectUiState = {
   selectedRunId: string;
   selectedInvocationId: string;
   selectedParentIds: string[];
+  assistantParentIds?: string[];
   explicitSelections: Array<Record<string, unknown>>;
   currentEpisodeId: string;
-  routeMode: 'anthropic' | 'openai' | 'both';
+  routeMode: ConversationRoute;
   executionProfile: PersistedExecutionProfile;
   workspacePath: string;
   workspaceAuthority: 'read-only' | 'workspace-write';
@@ -53,7 +56,7 @@ function stringList(value: unknown): string[] {
 
 function normalizeProjectState(value: unknown): ProjectUiState | null {
   if (!isRecord(value)) return null;
-  const routeMode = ['anthropic', 'openai', 'both'].includes(String(value.routeMode)) ? value.routeMode as ProjectUiState['routeMode'] : 'anthropic';
+  const routeMode = conversationRoutes.some((route) => route === value.routeMode) ? value.routeMode as ProjectUiState['routeMode'] : 'anthropic';
   const executionProfile = value.executionProfile === 'workspace-agent' ? 'workspace-agent' : 'compiled-fresh';
   const workspaceAuthority = value.workspaceAuthority === 'workspace-write' ? 'workspace-write' : 'read-only';
   const effort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(value.effort)) ? value.effort as ProjectUiState['effort'] : 'high';
@@ -67,6 +70,7 @@ function normalizeProjectState(value: unknown): ProjectUiState | null {
     selectedRunId: exactString(value.selectedRunId),
     selectedInvocationId: exactString(value.selectedInvocationId),
     selectedParentIds: stringList(value.selectedParentIds),
+    ...(Array.isArray(value.assistantParentIds) ? { assistantParentIds: stringList(value.assistantParentIds) } : {}),
     explicitSelections: selections,
     currentEpisodeId: exactString(value.currentEpisodeId),
     routeMode,

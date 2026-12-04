@@ -1429,8 +1429,12 @@ def invoke_subscription(
     native_approval_callback: NativeApprovalCallback | None = None,
     output_mode: str | None = None,
     inquiry_tools: codex.InquiryTools | None = None,
+    assistant_history: list[tuple[str, str]] | None = None,
 ) -> tuple[dict[str, Any], Path]:
-    total_input_bytes = len(prompt.encode("utf-8")) + (len(system_prompt.encode("utf-8")) if system_prompt is not None else 0)
+    history_bytes = sum(len(text.encode("utf-8")) for turn in assistant_history or () for text in turn)
+    total_input_bytes = history_bytes + len(prompt.encode("utf-8")) + (len(system_prompt.encode("utf-8")) if system_prompt is not None else 0)
+    if assistant_history and (adapter.provider_code != "anthropic" or execution_profile != "compiled-fresh"):
+        raise SubscriptionRouteUnavailable("native assistant history requires Claude compiled-fresh execution")
     if total_input_bytes > MAX_MODEL_INPUT_BYTES:
         raise ValueError(f"model input exceeds {MAX_MODEL_INPUT_BYTES} bytes")
     if system_prompt is not None and adapter.provider_code != "anthropic":
@@ -1559,12 +1563,18 @@ def invoke_subscription(
                 effective_policy=effective_policy,
                 inquiry_tools=inquiry_tools,
             )
+        transcript_sha256 = None
+        cli_version = _cli_version(binary)
+        if assistant_history:
+            transcript = claude.write_handoff_transcript(isolated, assistant_history, model=adapter.model_code, version=cli_version.split()[0])
+            command.extend(["--resume", str(transcript), "--fork-session"])
+            transcript_sha256 = hashlib.sha256(transcript.read_bytes()).hexdigest()
         if provider_prompt is not None and len(provider_prompt.encode("utf-8")) > MAX_MODEL_INPUT_BYTES:
             raise ValueError(f"compiled provider input exceeds {MAX_MODEL_INPUT_BYTES} bytes")
         streaming_input = None
         if adapter.provider_code == "anthropic" and not interactive:
             assert input_text is not None
-            if len(input_text.encode("utf-8")) + (len(system_prompt.encode("utf-8")) if system_prompt else 0) > MAX_MODEL_INPUT_BYTES:
+            if history_bytes + len(input_text.encode("utf-8")) + (len(system_prompt.encode("utf-8")) if system_prompt else 0) > MAX_MODEL_INPUT_BYTES:
                 raise ValueError(f"compiled provider input exceeds {MAX_MODEL_INPUT_BYTES} bytes")
             # Retain both the original text and exact provider-facing wire bytes.
             provider_prompt = input_text
@@ -1594,7 +1604,8 @@ def invoke_subscription(
                 **({'inquiry_scope': inquiry_tools.public_scope()} if inquiry_tools is not None else {}),
                 "binary": binary,
                 "binary_sha256": _binary_sha256(binary),
-                "cli_version": _cli_version(binary),
+                "cli_version": cli_version,
+                **({"assistant_history_sha256": transcript_sha256} if transcript_sha256 else {}),
                 "isolation": {
                     "working_directory": "explicit-workspace" if effective_policy["workspace"] else "fresh-temporary",
                     "working_directory_path": effective_policy["workspace"] or str(isolated),

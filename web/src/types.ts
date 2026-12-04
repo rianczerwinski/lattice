@@ -57,6 +57,7 @@ export type Manifest = {
   capabilities: Record<string, unknown>;
   provider_boundary: {
     proof_limits: string[];
+    assistant_history?: { format: string; turns: Array<{ invocation_id: string; author_model: string; reply_sha256: string }> };
     opaque_contexts?: Array<{
       kind: string;
       disposition: 'provider_opaque';

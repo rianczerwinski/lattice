@@ -4,6 +4,37 @@ from __future__ import annotations
 
 import json
 import queue
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+
+def write_handoff_transcript(
+    root: Path, turns: list[tuple[str, str]], *, model: str, version: str,
+) -> Path:
+    """Create a disposable text-only transcript for the official resume path."""
+    session = str(uuid4())
+    transcript = root / f"{session}.jsonl"
+    parent = None
+    shared = {
+        "sessionId": session, "cwd": str(root), "version": version,
+        "entrypoint": "cli", "userType": "external", "isSidechain": False,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+    }
+    with transcript.open("x", encoding="utf-8") as file:
+        for prompt, reply in turns:
+            for role, text in (("user", prompt), ("assistant", reply)):
+                identity = str(uuid4())
+                message = {"role": role, "content": [{"type": "text", "text": text}]}
+                if role == "assistant":
+                    message.update(type="message", id=f"msg_handoff_{uuid4().hex}", model=model,
+                                   stop_reason="end_turn", stop_sequence=None,
+                                   usage={"input_tokens": 0, "output_tokens": 0})
+                file.write(json.dumps({
+                    **shared, "uuid": identity, "parentUuid": parent, "type": role, "message": message,
+                }, ensure_ascii=False) + "\n")
+                parent = identity
+    return transcript
 
 
 def is_synthetic_error(message: dict) -> bool:

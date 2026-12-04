@@ -222,7 +222,17 @@ def verify_preview_rendering(preflight: dict[str, Any], compiled: bytes, content
     prefix = INDEPENDENT_CONTEXT_PROTOCOL_V10 if format_name.endswith("-v10") else b""
     sole_request = sum(item["plane"] == "current_prompt" for item in preflight["segments"]) == 1
     operator = _operator_instruction_bytes(preflight["provider_boundary"], format_name)
-    reconstructed = prefix + operator + b"".join(_independent_segment_bytes(item, contents[item["block_id"]], format_name, sole_request=sole_request) for item in preflight["segments"])
+    turns = preflight["provider_boundary"].get("assistant_history", {}).get("turns", [])
+    native_replies = {turn["reply_block_id"] for turn in turns}
+    for turn in turns:
+        for kind in ("prompt", "reply"):
+            raw = contents.get(turn[f"{kind}_block_id"])
+            if raw is None or sha256_bytes(raw) != turn[f"{kind}_sha256"]:
+                raise ManifestVerificationError("native history does not match the preview's selected bytes")
+    reconstructed = prefix + operator + b"".join(
+        _independent_segment_bytes(item, contents[item["block_id"]], format_name, sole_request=sole_request)
+        for item in preflight["segments"] if item["block_id"] not in native_replies
+    )
     if compiled != reconstructed or sha256_bytes(compiled) != preflight["compilation"]["compiled_prompt_sha256"]:
         raise ManifestVerificationError("shared context assembly rendering does not reconstruct independently")
 
@@ -329,6 +339,8 @@ def verify_and_reconstruct(
                 raise ManifestVerificationError("operator instructions cannot enter this execution format")
             expected_boundary_keys.add("operator_instructions")
             operator = _operator_instruction_bytes(boundary, compilation_format)
+        if isinstance(boundary, dict) and "assistant_history" in boundary:
+            expected_boundary_keys.add("assistant_history")
         if not isinstance(boundary, dict) or set(boundary) != expected_boundary_keys:
             raise ManifestVerificationError("provider boundary is incomplete or carries undeclared fields")
         system_instructions = boundary["system_instructions"]
@@ -431,6 +443,37 @@ def verify_and_reconstruct(
         if invocation["project_id"] != manifest["project_id"] or invocation["manifest_sha256"] != parent["manifest_sha256"]:
             raise ManifestVerificationError(f"manifest ancestry does not resolve exactly: {parent['invocation_id']}")
         ancestry_invocations[parent["invocation_id"]] = invocation
+    native_replies = {item["block_id"] for item in draft.get("selections", []) if item.get("presentation") == "assistant"}
+    native_history = manifest.get("provider_boundary", {}).get("assistant_history")
+    if native_replies or native_history is not None:
+        if (
+            not native_replies or historical_import
+            or compilation_format != "lattice-context-documents-v11"
+            or (route["provider"], route["harness"], route.get("execution_profile")) != ("anthropic", "claude", "compiled-fresh")
+        ):
+            raise ManifestVerificationError("native assistant history is incompatible with the sealed route")
+        selected = {item["block_id"] for item in manifest["segments"]}
+        expected_turns = []
+        for parent_id, parent in ancestry_invocations.items():
+            reply_id = parent.get("output_block_id")
+            if reply_id not in native_replies:
+                continue
+            prompts = [item for item in parent["manifest"]["segments"] if item["plane"] == "current_prompt"]
+            if len(prompts) != 1 or {reply_id, prompts[0]["block_id"]} - selected:
+                raise ManifestVerificationError("the selected reply or its original question is missing")
+            expected_turns.append({
+                "invocation_id": parent_id,
+                "author_provider": parent["route"]["provider"],
+                "author_model": parent["route"]["model"],
+                "prompt_block_id": prompts[0]["block_id"],
+                "prompt_sha256": prompts[0]["sha256"],
+                "reply_block_id": reply_id,
+                "reply_sha256": get_block(reply_id, include_content=False)["content_sha256"],
+            })
+        if {turn["reply_block_id"] for turn in expected_turns} != native_replies or native_history != {
+            "format": "claude-transcript-v1", "turns": expected_turns,
+        }:
+            raise ManifestVerificationError("native assistant history does not match the sealed choice and original authorship")
     output: list[bytes] = [operator] if operator else []
     expected_contract = {f"{slug}-segment-stream-v1": (f"{title}ContextManifest/1.0", 1), f"{slug}-context-jsonl-v2": (f"{title}ContextManifest/2.0", 2), f"{slug}-context-jsonl-v3": (f"{title}ContextManifest/3.0", 3), f"{slug}-context-jsonl-v4": (f"{title}ContextManifest/4.0", 4), f"{slug}-context-jsonl-v5": (f"{title}ContextManifest/5.0", 5), f"{slug}-context-jsonl-v6": (f"{title}ContextManifest/6.0", 6), f"{slug}-context-jsonl-v7": (f"{title}ContextManifest/7.0", 7), f"{slug}-context-jsonl-v8": (f"{title}ContextManifest/8.0", 8), f"{slug}-context-jsonl-v9": (f"{title}ContextManifest/9.0", 9), f"{slug}-context-jsonl-v10": (f"{title}ContextManifest/10.0", 10), "lattice-context-documents-v11": ("LatticeContextManifest/11.0", 11)}.get(compilation_format)
     if expected_contract is None or manifest.get("contract_version") != expected_contract[0] or schema_version != expected_contract[1]:
@@ -467,7 +510,8 @@ def verify_and_reconstruct(
                 raise ManifestVerificationError(f"provider-facing parent ancestry does not resolve exactly: {segment['block_id']}")
             legacy_label = f"parent:{producer_id}"
             attributed_label = f"parent:{parent['route']['harness']}:{producer_id}"
-            if segment["label"] not in {legacy_label, attributed_label}:
+            model_label = f"{attributed_label} (model: {parent['route']['model']})"
+            if segment["label"] not in {legacy_label, attributed_label, model_label}:
                 raise ManifestVerificationError(f"provider-facing parent harness attribution is false: {segment['block_id']}")
         try:
             historical_status = block["status"] if segment["block_id"] in block_overrides and segment["status_revision"] == block["status_revision"] else store.get_block_status_revision(segment["block_id"], segment["status_revision"])
@@ -541,7 +585,8 @@ def verify_and_reconstruct(
         if segment in manifest["segments"]:
             if segment["disposition"] not in {"selected", "summarized"}:
                 raise ManifestVerificationError("non-selected context was included in the provider prompt")
-            output.append(_independent_segment_bytes(segment, content, compilation_format, sole_request=sum(item["plane"] == "current_prompt" for item in manifest["segments"]) == 1))
+            if segment["block_id"] not in native_replies:
+                output.append(_independent_segment_bytes(segment, content, compilation_format, sole_request=sum(item["plane"] == "current_prompt" for item in manifest["segments"]) == 1))
         elif segment["disposition"] in {"selected", "summarized"}:
             raise ManifestVerificationError("selected context was mislabeled as omitted")
     if set(generated_sources) != expected_source_refs:

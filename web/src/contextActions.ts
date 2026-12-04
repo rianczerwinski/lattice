@@ -1,4 +1,5 @@
-export type ConversationRoute = 'anthropic' | 'openai' | 'both';
+export const conversationRoutes = ['anthropic', 'openai', 'both', 'google', 'xai', 'meta', 'moonshot'] as const;
+export type ConversationRoute = typeof conversationRoutes[number];
 export type ContextAction = 'side-quest' | 'ask-claude' | 'ask-codex' | 'ask-both' | 'bring-here' | 'compare';
 
 export type ContextActionIntent = {

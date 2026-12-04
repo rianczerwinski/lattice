@@ -42,6 +42,80 @@ def _preview_request(lattice_env, *, parents: list[str] | None = None, prompt: s
     )
 
 
+@pytest.mark.regression
+def test_native_assistant_handoff_preserves_the_parent_and_seals_its_role(lattice_env) -> None:
+    service, store = lattice_env["lattice"], lattice_env["store"]
+    parent = completed_invocation(lattice_env, "Seed question", "FOREIGN-ASSISTANT-REPLY")
+    reply_id = parent["output_block_id"]
+    choice = ContextSelection(block_id=reply_id, plane="ancestry", label="Previous answer", presentation="assistant")
+    assembly = ContextAssemblyV1(
+        project_id=parent["project_id"], prompt="Follow-up question",
+        parent_invocation_ids=[parent["invocation_id"]], selections=[choice],
+    )
+    route = ProviderRoute(provider="anthropic", harness="claude", model="claude-haiku-5-5")
+    request = InvocationBatchPreviewV1(batch_id=opaque_id("batch"), specifications=[
+        InvocationSpecV1(spec_id="native", assembly=assembly, route=route),
+        InvocationSpecV1(spec_id="attributed", assembly=assembly.model_copy(update={"selections": []}), route=route),
+    ])
+    preview = service.preview_invocation_batch(request)
+    native, attributed = preview["members"]
+    assert "FOREIGN-ASSISTANT-REPLY" not in native["compiled_prompt_preview"]
+    assert "FOREIGN-ASSISTANT-REPLY" in attributed["compiled_prompt_preview"]
+    assert "gpt-5.6-sol" in attributed["compiled_prompt_preview"]
+    history = native["preflight"]["provider_boundary"]["assistant_history"]
+    assert [(turn["reply_block_id"], turn["author_model"]) for turn in history["turns"]] == [(reply_id, "gpt-5.6-sol")]
+    assert "assistant_history" not in attributed["preflight"]["provider_boundary"]
+
+    batch = service.create_invocation_batch(InvocationBatchCreateV1(
+        **request.model_dump(mode="json"), idempotency_key="handoff-test-1",
+        expected_preview_sha256=preview["preview_sha256"],
+        confirmed_reason_sha256s=[item["reason_sha256"] for item in preview["confirmation_reasons"]],
+    ))
+    invoked = store.get_invocation(batch["invocation_ids"][0])
+    manifest = invoked["manifest"]
+    assert "FOREIGN-ASSISTANT-REPLY" not in verify_and_reconstruct(store, manifest).decode()
+    assert store.get_invocation(parent["invocation_id"])["manifest_sha256"] == parent["manifest_sha256"]
+    assert store.get_block(reply_id)["content"] == "FOREIGN-ASSISTANT-REPLY"
+    replay = service.replay(invoked["invocation_id"], prompt="Replay the follow-up")
+    replay_manifest = service.seal(replay["draft_id"])["manifest"]
+    assert replay_manifest["provider_boundary"]["assistant_history"] == history
+    assert "FOREIGN-ASSISTANT-REPLY" not in verify_and_reconstruct(store, replay_manifest).decode()
+    manifest["provider_boundary"]["assistant_history"]["turns"][0]["author_model"] = route.model
+    remade = {**native["preflight"], "provider_boundary": manifest["provider_boundary"]}
+    manifest["preflight_sha256"] = sha256_json({key: value for key, value in remade.items() if key != "preflight_sha256"})
+    manifest["manifest_sha256"] = sha256_json({key: value for key, value in manifest.items() if key != "manifest_sha256"})
+    with pytest.raises(ManifestVerificationError, match="original authorship"):
+        verify_and_reconstruct(store, manifest)
+
+
+@pytest.mark.regression
+def test_attribution_policy_covers_every_declared_subscription_model(lattice_env) -> None:
+    from lattice.execution.adapters import DEFAULT_ADAPTERS, MODEL_ADDITIONS
+
+    service = lattice_env["lattice"]
+    parent = completed_invocation(lattice_env, "Question", "EXACT-FOREIGN-MESSAGE")
+    original = ContextAssemblyV1(project_id=parent["project_id"], prompt="Continue",
+                                 parent_invocation_ids=[parent["invocation_id"]])
+    native = original.model_copy(update={"selections": [ContextSelection(
+        block_id=parent["output_block_id"], plane="ancestry", label="Previous answer", presentation="assistant",
+    )]})
+    for profile in (*DEFAULT_ADAPTERS, *MODEL_ADDITIONS):
+        if "compiled-fresh" not in profile.qualified_profiles:
+            continue
+        for model in profile.supported_models:
+            route = ProviderRoute(provider=profile.provider_code, model=model, harness=profile.harness)
+            def preview(assembly):
+                return service.preview_invocation_batch(InvocationBatchPreviewV1(
+                    batch_id=opaque_id("batch"), specifications=[InvocationSpecV1(spec_id="reply", route=route, assembly=assembly)],
+                ))["members"][0]
+            assert "EXACT-FOREIGN-MESSAGE" in preview(original)["compiled_prompt_preview"], model
+            if profile.provider_code == "anthropic":
+                assert "EXACT-FOREIGN-MESSAGE" not in preview(native)["compiled_prompt_preview"], model
+            else:
+                with pytest.raises(LatticeConflict, match="cannot present a parent reply"):
+                    preview(native)
+
+
 @pytest.mark.oracle
 def test_stateless_fanout_preview_shares_semantic_context_without_persistence(lattice_env) -> None:
     store = lattice_env["store"]

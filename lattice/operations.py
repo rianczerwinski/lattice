@@ -494,12 +494,16 @@ class Lattice:
         manifest = original["manifest"]
         prompt_segment = next(item for item in manifest["segments"] if item["plane"] == "current_prompt")
         original_prompt = self.store.get_block(prompt_segment["block_id"])["content"]
-        explicit = [
-            ContextSelection.model_validate(
-                {key: item[key] for key in ("block_id", "disposition", "plane", "label", "derived_from_block_ids", "reason")}
-            )
-            for item in manifest["segments"] + manifest["omitted"]
-        ]
+        native_turns = manifest.get("provider_boundary", {}).get("assistant_history", {}).get("turns", [])
+        native_replies = {turn["reply_block_id"]: turn["invocation_id"] for turn in native_turns}
+        explicit = []
+        for item in manifest["segments"] + manifest["omitted"]:
+            view = {key: item[key] for key in ("block_id", "disposition", "plane", "label", "derived_from_block_ids", "reason")}
+            if item["block_id"] in native_replies:
+                if item["plane"] != "ancestry" or not item["label"].startswith("parent:"):
+                    continue
+                view["presentation"] = "assistant"
+            explicit.append(ContextSelection.model_validate(view))
         replay_prompt = original_prompt
         prompt_block_id = prompt_segment["block_id"]
         if prompt is not None:
@@ -512,7 +516,7 @@ class Lattice:
                 prompt=replay_prompt,
                 route=route or ProviderRoute.model_validate(original["route"]),
                 selections=explicit,
-                parent_invocation_ids=[invocation_id],
+                parent_invocation_ids=[invocation_id, *dict.fromkeys(native_replies.values())],
                 relation=EdgeRelation.derived_from,
                 context_mode="explicit",
                 response_schema=original["response_schema"],
@@ -533,6 +537,8 @@ class Lattice:
             raise LatticeConflict("workflow extraction requires project-local invocations")
         if any(item["state"] not in {"succeeded", "imported"} for item in invocations):
             raise LatticeConflict("workflow extraction requires successful or imported source invocations")
+        if any(item["manifest"].get("provider_boundary", {}).get("assistant_history") for item in invocations):
+            raise LatticeConflict("Workflow extraction cannot yet preserve native assistant presentation")
 
         by_id = {item["invocation_id"]: item for item in invocations}
         output_owner = {item["output_block_id"]: item_id for item_id, item in by_id.items() if item.get("output_block_id")}

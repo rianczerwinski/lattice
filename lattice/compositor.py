@@ -119,7 +119,7 @@ class ContextCompositor:
             # conversational routes such as "send the Codex answer to Claude".
             # The immutable invocation ID keeps that human-readable label resolvable.
             harness = parent["route"]["harness"]
-            selections.append(ContextSelection(block_id=parent["output_block_id"], disposition=BlockDisposition.selected, plane="ancestry", label=f"parent:{harness}:{parent_id}"))
+            selections.append(ContextSelection(block_id=parent["output_block_id"], disposition=BlockDisposition.selected, plane="ancestry", label=f"parent:{harness}:{parent_id} (model: {parent['route']['model']})"))
         selections.append(ContextSelection(block_id=draft["prompt_block_id"], disposition=BlockDisposition.selected, plane="current_prompt", label="user-prompt"))
         return selections
 
@@ -143,9 +143,44 @@ class ContextCompositor:
             return self.store.get_block(block_id, include_content=include_content)
 
         explicit = [ContextSelection.model_validate(item) for item in draft["selections"]]
+        assistant_history = []
+        assistant_blocks = {item.block_id for item in explicit if item.presentation == "assistant"}
+        if assistant_blocks:
+            route = draft["route"]
+            if (
+                (route["provider"], route["harness"], route.get("execution_profile")) != ("anthropic", "claude", "compiled-fresh")
+                or route.get("route_kind", "execution") != "execution"
+            ):
+                raise LatticeConflict("This route cannot present a parent reply as its own prior turn. Use original attribution or a Claude compiled-fresh route.")
+            if sum(item.block_id in assistant_blocks for item in explicit) != len(assistant_blocks):
+                raise LatticeConflict("Each parent reply requires one unambiguous presentation choice")
+            for parent_id in draft["parents"]:
+                parent = self.store.get_invocation(parent_id)
+                reply_id = parent.get("output_block_id")
+                if reply_id not in assistant_blocks:
+                    continue
+                prompts = [item for item in parent["manifest"]["segments"] if item["plane"] == "current_prompt"]
+                if len(prompts) != 1:
+                    raise LatticeConflict("A native assistant turn requires the original user turn")
+                prior_prompt = get_block(prompts[0]["block_id"])
+                reply = get_block(reply_id)
+                if not reply["content"].strip() or not prior_prompt["content"].strip():
+                    raise LatticeConflict("Native assistant history requires nonempty user and assistant text")
+                assistant_history.append({
+                    "invocation_id": parent_id,
+                    "author_provider": parent["route"]["provider"],
+                    "author_model": parent["route"]["model"],
+                    "prompt_block_id": prior_prompt["block_id"],
+                    "prompt_sha256": prior_prompt["content_sha256"],
+                    "reply_block_id": reply_id,
+                    "reply_sha256": reply["content_sha256"],
+                })
+            if {turn["reply_block_id"] for turn in assistant_history} != assistant_blocks:
+                raise LatticeConflict("Only exact replies from selected parents can enter native assistant history")
         if draft.get("context_mode", "standard") == "explicit":
             combined = explicit
         else:
+            explicit = [item for item in explicit if item.block_id not in assistant_blocks]
             implicit = self._implicit_selections(draft)
             muted_block_ids = {item.block_id for item in explicit if item.disposition == BlockDisposition.omitted}
             combined = [item for item in implicit if item.block_id not in muted_block_ids] + explicit
@@ -297,6 +332,8 @@ class ContextCompositor:
             }
             if selection.disposition in {BlockDisposition.selected, BlockDisposition.summarized}:
                 segments.append(item)
+                if item["block_id"] in assistant_blocks:
+                    continue
                 rendered = claude_document_bytes(item, block["content"], sole_request=sole_request) if claude_documents else _segment_bytes(item, block["content"])
                 if prompt_byte_count + len(rendered) > MAX_COMPILED_CONTEXT_BYTES:
                     raise LatticeConflict(f"compiled context exceeds its {MAX_COMPILED_CONTEXT_BYTES}-byte limit; omit or summarize context before sealing")
@@ -305,6 +342,13 @@ class ContextCompositor:
             else:
                 omitted.append(item)
 
+        if assistant_history:
+            selected_blocks = {item["block_id"] for item in segments}
+            if any(turn["prompt_block_id"] not in selected_blocks for turn in assistant_history):
+                raise LatticeConflict("The original user turn must remain selected for native assistant history")
+            native_bytes = sum(get_block(turn[key])["byte_count"] for turn in assistant_history for key in ("prompt_block_id", "reply_block_id"))
+            if native_bytes + prompt_byte_count > MAX_COMPILED_CONTEXT_BYTES:
+                raise LatticeConflict("Compiled context and native assistant history exceed the byte limit")
         compiled_prompt = b"".join(prompt_parts)
         prompt_sha = sha256_bytes(compiled_prompt)
         route = draft["route"]
@@ -371,6 +415,7 @@ class ContextCompositor:
                     + (" plus exact system instructions through the official file surface" if system_instructions else ""),
                 "system_instructions": system_instructions,
                 **({"operator_instructions": operator} if operator is not None else {}),
+                **({"assistant_history": {"format": "claude-transcript-v1", "turns": assistant_history}} if assistant_history else {}),
                 "opaque_contexts": opaque_contexts,
                 "proof_limits": proof_limits,
             },

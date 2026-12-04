@@ -3,7 +3,7 @@
   import { api, beginSession, extractWorkflow, post } from './api';
   import { batchIdempotencyKey, reciprocalCrossFeedParents, resolveExactSelection } from './invocationBatch';
   import { contextActionIntent } from './contextActions';
-  import type { ContextAction } from './contextActions';
+  import type { ContextAction, ConversationRoute } from './contextActions';
   import { buildContextModuleDefinition } from './contextModules';
   import { applyModelOverride, buildRoutePayload } from './executionRoutes';
   import { activeAttemptIds as activityAttemptIds, activityFailureForInvocation, activityForInvocation, attentionActivityTransitions, memberForInvocation, mergeActivitySnapshots, projectActivityBadges, projectReplayCursor, terminalActivityTransitions } from './invocationActivity';
@@ -56,7 +56,7 @@
   let contextModuleSource = '';
   let contextModuleReceipt = '';
   let selectedRoute = '';
-  let routeMode: 'anthropic' | 'openai' | 'both' = 'anthropic';
+  let routeMode: ConversationRoute = 'anthropic';
   let executionProfile: 'compiled-fresh' | 'workspace-agent' | 'native-continuation' = 'compiled-fresh';
   let continuationMode: 'resume' | 'fork' = 'resume';
   let continuationSource: Invocation | null = null;
@@ -70,6 +70,7 @@
   let title = '';
   let purpose = '';
   let selectedParents = new Set<string>();
+  let assistantParents = new Set<string>();
   let allTrailheads: InvocationSummary[] = [];
   let trailheadPage: TrailheadPage | null = null;
   let trailheadsLoading = false;
@@ -203,6 +204,7 @@
     selectedRunId;
     selected?.invocation_id;
     selectedParents;
+    assistantParents;
     explicitSelections;
     currentEpisode?.slice_id;
     routeMode;
@@ -224,6 +226,7 @@
       selectedRunId,
       selectedInvocationId,
       selectedParentIds: [...selectedParents],
+      assistantParentIds: [...selectedParents].filter((id) => assistantParents.has(id)),
       explicitSelections,
       currentEpisodeId: currentEpisode?.slice_id ?? '',
       routeMode,
@@ -345,7 +348,7 @@
       return;
     }
     if (commandId.startsWith('route:')) {
-      chooseRoute(commandId.slice('route:'.length) as 'anthropic' | 'openai' | 'both');
+      chooseRoute(commandId.slice('route:'.length) as ConversationRoute);
       await tick();
       document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();
       return;
@@ -479,10 +482,10 @@
       try { contextModuleCatalogue = await api<ContextModuleCatalogue>('/api/v1/context-modules'); }
       catch (cause) { contextModuleCatalogueError = cause instanceof Error ? cause.message : String(cause); }
       modelOverrides = Object.fromEntries(routes.map((route) => [route.provider_code, route.model_code]));
-      const firstRoute = routes.find((route) => route.qualified && route.provider_code === 'anthropic') ?? routes.find((route) => route.qualified && route.provider_code === 'openai');
+      const firstRoute = routes.find((route) => route.qualified && route.provider_code === 'anthropic') ?? routes.find((route) => route.qualified);
       if (firstRoute) {
         selectedRoute = `${firstRoute.provider_code}:${firstRoute.model_code}`;
-        routeMode = firstRoute.provider_code as 'anthropic' | 'openai';
+        routeMode = firstRoute.provider_code as ConversationRoute;
       }
       await refreshGlobalActivity();
       try {
@@ -556,6 +559,7 @@
       }
       selectedSession = restored && project.sessions?.some((session) => session.role_session_id === restored.selectedSession) ? restored.selectedSession : '';
       selectedParents = new Set(restored?.selectedParentIds ?? []);
+      assistantParents = new Set(restored?.assistantParentIds ?? []);
       allTrailheads = [];
       trailheadPage = null;
       trailheadsLoading = false;
@@ -1058,8 +1062,10 @@
     pendingBatchRequest = null;
   }
 
-  function makeBatchRequest(routesToUse: Route[] = routeChoices, parentIdsByProvider?: Record<'anthropic' | 'openai', string[]>) {
+  async function makeBatchRequest(routesToUse: Route[] = routeChoices, parentIdsByProvider?: Record<'anthropic' | 'openai', string[]>) {
     if (!project || !prompt.trim() || !routesToUse.length) throw new Error('Write a prompt and choose an available route.');
+    const startingRouteMode = routeMode;
+    const startingSession = selectedSession;
     const batchId = `batch_${crypto.randomUUID().replaceAll('-', '')}`;
     const sharedAssembly = {
       project_id: project.project_id,
@@ -1070,14 +1076,29 @@
       relation: selectedParents.size ? 'inherited_context_from' : 'responds_to',
       context_mode: 'standard',
     };
+    const selectedRoutePayloads = routesToUse.map((route) => ({ code: route.provider_code, payload: routePayload(route) }));
+    const selectedConcernRefs = currentEpisode ? [currentEpisode.concern_ref] : [];
+    const selectedPresentation = assistantParents;
+    const adopted = new Map(await Promise.all(sharedAssembly.parent_invocation_ids.filter((id) => assistantParents.has(id)).map(async (id) => {
+      const parent = await api<Invocation>(`/api/v1/invocations/${encodeURIComponent(id)}`);
+      if (!parent.output_block_id) throw new Error('The selected reply has no completed output.');
+      return [id, {block_id: parent.output_block_id, plane: 'ancestry', label: 'Parent reply', presentation: 'assistant'}] as const;
+    })));
+    if (project?.project_id !== sharedAssembly.project_id || prompt !== sharedAssembly.prompt
+      || routeMode !== startingRouteMode || selectedSession !== startingSession || explicitSelections !== sharedAssembly.selections
+      || currentEpisode?.concern_ref !== selectedConcernRefs[0]
+      || assistantParents !== selectedPresentation || JSON.stringify([...selectedParents]) !== JSON.stringify(sharedAssembly.parent_invocation_ids)
+      || routesToUse.some((route, index) => JSON.stringify(routePayload(route)) !== JSON.stringify(selectedRoutePayloads[index].payload))) {
+      throw new Error('The handoff changed while its replies were loading. Review the current request and send again.');
+    }
     return {
       batch_id: batchId,
-      specifications: routesToUse.map((route) => {
-        const routeParents = parentIdsByProvider?.[route.provider_code as 'anthropic' | 'openai'];
-        const assembly = routeParents
-          ? { ...sharedAssembly, parent_invocation_ids: routeParents, relation: 'inherited_context_from' }
-          : sharedAssembly;
-        return { spec_id: route.provider_code, assembly, route: routePayload(route), concern_refs: currentEpisode ? [currentEpisode.concern_ref] : [] };
+      specifications: selectedRoutePayloads.map(({ code, payload }) => {
+        const routeParents = parentIdsByProvider?.[code as 'anthropic' | 'openai'];
+        const parents = routeParents ?? sharedAssembly.parent_invocation_ids;
+        const assembly = { ...sharedAssembly, parent_invocation_ids: parents,
+          selections: [...sharedAssembly.selections, ...parents.flatMap((id) => adopted.has(id) ? [adopted.get(id)!] : [])] };
+        return { spec_id: code, assembly, route: payload, concern_refs: selectedConcernRefs };
       }),
     };
   }
@@ -1093,7 +1114,7 @@
     working = true;
     error = '';
     try {
-      await previewBatch(makeBatchRequest(), executeWhenClear);
+      await previewBatch(await makeBatchRequest(), executeWhenClear);
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
     } finally { working = false; }
@@ -1112,7 +1133,7 @@
       selectedSession = '';
       executionProfile = 'compiled-fresh';
       continuationSource = null;
-      await previewBatch(makeBatchRequest(crossFeedRoutes, parentIdsByProvider), true);
+      await previewBatch(await makeBatchRequest(crossFeedRoutes, parentIdsByProvider), true);
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
     } finally { working = false; }
@@ -1134,7 +1155,7 @@
       promptHistory = recordPrompt(promptHistory, submittedUiState?.prompt ?? prompt);
       promptHistoryCursor = null;
       const foregroundInvocationId = batch.invocation_ids.at(-1);
-      const clearedUiState = submittedUiState ? { ...submittedUiState, prompt: '', explicitSelections: [], selectedParentIds: foregroundInvocationId ? [foregroundInvocationId] : submittedUiState.selectedParentIds, selectedInvocationId: foregroundInvocationId ?? submittedUiState.selectedInvocationId, updatedAt: Date.now() } : null;
+      const clearedUiState = submittedUiState ? { ...submittedUiState, prompt: '', explicitSelections: [], assistantParentIds: [], selectedParentIds: foregroundInvocationId ? [foregroundInvocationId] : submittedUiState.selectedParentIds, selectedInvocationId: foregroundInvocationId ?? submittedUiState.selectedInvocationId, updatedAt: Date.now() } : null;
       if (project?.project_id === projectId) {
         preview = null;
         pendingBatchRequest = null;
@@ -1147,6 +1168,7 @@
           prompt = reconciled.prompt;
           explicitSelections = reconciled.explicitSelections;
           selectedParents = new Set(reconciled.selectedParentIds);
+          assistantParents = new Set([...assistantParents].filter((id) => selectedParents.has(id) && !submittedUiState.assistantParentIds?.includes(id)));
         }
       } else if (clearedUiState) {
         const persisted = writeProjectUiState(window.localStorage, projectId, clearedUiState, { activate: false });
@@ -1226,11 +1248,20 @@
     const next = new Set(selectedParents);
     next.has(id) ? next.delete(id) : next.add(id);
     selectedParents = next;
+    if (!next.has(id)) setAssistantPresentation(id, false);
     resetPreview();
     armedTransition = '';
   }
 
-  function chooseRoute(mode: 'anthropic' | 'openai' | 'both') {
+  function setAssistantPresentation(id: string, enabled: boolean) {
+    const next = new Set(assistantParents);
+    if (enabled) next.add(id);
+    else next.delete(id);
+    assistantParents = next;
+    resetPreview();
+  }
+
+  function chooseRoute(mode: ConversationRoute) {
     routeMode = mode;
     selectedSession = '';
     executionProfile = 'compiled-fresh';
@@ -1261,7 +1292,7 @@
     document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();
   }
 
-  async function beginSideQuest(mode: 'anthropic' | 'openai' | 'both' = routeMode, anchor?: { type: 'invocation' | 'context-block' | 'artifact'; id: string }) {
+  async function beginSideQuest(mode: ConversationRoute = routeMode, anchor?: { type: 'invocation' | 'context-block' | 'artifact'; id: string }) {
     if (!selected || !project) return false;
     working = true;
     error = '';
@@ -1920,6 +1951,8 @@
             bind:claudeShell
             bind:prompt
             {selectedParents}
+            {assistantParents}
+            onSetAssistantPresentation={setAssistantPresentation}
             {explicitSelections}
             bind:selectedSession
             {working}

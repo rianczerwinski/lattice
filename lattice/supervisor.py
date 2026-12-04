@@ -715,7 +715,13 @@ class ExecutionSupervisor:
             if invocation["manifest"].get("contract_version") not in {"LatticeContextManifest/2.0", "LatticeContextManifest/3.0", "LatticeContextManifest/4.0", "LatticeContextManifest/5.0", "LatticeContextManifest/6.0", "LatticeContextManifest/7.0", "LatticeContextManifest/8.0", "LatticeContextManifest/9.0", "LatticeContextManifest/10.0", "LatticeContextManifest/11.0", "LoomContextManifest/2.0", "LoomContextManifest/3.0"} or invocation["manifest"].get("response_contract") != invocation["response_schema"]:
                 raise LatticeConflict("invocation response contract is not execution-bound by an executable context manifest")
             prompt = verify_and_reconstruct(self.store, invocation["manifest"]).decode("utf-8")
-            declared_system = invocation["manifest"].get("provider_boundary", {}).get("system_instructions")
+            boundary = invocation["manifest"].get("provider_boundary", {})
+            declared_system = boundary.get("system_instructions")
+            assistant_history = [
+                (self.store.blobs.get(turn["prompt_sha256"]).decode("utf-8"),
+                 self.store.blobs.get(turn["reply_sha256"]).decode("utf-8"))
+                for turn in boundary.get("assistant_history", {}).get("turns", [])
+            ]
             system_prompt = declared_system["content"] if isinstance(declared_system, dict) else None
             adapter = self._adapter(invocation["route"])
             output_contract = OutputContractV2.from_stored(invocation["response_schema"])
@@ -759,6 +765,7 @@ class ExecutionSupervisor:
                     adapter,
                     prompt=prompt,
                     system_prompt=system_prompt,
+                    **({"assistant_history": assistant_history} if assistant_history else {}),
                     schema=output_contract.provider_schema(),
                     **({'output_mode': output_contract.mode} if invocation['route'].get('response_transport') == 'native-text' else {}),
                     **({'inquiry_tools': inquiry_tools} if inquiry_tools is not None else {}),

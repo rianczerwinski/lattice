@@ -487,7 +487,7 @@ def test_parent_context_exposes_its_resolvable_harness_identity(lattice_env) -> 
     assert [item["invocation_id"] for item in ancestry] == [parent["invocation_id"]]
     assert ancestry[0]["manifest_sha256"] == parent["manifest_sha256"]
     parent_segment = next(item for item in child["manifest"]["segments"] if item["plane"] == "ancestry")
-    assert parent_segment["label"] == f"parent:codex:{parent['invocation_id']}"
+    assert parent_segment["label"] == f"parent:codex:{parent['invocation_id']} (model: {parent['route']['model']})"
     assert parent_segment["producing_invocation_id"] == parent["invocation_id"]
 
 

@@ -8,7 +8,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, ValidationError, WithJsonSchema, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, ValidationError, WithJsonSchema, field_validator, model_serializer, model_validator
 
 from .canonical import canonical_bytes, sha256_bytes
 
@@ -669,6 +669,22 @@ class ContextSelection(StrictModel):
     label: str = Field(min_length=1, max_length=200)
     derived_from_block_ids: list[str] = Field(default_factory=list, max_length=1000)
     reason: str | None = None
+    presentation: Literal["assistant"] | None = None
+
+    @model_validator(mode="after")
+    def assistant_presentation_selects_an_exact_reply(self) -> "ContextSelection":
+        if self.presentation and (
+            self.plane != "ancestry" or self.disposition != BlockDisposition.selected or self.derived_from_block_ids
+        ):
+            raise ValueError("assistant presentation requires a directly selected parent reply")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_default_presentation(self, serialize):
+        fields = serialize(self)
+        if self.presentation is None:
+            fields.pop("presentation", None)
+        return fields
 
     @field_validator("label")
     @classmethod
