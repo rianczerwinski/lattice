@@ -10,6 +10,8 @@ Frozen inputs and finding-to-proof obligations for the installed Lattice remedia
 
 ## Active work
 
+[Handoff presentation and model enrollment](assistant-handoff-qualification.md) records exact subscription evidence and the procedure for qualifying new receiving models.
+
 [Recoverable conversations](recoverable-conversations/README.md) owns the A–F implementation checkpoints and independent acceptance obligations for first-class model-operated child conversations. Its status distinguishes source implementation from installed recovery qualification and the Fable 5.1 pilot.
 
 [Native approvals](native-approvals-20260912T093656/README.md) retains installed Claude/SDK initialization, guarded bidirectional transport and process-ownership evidence, and the independently reviewed exact-action ledger/cockpit checkpoint. The native operator approval route remains unqualified; local ledger or transport evidence does not enable it.
