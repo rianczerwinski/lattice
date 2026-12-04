@@ -700,8 +700,9 @@ class CumulativeWorkRegistry:
             if current["artifact_id"] != before["artifact_id"]:
                 raise LatticeConflict("cumulative-work revision changed before dispute publication")
             self._require_active_coverage_evidence(conn, [target])
-            block = self.store._get_block(conn, value.block_id, include_content=False)
-            if block["semantic_type"] not in {"cumulative-work-search-intent", "cumulative-work-corpus-search"}:
+            kind, = conn.execute("SELECT semantic_type FROM context_blocks WHERE block_id=?",
+                                 (value.block_id,)).fetchone()
+            if kind not in {"cumulative-work-search-intent", "cumulative-work-corpus-search"}:
                 raise LatticeConflict("only a cited corpus search request or response can be disputed")
             status_event = self.store._set_block_status(conn, value.block_id, BlockStatus.disputed, reason=value.reason)
             dispute = {"request": request, "status_event_id": status_event}
