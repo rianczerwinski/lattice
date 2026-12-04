@@ -216,6 +216,116 @@ def test_disputed_search_cannot_authorize_reservation(lattice_env, monkeypatch, 
 
 
 @pytest.mark.parametrize("disputed_part", ["response", "request"])
+def test_operator_disputes_exact_coverage_then_reuses_only_unaffected_search(
+    lattice_env, tmp_path, monkeypatch, capsys, disputed_part,
+):
+    from argparse import ArgumentParser
+
+    from lattice.canonical import canonical_bytes, sha256_bytes
+    from lattice.client import LatticeClient
+    from lattice.cumulative_work import OctopusCorpusSearch
+    from lattice.cumulative_work_cli import add_parser
+
+    dispatched = []
+
+    def search(_self, query, top):
+        request = OctopusCorpusSearch.request_for(query, top)
+        dispatched.append(request)
+        return {**successful_search([{"conversation_id": query}])(query, top),
+                "request": request, "request_sha256": sha256_bytes(canonical_bytes(request))}
+
+    monkeypatch.setattr(OctopusCorpusSearch, "__call__", search)
+    token = ensure_cli_token(lattice_env["config"].operator_token)
+    headers = {"Authorization": f"Bearer {token}", "Host": "127.0.0.1:9010"}
+    app = create_app(lattice_env["config"])
+    store = lattice_env["store"]
+    value = proposal("operator-coverage-dispute")
+    value.search_queries = ["still useful", "challenged provenance"]
+    cli = ArgumentParser()
+    add_parser(cli.add_subparsers(dest="command", required=True))
+
+    with TestClient(app, base_url="http://127.0.0.1:9010", headers=headers) as http:
+        assert http.get('/api/v1/work/status').json()['coverage_dispute'] is True
+        created = http.post('/api/v1/work/proposals', json=value.model_dump(mode='json')).json()
+        work_path = '/api/v1/work/' + created['work_id']
+        result = created['coverage_receipt']
+        _, good, challenged = result['generated_object']['sources']
+        kept = {'block_id': good['ref'].split('/')[-1], 'sha256': good['sha256']}
+        target = ({'block_id': challenged['ref'].split('/')[-1], 'sha256': challenged['sha256']}
+                  if disputed_part == 'response' else result['search_request_blocks'][1])
+        request = {'expected_revision': created['revision'], 'expected_coverage_sha256': created['coverage']['sha256'],
+                   'block_id': target['block_id'], 'block_sha256': target['sha256'], 'reason': 'Check the claimed source again.'}
+        foreign_registry_snapshot = result['generated_object']['sources'][0]
+        other = proposal('other-operator-coverage-dispute')
+        other.search_queries = ['unrelated search']
+        other_result = http.post('/api/v1/work/proposals', json=other.model_dump(mode='json')).json()
+        other_response = other_result['coverage_receipt']['generated_object']['sources'][1]
+        before_dispatches = list(dispatched)
+        route = work_path + '/dispute-coverage'
+        for bad in ({'expected_revision': 1}, {'expected_coverage_sha256': 'a' * 64}, {'block_sha256': 'c' * 64},
+                    {'block_id': foreign_registry_snapshot['ref'].split('/')[-1], 'block_sha256': foreign_registry_snapshot['sha256']},
+                    {'block_id': other_response['ref'].split('/')[-1], 'block_sha256': other_response['sha256']}):
+            assert http.post(route, json={**request, **bad}).status_code == 409
+        assert store.get_block(target['block_id'], include_content=False)['status'] == 'active'
+        assert dispatched == before_dispatches
+
+        def local_request(_self, method, path, payload=None, **_kwargs):
+            response = http.request(method, path, json=payload)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        monkeypatch.setattr(LatticeClient, 'from_environment', lambda: LatticeClient('http://127.0.0.1:9010', token, '127.0.0.1:9010'))
+        monkeypatch.setattr(LatticeClient, '_request', local_request)
+
+        def run(action, payload):
+            packet = tmp_path / f'{action}.json'
+            packet.write_text(json.dumps(payload))
+            parsed = cli.parse_args(['work', action, created['work_id'], '--request', str(packet), '--json'])
+            assert parsed.handler(parsed) == 0
+            return json.loads(capsys.readouterr().out)
+
+        disputed = run('dispute-coverage', request)
+        assert disputed['coverage_receipt'] == result and disputed['coverage']['complete'] is False
+        assert disputed['revision'] == created['revision'] + 1 and disputed['lease'] is None
+        assert run('dispute-coverage', request) == disputed
+        assert dispatched == before_dispatches
+        block = store.get_block(target['block_id'], include_content=False)
+        assert (block['status'], block['status_revision'], block['content_sha256']) == ('disputed', 2, target['sha256'])
+        database = lattice_env['config'].database.as_uri()
+        with closing(sqlite3.connect(database + '?mode=ro', uri=True)) as native:
+            event_type, payload = native.execute('SELECT event_type,payload_json FROM events WHERE event_id=?',
+                (disputed['coverage_dispute']['status_event_id'],)).fetchone()
+        assert event_type == 'context-block.status' and json.loads(payload)['reason'] == request['reason']
+        assert http.post(work_path + '/reserve', json=reserve_request(disputed).model_dump(mode='json')).status_code == 409
+
+        fresh = run('refresh', {'expected_revision': disputed['revision'], 'reuse_completed': True})
+        assert dispatched == [*before_dispatches, before_dispatches[1]]
+        assert fresh['coverage_receipt']['reused_observations'] == [kept]
+        assert fresh['coverage']['complete'] is True
+        assert 'coverage_dispute' not in fresh and fresh['timeline'][-2]['action'] == 'coverage-disputed'
+
+
+def test_operator_dispute_rolls_back_native_status_if_work_publication_fails(lattice_env, monkeypatch):
+    from lattice.cumulative_work_contracts import WorkDisputeCoverageV1
+
+    store = lattice_env['store']
+    registry = CumulativeWorkRegistry(store, successful_search())
+    work = registry.propose(proposal('atomic-operator-dispute'))
+    target = work['coverage_receipt']['search_request_blocks'][0]
+    request = WorkDisputeCoverageV1(expected_revision=work['revision'], expected_coverage_sha256=work['coverage']['sha256'],
+                                    block_id=target['block_id'], block_sha256=target['sha256'], reason='Review the saved request.')
+
+    def fail_publication(*args, **kwargs):
+        raise RuntimeError('planted work publication failure')
+
+    monkeypatch.setattr(registry, '_publish', fail_publication)
+    with pytest.raises(RuntimeError, match='planted work publication failure'):
+        registry.dispute_coverage(work['work_id'], request)
+    assert store.get_block(target['block_id'], include_content=False)['status'] == 'active'
+    assert registry.get(work['work_id']) == work
+
+
+@pytest.mark.parametrize("disputed_part", ["response", "request"])
 def test_dispute_while_collecting_cannot_publish_complete_coverage(lattice_env, monkeypatch, disputed_part):
     from lattice.contracts import BlockStatus
 

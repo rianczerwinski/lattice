@@ -3756,11 +3756,19 @@ class LatticeStore:
 
     def set_block_status(self, block_id: str, status: BlockStatus) -> dict[str, Any]:
         with self.transaction() as conn:
-            row = self._row(conn.execute("SELECT b.project_id,s.revision FROM context_blocks b JOIN block_status s USING(block_id) WHERE block_id=?", (block_id,)).fetchone(), block_id)
-            revision = int(row["revision"]) + 1
-            event_id = self._event(conn, project_id=row["project_id"], event_type="context-block.status", subject_type="context-block", subject_id=block_id, payload={"status": status.value, "revision": revision})
-            conn.execute("UPDATE block_status SET status=?,revision=?,event_id=? WHERE block_id=?", (status.value, revision, event_id, block_id))
+            self._set_block_status(conn, block_id, status)
         return self.get_block(block_id, include_content=False)
+
+    def _set_block_status(self, conn, block_id: str, status: BlockStatus, *, reason: str | None = None) -> str:
+        row = self._row(conn.execute("SELECT b.project_id,s.revision FROM context_blocks b JOIN block_status s USING(block_id) WHERE block_id=?", (block_id,)).fetchone(), block_id)
+        revision = int(row["revision"]) + 1
+        payload = {"status": status.value, "revision": revision}
+        if reason is not None:
+            payload["reason"] = reason
+        event_id = self._event(conn, project_id=row["project_id"], event_type="context-block.status",
+                               subject_type="context-block", subject_id=block_id, payload=payload)
+        conn.execute("UPDATE block_status SET status=?,revision=?,event_id=? WHERE block_id=?", (status.value, revision, event_id, block_id))
+        return event_id
 
     def _insert_operator_role(
         self,

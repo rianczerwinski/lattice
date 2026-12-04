@@ -9,6 +9,7 @@ from .client import LatticeClient
 from .cumulative_work_contracts import (
     WorkCheckpointV1,
     WorkClaimV1,
+    WorkDisputeCoverageV1,
     WorkFinishV1,
     WorkProposalV1,
     WorkRefreshV1,
@@ -21,6 +22,7 @@ from .cumulative_work_contracts import (
 MODELS = {
     "propose": WorkProposalV1,
     "refresh": WorkRefreshV1,
+    "dispute-coverage": WorkDisputeCoverageV1,
     "reserve": WorkReserveV1,
     "claim": WorkClaimV1,
     "renew": WorkRenewV1,
@@ -165,6 +167,7 @@ def add_parser(subparsers) -> None:
 
     help_text = {
         "refresh": "refresh stale or incomplete candidate coverage",
+        "dispute-coverage": "record a dispute against one exact search request or response",
         "reserve": "adjudicate every candidate and atomically reserve or reuse the work",
         "claim": "claim retained waiting work or an expired lease",
         "renew": "renew the active lease",

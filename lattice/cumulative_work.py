@@ -33,6 +33,7 @@ from .cumulative_work_contracts import (
     WorkCandidateDispositionV1,
     WorkCheckpointV1,
     WorkClaimV1,
+    WorkDisputeCoverageV1,
     WorkFinishV1,
     WorkProposalV1,
     WorkRelation,
@@ -674,6 +675,49 @@ class CumulativeWorkRegistry:
                 raise LatticeConflict('this work already has an active coverage collector; inspect its retained observations') from error
             return self._refresh(work_id, expected_revision=expected_revision, reuse_completed=reuse_completed)
 
+    def dispute_coverage(self, work_id: str, value: WorkDisputeCoverageV1) -> dict[str, Any]:
+        """Withdraw one observed search fact from admission while preserving its source bytes."""
+        request = value.model_dump(mode="json")
+        with self.store._connect(set_journal_mode=False) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            before = self._current_in_transaction(conn, work_id)
+        document = before["document"]
+        previous = document.get("coverage_dispute")
+        if (previous is not None and document["revision"] == value.expected_revision + 1
+                and previous["request"] == request):
+            return self.get(work_id)
+        if document["state"] != "proposed" or document["revision"] != value.expected_revision:
+            raise LatticeConflict("coverage dispute requires the current proposed work revision")
+        coverage = self._read_coverage(document)
+        if document["coverage"]["sha256"] != value.expected_coverage_sha256:
+            raise LatticeConflict("coverage dispute names a stale receipt")
+        target = {"block_id": value.block_id, "sha256": value.block_sha256}
+        if target not in self._reservation_evidence(document, coverage):
+            raise LatticeConflict("coverage dispute must name evidence in the exact current receipt")
+
+        with self.store.transaction() as conn:
+            current = self._current_in_transaction(conn, work_id)
+            if current["artifact_id"] != before["artifact_id"]:
+                raise LatticeConflict("cumulative-work revision changed before dispute publication")
+            self._require_active_coverage_evidence(conn, [target])
+            block = self.store._get_block(conn, value.block_id, include_content=False)
+            if block["semantic_type"] not in {"cumulative-work-search-intent", "cumulative-work-corpus-search"}:
+                raise LatticeConflict("only a cited corpus search request or response can be disputed")
+            status_event = self.store._set_block_status(conn, value.block_id, BlockStatus.disputed, reason=value.reason)
+            dispute = {"request": request, "status_event_id": status_event}
+            successor = deepcopy(document)
+            successor["revision"] += 1
+            successor["updated_at"] = stamp()
+            successor["coverage_dispute"] = dispute
+            successor["coverage"]["complete"] = False
+            successor["coverage"]["issues"].append({
+                "code": "CORPUS_EVIDENCE_DISPUTED", "affectsCompleteness": True,
+                "reason": value.reason, "block_id": value.block_id,
+            })
+            self._publish(conn, body=successor, action="coverage-disputed", sources=[self._block_source(target)],
+                          predecessor=current, event_payload={"coverage_dispute": dispute})
+        return self.get(work_id)
+
     def _prior_completed_observations(self, document):
         if document['coverage'] is None:
             return {}
@@ -928,6 +972,7 @@ class CumulativeWorkRegistry:
             )
             next_body = deepcopy(document)
             next_body.pop("generated_object", None)
+            next_body.pop("coverage_dispute", None)
             next_body["revision"] += 1
             next_body["updated_at"] = now
             next_body["coverage"] = {
@@ -1445,6 +1490,7 @@ class CumulativeWorkRegistry:
             "coverage_reuse_complete": True,
             "coverage_requires_active_evidence": True,
             "coverage_requires_active_search_requests": True,
+            "coverage_dispute": True,
             "registry_preflight": True,
         }
 

@@ -166,7 +166,7 @@ class LatticeClient:
             MAX_WORK_CORPUS_SOURCES, MAX_WORK_QUERIES, WORK_MATERIAL_COLLECTION_STEP_TIMEOUT_SECONDS,
         )
 
-        if action not in {"refresh", "reserve", "claim", "renew", "checkpoint", "wait", "finish"}:
+        if action not in {"refresh", "dispute-coverage", "reserve", "claim", "renew", "checkpoint", "wait", "finish"}:
             raise ValueError("unknown cumulative-work operation")
         payload = request.model_dump(mode="json") if hasattr(request, "model_dump") else request
         timeout = 35.0

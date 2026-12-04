@@ -262,6 +262,14 @@ class WorkRefreshV1(StrictModel):
     reuse_completed: bool = Field(default=False, strict=True)
 
 
+class WorkDisputeCoverageV1(StrictModel):
+    expected_revision: int = Field(ge=1)
+    expected_coverage_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    block_id: str = Field(pattern=r"^block_[a-zA-Z0-9_-]{1,200}$")
+    block_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reason: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+
+
 class WorkClaimV1(StrictModel):
     expected_revision: int = Field(ge=1)
     owner_ref: str = Field(min_length=1, max_length=500, pattern=r"^[^\x00-\x1f\x7f]+$")

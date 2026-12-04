@@ -10,6 +10,7 @@ from .cumulative_work import CumulativeWorkRegistry
 from .cumulative_work_contracts import (
     WorkCheckpointV1,
     WorkClaimV1,
+    WorkDisputeCoverageV1,
     WorkFinishV1,
     WorkProposalV1,
     WorkRefreshV1,
@@ -53,6 +54,10 @@ def cumulative_work_router(store: LatticeStore) -> APIRouter:
     async def refresh(work_id: str, value: WorkRefreshV1):
         return await asyncio.to_thread(registry.refresh, work_id, expected_revision=value.expected_revision,
                                        reuse_completed=value.reuse_completed)
+
+    @router.post("/{work_id}/dispute-coverage")
+    async def dispute_coverage(work_id: str, value: WorkDisputeCoverageV1):
+        return await asyncio.to_thread(registry.dispute_coverage, work_id, value)
 
     @router.post("/{work_id}/reserve")
     async def reserve(work_id: str, value: WorkReserveV1):
