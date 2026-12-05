@@ -1771,7 +1771,8 @@ def install_runtime(lattice_revision: str, *, versions_root: Path | None = None)
         source_trees = source_tree_inventories()
         if installed_tree_inventories(locations) != source_trees:
             raise RuntimeError("freshly installed application bytes disagree with the immutable source trees")
-        run([str(target / ".venv" / "bin" / "lattice"), "--help"])
+        run([str(target / ".venv" / "bin" / "lattice"), "--help"],
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         frozen = run(["uv", "pip", "freeze", "--python", str(target / ".venv" / "bin" / "python")], capture=True).stdout.decode().splitlines()
         manifest = build_runtime_manifest(target=target, runtime_id=runtime_id, lattice_revision=lattice_revision, packages=frozen, module_locations=locations, source_trees=source_trees, provider_attestations=attestations)
         write_atomic(target / "runtime.json", canonical_runtime_manifest(manifest, target / ".venv" / "bin" / "python"), mode=0o600)

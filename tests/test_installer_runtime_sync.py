@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import time
 import venv
 
@@ -94,7 +95,22 @@ def test_install_runtime_selects_runtime_contract(tmp_path, monkeypatch, explici
     monkeypatch.setattr(install, 'probe_runtime', lambda _: {})
     monkeypatch.setattr(install, 'build_runtime_manifest', lambda **kw: {})
     monkeypatch.setattr(install, 'canonical_runtime_manifest', lambda *a: b'{}')
-    monkeypatch.setattr(install, 'run', lambda *a, **kw: subprocess.CompletedProcess(a, 0, stdout=b''))
+    probe_caches = []
+
+    def run(arguments, **options):
+        if arguments[-1] != '--help':
+            return subprocess.CompletedProcess(arguments, 0, stdout=b'')
+        entry = Path(arguments[0])
+        entry.parent.mkdir(parents=True)
+        (entry.parent / 'probe_dependency.py').write_text('value = 42\n')
+        entry.write_text('import probe_dependency\nassert probe_dependency.value == 42\n')
+        probe_caches.append(entry.parent / '__pycache__')
+        env = dict(options.get('env') or os.environ)
+        env.pop('PYTHONPYCACHEPREFIX', None)
+        return subprocess.run([sys.executable, *arguments], env=env, capture_output=True, check=True)
+
+    monkeypatch.delenv('PYTHONDONTWRITEBYTECODE', raising=False)
+    monkeypatch.setattr(install, 'run', run)
     # Stop at the sync boundary; retain the complete fixture without publication
     # or installer exception cleanup deleting any directory.
     monkeypatch.setattr(install.shutil, 'rmtree', lambda _: None)
@@ -113,6 +129,8 @@ def test_install_runtime_selects_runtime_contract(tmp_path, monkeypatch, explici
     with pytest.raises(AtSync):
         install.install_runtime('supplied-revision', **({'versions_root': selected} if explicit_root else {}))
     assert reached == [selected / 'candidate']
+    assert probe_caches == [selected / 'candidate/.venv/bin/__pycache__']
+    assert not probe_caches[0].exists()
 
 
 @pytest.mark.parametrize('link_kind', ['file', 'directory', 'dangling'])
