@@ -12,14 +12,25 @@ from lattice import payload_scratch as payload
 from lattice.repository_operation import operation
 
 
+def _buffer_crossing_entries(root: Path, content: bytes) -> set[Path]:
+    # 200-byte basenames make this roster exercise multiple native read
+    # buffers on both APFS and the Linux release host.
+    suffix = "x" * 189
+    paths = set()
+    for index in range(700):
+        path = root / f"entry-{index:04d}-{suffix}"
+        path.write_bytes(content)
+        paths.add(path)
+    return paths
+
+
+
 def test_large_directory_frontier_advances_after_reopen(sandbox, monkeypatch):
     environment(sandbox)
     with operation(sandbox/'repository') as lease:
         with closing(scope(sandbox,lease)) as s:
             root=stage(s)
-            expected={root/'payload'}
-            for n in range(700):
-                p=root/('entry-%04d'%n);p.write_bytes(b'planted');expected.add(p)
+            expected = {root / "payload"} | _buffer_crossing_entries(root, b"planted")
             s.authorize(authority(s))
         observed=[];offsets=set();original=os.stat
         def counted(path,*a,**kw):
@@ -105,7 +116,7 @@ def test_cursor_survives_fresh_process(sandbox):
     environment(sandbox)
     with operation(sandbox/'repository') as lease, closing(scope(sandbox,lease)) as s:
         root=stage(s)
-        for n in range(700):(root/str(n)).write_text('bytes')
+        _buffer_crossing_entries(root, b"bytes")
         s.authorize(authority(s));s.retire(max_plan_entries=600,max_paths=0)
         assert s.db.execute("SELECT offset FROM scan_cursor").fetchone()[0] != 0
         before={r[0] for r in s.db.execute('SELECT path FROM paths')}
