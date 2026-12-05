@@ -5,7 +5,7 @@ import pytest
 from _pytest.tmpdir import TempPathFactory
 
 from integrity_fixtures import scenario
-from test_integrity_populated_native import populated_directory
+from integrity_populated_native_case import populated_directory
 
 
 def factory(scope):

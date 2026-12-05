@@ -91,7 +91,7 @@ def child():
             import pytest
             source=Path(__file__).resolve().parents[1]
             result=pytest.main(['-s','-q','-x','-c','/dev/null','-p','no:cacheprovider',
-                '-o','tmp_path_retention_policy=all',str(source/'tests/test_integrity_populated_native.py')+'::test_real_populated_protected_integrity',
+                '-o','tmp_path_retention_policy=all',str(source/'tests/integrity_populated_native_case.py')+'::test_real_populated_protected_integrity',
                 '--basetemp='+str(cat.root/'fixture'),'--junitxml='+str(cat.root/'checks.xml')])
             finished=True
             return result
