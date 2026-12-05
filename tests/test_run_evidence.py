@@ -789,6 +789,8 @@ async def test_setup_failure_uses_guardian_ownership_after_gate_closes(lattice_e
         return result
     monkeypatch.setattr(runtime, "spawn_local_run", spawn)
     def fail(*args, **kwargs):
+        # Start the cleanup budget at the failure, after native launch.
+        cleanup_deadline.reschedule(asyncio.get_running_loop().time() + 3)
         raise OSError("planted controls failure")
     monkeypatch.setattr(store, "record_run_process", fail)
     prove = runtime.terminate_and_prove_process_dead
@@ -802,7 +804,10 @@ async def test_setup_failure_uses_guardian_ownership_after_gate_closes(lattice_e
     monkeypatch.setattr(os, "killpg", forbidden)
     supervisor = DurableRunSupervisor(store, journal_root=tmp_path / "journals")
     try:
-        result = await asyncio.wait_for(supervisor.execute(run["run_id"], "setup-ownership"), 3)
+        # The separate startup guard covers native readiness and failed-spawn
+        # teardown. A successful launch must still finish cleanup within 3s.
+        async with asyncio.timeout(10) as cleanup_deadline:
+            result = await supervisor.execute(run["run_id"], "setup-ownership")
         assert result["state"] == "failed" and "planted controls failure" in result["error_text"]
         if held_drain:
             assert "setup drain deadline" in result["error_text"]
