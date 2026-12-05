@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import stat
 import sys
 import time
@@ -80,8 +81,8 @@ def _measure(path, *, deadline, progress=None):
     finally:
         for iterator in stack:
             iterator.close()
-        if progress is not None:
-            progress(logical, files)
+    if progress is not None:
+        progress(logical, files)
     return {'logicalBytes': logical, 'reportedAllocatedBytes': allocated, 'files': files,
             'physicalReclaimableBytes': None, 'allocationLimit': 'logical conservative estimate; clone sharing and concurrent growth unknown'}
 
@@ -121,6 +122,14 @@ def execute(data_root, files, roots, invoke, *, state=storage.STATE, reserve=Non
                           estimationElapsedSeconds=time.monotonic()-started,
                           estimationBasis='current source metadata; concurrent growth and native aggregate peak are not bounded by this estimate',
                           headline='estimating installed Lattice backup')
+            if reserve is None:
+                required = observation['estimatedBytesSoFar'] + extra_bytes + storage.OPERATING_RESERVE
+                available = shutil.disk_usage(data_root).free
+                if available < required:
+                    status.update(observedRequiredBytes=required, observedFreeBytes=available)
+                    raise storage.InsufficientSpace(
+                        f'lattice-backup: {available} bytes free; the partial census and reserve '
+                        f'already require at least {required} bytes')
             storage.atomic_json(status_path, status)
         if admission is None:
             total, items = estimate(data_root, files, roots, deadline=started + estimate_seconds, progress=progress)

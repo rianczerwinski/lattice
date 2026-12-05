@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -145,7 +146,6 @@ def test_estimate_keeps_full_current_bytes_wal_and_optional_inputs(tmp_path):
 
 def test_execute_reserves_exact_census_plus_integrity_and_keeps_space_refusal(tmp_path, monkeypatch):
     source, _, _, _ = plant(tmp_path)
-    from types import SimpleNamespace
     monkeypatch.setattr(storage.shutil, 'disk_usage', lambda _: SimpleNamespace(free=100))
     def reserve(root, planned, **kwargs):
         assert root == source and planned == 3 * 8 + 9 + 222
@@ -155,6 +155,36 @@ def test_execute_reserves_exact_census_plus_integrity_and_keeps_space_refusal(tm
         lambda fd: pytest.fail('unsafe launch'), state=tmp_path / 'state', reserve=reserve,
         extra_bytes=222, result_out=result) == 0
     assert result['phase'] == 'deferred-space' and result['estimationComplete']
+
+
+@pytest.mark.parametrize('headroom, scanned', [(30, 0), (39, 1)])
+def test_execute_defers_when_partial_census_exceeds_free_space(tmp_path, monkeypatch, headroom, scanned):
+    source, _, _, _ = plant(tmp_path)
+    (source / 'later').mkdir()
+    free = storage.OPERATING_RESERVE + headroom
+    monkeypatch.setattr(wrapper.shutil, 'disk_usage', lambda _: SimpleNamespace(free=free))
+    monkeypatch.setattr(storage, 'reservation', lambda *a, **k: pytest.fail('reserved an inadmissible backup'))
+    lstat = Path.lstat
+    visited = []
+
+    def observe(path, *args, **kwargs):
+        if path.is_relative_to(source / 'later'):
+            pytest.fail('scanned the next root after the earliest conclusive refusal')
+        if path == source / 'model-runs/one':
+            visited.append(path)
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'lstat', observe)
+    result = {}
+    assert wrapper.execute(source, ('lattice.sqlite3',), ('model-runs', 'later'),
+        lambda fd: pytest.fail('started an inadmissible backup'), state=tmp_path / 'state',
+        extra_bytes=9, result_out=result) == 0
+    assert len(visited) == scanned
+    assert result['phase'] == 'deferred-space' and result['estimationComplete'] is False
+    assert result['estimatedBytesSoFar'] == 24 + scanned * 9
+    assert result['observedRequiredBytes'] == storage.OPERATING_RESERVE + 33 + scanned * 9
+    assert result['observedFreeBytes'] == free
+    assert 'plannedBytes' not in result
 
 
 @pytest.mark.parametrize('native', [False, True])
