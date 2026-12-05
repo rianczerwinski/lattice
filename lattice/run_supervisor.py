@@ -743,15 +743,21 @@ class DurableRunSupervisor:
 
     async def _terminate(self, execution: _LocalExecution) -> None:
         async with execution.termination_lock:
-            if execution.process_identity is not None:
-                await asyncio.to_thread(terminate_and_prove_process_dead, execution.process_identity)
-                # Guardian lock release can precede Popen's observable exit.
-                # Waiting on our own child never grants signal authority.
-                await asyncio.to_thread(execution.process.wait, timeout=2)
+            identity = execution.process_identity
+            if identity is not None:
+                def stop_and_reap() -> None:
+                    terminate_and_prove_process_dead(identity)
+                    # Guardian lock release can precede Popen's observable exit.
+                    # Waiting on our own child never grants signal authority.
+                    execution.process.wait(timeout=2)
+
+                # Settlement keeps the lock through both calls even if the
+                # initiating request is cancelled before the child is reaped.
+                await _complete_io(stop_and_reap)
             elif execution.process.poll() is None:
                 # Direct trusted callers/tests have only their still-live Popen.
                 # Never reuse a reaped process's numeric group as kill authority.
-                await asyncio.to_thread(terminate_process_group, execution.process)
+                await _complete_io(terminate_process_group, execution.process)
 
     @staticmethod
     def _evidence_failed(execution: _LocalExecution, error: BaseException) -> None:

@@ -958,6 +958,60 @@ async def test_evidence_failure_bounds_an_indefinitely_writing_owned_worker(latt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("guardian_bound", [True, False])
+async def test_cancelled_termination_retains_ownership_until_worker_settles(lattice_env, monkeypatch, guardian_bound):
+    import lattice.run_supervisor as runtime
+
+    entered = threading.Event()
+    release = threading.Event()
+    events = []
+    identity = object() if guardian_bound else None
+
+    def block_stop():
+        entered.set()
+        assert release.wait(3), "test did not release the shutdown operation"
+        events.append("stop")
+
+    def prove(value):
+        assert value is identity
+        block_stop()
+
+    def terminate(value):
+        assert value is process
+        block_stop()
+
+    def wait(*, timeout):
+        assert timeout == 2
+        assert execution.termination_lock.locked()
+        events.append("reap")
+
+    process = SimpleNamespace(poll=lambda: None, wait=wait)
+    execution = _LocalExecution(
+        run_id="run", attempt_id="attempt", bound=None, process=process,
+        event_read_fd=-1, control_write_fd=-1, journal=None, process_identity=identity,
+    )
+    monkeypatch.setattr(runtime, "terminate_and_prove_process_dead", prove)
+    monkeypatch.setattr(runtime, "terminate_process_group", terminate)
+    supervisor = DurableRunSupervisor(lattice_env["store"])
+    task = asyncio.create_task(supervisor._terminate(execution))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert execution.termination_lock.locked(), "cancelled caller released worker ownership"
+        assert not task.done()
+        assert events == []
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert events == (["stop", "reap"] if guardian_bound else ["stop"])
+        assert not execution.termination_lock.locked()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_failure_termination_never_signals_a_reused_guardian_group(lattice_env, tmp_path, monkeypatch):
     import lattice.run_supervisor as runtime
 
