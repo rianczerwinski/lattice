@@ -357,6 +357,7 @@ wheels = [
 name = "lattice"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "claude-agent-sdk" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -376,6 +377,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4,<5" },
     { name = "claude-agent-sdk", specifier = "==0.2.152" },
     { name = "fastapi", specifier = ">=0.115,<2.0" },
     { name = "httpx", specifier = ">=0.27,<1.0" },

@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from anyio import CancelScope
+
 from .canonical import canonical_bytes, opaque_id
 from .durability import sync_directory
 from .contracts import (
@@ -107,18 +109,20 @@ async def _complete_io(function: Any, *args: Any, **kwargs: Any) -> Any:
     no terminal boundary may race past a dispatched admission transaction.
     """
     job = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    cancelled = False
-    while True:
-        try:
-            result = await asyncio.shield(job)
-            break
-        except asyncio.CancelledError:
-            if job.cancelled():
-                raise
-            cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
-    return result
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        # An ASGI task group keeps delivering cancellation at every await
+        # until it exits. Shield settlement from that scope while still
+        # deferring any direct Task.cancel() until the operation settles.
+        with CancelScope(shield=True):
+            while not job.done():
+                try:
+                    await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    continue
+            job.result()
+        raise
 
 
 @dataclass

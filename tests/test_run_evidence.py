@@ -439,8 +439,26 @@ async def test_log_endpoint_slow_cas_responsive_and_cleanup(lattice_env, monkeyp
     monkeypatch.setattr(store, "read_run_log_chunk", slow)
     response = await endpoint(run, attempt, "stdout")
     sent = []
+    reader_task = None
+    waits = {}
+    resumed_after_cancel = asyncio.Event()
+    shield = asyncio.shield
+
+    def observe_read_wait(job):
+        if asyncio.current_task() is reader_task:
+            waits[job] = waits.get(job, 0) + 1
+            if waits[job] == 2:
+                resumed_after_cancel.set()
+        return shield(job)
+
+    if mode == "disconnect":
+        monkeypatch.setattr(asyncio, "shield", observe_read_wait)
+
     async def send(message):
+        nonlocal reader_task
+        reader_task = asyncio.current_task()
         sent.append(message)
+
     async def receive():
         await disconnect.wait()
         return {"type": "http.disconnect"}
@@ -460,12 +478,15 @@ async def test_log_endpoint_slow_cas_responsive_and_cleanup(lattice_env, monkeyp
         print("LOG_FOREGROUND_SAMPLE " + json.dumps({"mode": mode, "log_bytes": 2097152, "receipts": 32, "foreground_seconds": elapsed, "cas_still_blocked": True}), flush=True)
         if mode == "disconnect":
             disconnect.set()
+            await asyncio.wait_for(resumed_after_cancel.wait(), 1)
         else:
             serving.cancel()
             await asyncio.sleep(0)
             serving.cancel()
         await asyncio.sleep(.02)
         assert not serving.done(), "cancellation detached an unsettled read"
+        if mode == "disconnect":
+            assert max(waits.values()) == 2, "level cancellation repeatedly woke the unsettled read"
         release.set()
         if mode == "cancel":
             with pytest.raises(asyncio.CancelledError):
