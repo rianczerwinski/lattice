@@ -11,6 +11,7 @@ from lattice.repository_backup import RepositoryBackups
 from lattice.repository_checkpoint import Checkpoints
 from lattice import repository_online as online
 from lattice.snapshot_repository import Repository, RepositoryLimits
+from ops.source_verification import native_restic
 from conftest import completed_invocation
 from test_snapshot_active import provider
 from test_snapshot_restore_boundary import pending
@@ -30,7 +31,7 @@ def test_online_native_reuse_interruption_and_source_free_recovery(lattice_env,t
     diagnostic.write_bytes(b'first')
     saved = snapshot.create_online_snapshot(root,reason='native-online-baseline')
     repo = Repository.initialize(tmp_path/'repo',tmp_path/'kit',tmp_path/'control',
-        binary=Path('/opt/homebrew/bin/restic'),
+        binary=native_restic(),
         limits=RepositoryLimits(batch_bytes=8*1024*1024,large_file_bytes=32*1024*1024,command_seconds=45,min_free_bytes=1024))
     backend = Checkpoints(repo)
     try:
@@ -198,7 +199,7 @@ def test_native_baseline_authority_rejects_catalog_and_intent_forgeries(tmp_path
     payload.write_bytes(b'opaque prior bytes')
     digest = hashlib.sha256(payload.read_bytes()).hexdigest()
     repo = Repository.initialize(tmp_path/'repo',tmp_path/'kit',tmp_path/'control',
-        binary=Path('/opt/homebrew/bin/restic'),
+        binary=native_restic(),
         limits=RepositoryLimits(command_seconds=45,min_free_bytes=1024))
     store = Checkpoints(repo)
     try:

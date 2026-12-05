@@ -10,6 +10,7 @@ import pytest
 
 from lattice.repository_checkpoint import Checkpoints
 from lattice.snapshot_repository import Repository, RepositoryLimits, atomic, document, sha
+from ops.source_verification import native_restic
 
 
 CHILD = r'''
@@ -64,7 +65,7 @@ store.close()
 @pytest.fixture
 def native(tmp_path):
     repo = Repository.initialize(tmp_path/'repository',tmp_path/'kit',tmp_path/'control',
-        binary=Path('/opt/homebrew/bin/restic'),
+        binary=native_restic(),
         limits=RepositoryLimits(batch_files=8,batch_bytes=32768,large_file_bytes=1048576,
                                 command_seconds=40,min_free_bytes=1024))
     store = Checkpoints(repo)

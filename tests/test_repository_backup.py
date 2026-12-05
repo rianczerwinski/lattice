@@ -1,6 +1,5 @@
 """Independent semantic omissions and native source-free baseline recovery."""
 import json
-from pathlib import Path
 import sqlite3
 
 import pytest
@@ -9,13 +8,14 @@ from lattice import snapshot
 from lattice.repository_backup import RepositoryBackups
 from lattice.repository_checkpoint import Checkpoints
 from lattice.snapshot_repository import Repository, RepositoryLimits, sha
+from ops.source_verification import native_restic
 from test_snapshot_independent import rebind
 
 
 @pytest.fixture
 def backend(tmp_path):
     repo = Repository.initialize(tmp_path/'repo',tmp_path/'kit',tmp_path/'control',
-        binary=Path('/opt/homebrew/bin/restic'),
+        binary=native_restic(),
         limits=RepositoryLimits(batch_bytes=32768,large_file_bytes=32*1024*1024,command_seconds=40,min_free_bytes=1024))
     store = Checkpoints(repo)
     yield store

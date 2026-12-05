@@ -16,6 +16,7 @@ from lattice.repository_verification import verify_namespace, Scrubber
 from lattice.snapshot_repository import Repository, RepositoryLimits, sha
 from lattice.snapshot_index import JobResources, SnapshotResourceRefusal, SnapshotCancelled
 from lattice.repository_checkpoint import Checkpoints
+from ops.source_verification import native_restic
 
 @pytest.fixture
 def native_deadline():
@@ -231,10 +232,10 @@ def test_late_truncation_cannot_certify_complete_membership(tmp_path):
 
 def test_native_publication_interruption_resume_and_source_free_readback(tmp_path, monkeypatch, native_deadline):
     import lattice.repository_verification as verification
-    binary = Path('/opt/homebrew/bin/restic')
-    assert hashlib.sha256(binary.read_bytes()).hexdigest() == '8317d5f53869f1b98fe72cc4928ac436551ad19c2ffd9920c26e34fa50ea6a3a'
+    binary = native_restic()
     limits = RepositoryLimits(command_seconds=30, min_free_bytes=1024)
     repo = Repository.initialize(tmp_path/'repository', tmp_path/'kit', tmp_path/'control', binary=binary, limits=limits)
+    assert repo.settings['binary_sha256'] == hashlib.sha256(binary.read_bytes()).hexdigest()
     store = Checkpoints(repo)
     source = tmp_path/'source-old'
     source.write_bytes(b'old completed round')

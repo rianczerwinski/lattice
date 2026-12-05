@@ -2,7 +2,6 @@
 
 Native fixtures retain every snapshot/object; source withdrawal uses renames.
 """
-from pathlib import Path
 import json
 import shutil
 import sqlite3
@@ -13,14 +12,12 @@ from lattice.canonical import canonical_bytes
 from lattice.repository_checkpoint import Checkpoints
 from lattice.repository_verification import verify_namespace
 from lattice.snapshot_repository import Repository, RepositoryLimits, document, sha
+from ops.source_verification import native_restic
 
 
 @pytest.fixture
 def repo(tmp_path):
-    binary = Path('/opt/homebrew/bin/restic')
-    if not binary.is_file():
-        pytest.fail('native removals require /opt/homebrew/bin/restic')
-    return Repository.initialize(tmp_path/'repository', tmp_path/'kit', tmp_path/'control', binary=binary,
+    return Repository.initialize(tmp_path/'repository', tmp_path/'kit', tmp_path/'control', binary=native_restic(),
                                  limits=RepositoryLimits(command_seconds=30, min_free_bytes=1024))
 
 

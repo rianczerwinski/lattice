@@ -16,6 +16,7 @@ from lattice.repository_operation import operation
 from lattice.repository_verification import Scrubber, scrub_state
 from lattice.snapshot_repository import Repository, RepositoryLimits, document, identity
 from lattice.snapshot_index import SnapshotResourceRefusal
+from ops.source_verification import native_restic
 from test_backup_operator import config
 
 
@@ -41,7 +42,7 @@ def reservation(tmp_path):
 
 def native(tmp_path, *, min_free_bytes=1024):
     return Repository.initialize(tmp_path/'repo', tmp_path/'kit', tmp_path/'native',
-        binary=Path('/opt/homebrew/bin/restic'), limits=RepositoryLimits(command_seconds=30, min_free_bytes=min_free_bytes))
+        binary=native_restic(), limits=RepositoryLimits(command_seconds=30, min_free_bytes=min_free_bytes))
 
 
 def note(tmp_path, phase, **value):
