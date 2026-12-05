@@ -5,6 +5,8 @@ import hashlib
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from types import SimpleNamespace
 import uuid
 
@@ -325,14 +327,20 @@ def test_native_dump_success_and_failure_classification(sandbox,monkeypatch):
     from lattice import snapshot_repository as native
     environment(sandbox);repo=RecordedRepository(sandbox)
     repo.binary=sandbox/'synthetic-restic';repo.kit=sandbox/'synthetic-kit';repo.inherited_fds=();repo.commands=0
-    class Process:
-        def __init__(self,*args,**kwargs):
-            assert scratch.db.execute('SELECT count(*) FROM roots WHERE kind=?',('dump',)).fetchone()[0]==repo.commands
-            kwargs['stdout'].write(b'synthetic dump');kwargs['stdout'].flush()
-            self.returncode=0 if repo.commands==1 else 1
-        def wait(self,**kwargs):return self.returncode
-        def poll(self):return self.returncode
-    monkeypatch.setattr(native.subprocess,'Popen',Process)
+    spawn = subprocess.Popen
+
+    def launch(_command, **kwargs):
+        roots = scratch.db.execute("SELECT ready FROM roots WHERE kind='dump'").fetchall()
+        assert len(roots) == repo.commands
+        assert roots.count((0,)) == 1
+        status = 0 if repo.commands == 1 else 1
+        child = (
+            "import os, sys; os.write(1, b'synthetic dump'); "
+            "os.write(2, b'synthetic diagnostic'); sys.exit(int(sys.argv[1]))"
+        )
+        return spawn([sys.executable, "-B", "-c", child, str(status)], **kwargs)
+
+    monkeypatch.setattr(native.subprocess, "Popen", launch)
     with repo.operation() as lease, closing(scope(sandbox,lease)) as scratch:
         repo.payload_scratch=scratch
         first=Repository.run(repo,['dump','2'*64,'/payload'])
@@ -343,10 +351,13 @@ def test_native_dump_success_and_failure_classification(sandbox,monkeypatch):
         scratch.authorize(authority(scratch));calls=[]
         scratch.retire(dispose=lambda *v:calls.append(v))
         assert calls==[(first,False)]
-        for name,_ in roots:
-            assert (repo.control/name).exists()
-            assert (repo.control/name).with_name('stderr').exists()
-            assert (repo.control/name).with_name('result.json').exists()
+        for name, ready in roots:
+            output = repo.control / name
+            assert output.read_bytes() == b"synthetic dump"
+            assert output.with_name("stderr").read_bytes() == b"synthetic diagnostic"
+            result = document(output.with_name("result.json"))
+            assert result["returncode"] == (0 if ready else 1)
+            assert result["settled"] is True
 
 
 def test_successor_submit_uses_native_root_after_payload_retirement(sandbox,monkeypatch):
@@ -407,9 +418,64 @@ def test_closed_scope_cannot_allocate_and_deadline_keeps_frontier(sandbox,monkey
 def test_operator_reports_completed_retirement_without_recapture(sandbox,monkeypatch):
     from lattice import backup_operator as operator
     request,home,attempt=worker_fixture(sandbox)
-    request['consumer']={'contract_version':'BackupOperatorRequest/1.0','configuration':{'volume_reservation_required':False}}
-    atomic(home/'request.json',request);bridge.record_success(request,home,attempt)
-    monkeypatch.setattr(operator,'verifier_module',lambda:None)
-    monkeypatch.setattr(worker.BackupWorker,'_launch',lambda *a,**k:pytest.fail('completed operator job recaptured'))
-    result=operator.resume(home.parent,JOB)
-    assert result['state']=='complete' and result['payload_retirement']['state']=='retired'
+    from lattice.native_settlement import source as admission_reference
+
+    kit = sandbox / "kit"
+    kit.mkdir()
+    binary = kit / "restic"
+    binary.write_bytes(b"identity fixture, never executed")
+    atomic(kit / "recovery.json", {
+        "repository_id": request["backend"]["repository_id"],
+        "binary_sha256": sha(binary.read_bytes()),
+    })
+    backend = {
+        "kind": bridge.KIND,
+        "repository": request["backend"]["repository"],
+        "control": request["backend"]["control"],
+        "kit": str(kit),
+    }
+    qualification = sandbox / "closure-qualification.json"
+    atomic(qualification, {
+        "contract_version": "IsolatedClosureExperiment/1",
+        "allocation_accounting": {},
+    })
+    reference, _ = admission_reference(qualification)
+    config = {
+        "contract_version": "BackupOperator/1.0",
+        "source": request["source"],
+        "control_root": str(home.parent),
+        "reason": "retained retirement fixture",
+        "worker_limits": {"wall_seconds": 30},
+        "capture_limits": {"min_free_bytes": 1},
+        "max_age_seconds": 3600,
+        "volume_reservation_required": False,
+        "backend": backend,
+        "closure_qualification": str(qualification),
+    }
+    config_path = sandbox / "operator.json"
+    atomic(config_path, config)
+    _, config = operator.configuration(config_path)
+    request.update(
+        backend=bridge.bind(backend, Path(request["source"]), select_baseline=False),
+        code=worker._code(),
+        python={"executable": sys.executable, "version": sys.version, "sqlite": sqlite3.sqlite_version},
+        consumer={
+            "contract_version": "BackupOperatorRequest/1.0",
+            "configuration": config,
+            "closure_qualification": reference,
+            "external_bindings": {str(qualification): reference["sha256"]},
+        },
+    )
+    receipt_path = home / "attempts" / attempt / "result.json"
+    receipt = document(receipt_path)
+    receipt["backend"] = request["backend"]
+    atomic(receipt_path, receipt)
+    atomic(home / "request.json", request)
+    bridge.record_success(request, home, attempt)
+
+    monkeypatch.setattr(worker.BackupWorker, "_launch", lambda *a, **k: pytest.fail("completed operator job recaptured"))
+    result = operator.resume(home.parent, JOB)
+    assert result["control_root"] == str(home.parent)
+    assert result["state"] == "complete"
+    assert result["payload_retirement"]["state"] == "retired"
+    assert not Path(request["source"]).exists()
