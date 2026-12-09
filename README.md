@@ -61,6 +61,22 @@ Service readiness is independent of optional provider installations. `/api/healt
 
 The implemented durable-run control plane and repository cockpit, together with the remaining work required before Lattice can replace provider-native coding surfaces as the ordinary UX, are specified in [`DURABLE-WORK-AND-PRIMARY-UX-PLAN.md`](DURABLE-WORK-AND-PRIMARY-UX-PLAN.md).
 
+## Operator tools over MCP
+
+`python -m lattice.operator_mcp` serves one Lattice service's HTTP API to an MCP host as named tools over stdio. The service remains the authority: every tool call is an ordinary authenticated API request that the service validates. Run one server per service, each with a distinct `--name`.
+
+```bash
+python -m lattice.operator_mcp --name lattice --base-url http://127.0.0.1:9010 --token-file "$HOME/Library/Application Support/Lattice/operator-token"
+```
+
+The read tools are `health`, `routes`, `projects`, `project_invocations`, `invocation`, `invocation_text`, `conversations`, `conversation`, `blob_text` and `api_get`. They issue only GET and carry the MCP read-only hint. `conversation_act`, `cancel_attempt` and `api_post` change state and can start model executions, so a host can approve the two groups separately. `api_get` and `api_post` take a literal path under `/api/` and refuse session and event-stream endpoints; a query travels in `query`, never inside the path.
+
+Large results are paged over their canonical JSON text. A paged result reports `total_characters` and `next_offset`; repeat the call with that offset until `next_offset` is null, and the concatenated `text` is the exact serialized result. The `summary` view of `invocation` names every field it leaves out, and `invocation_text` pages the exact response or compiled prompt.
+
+The operator token and target address are process configuration. They are never tool arguments and never appear in a result. `--token-command` runs a command without a shell and uses its standard output as the token, so a remote service's credential need not be copied to the calling machine. `--host-header` supplies the `Host` value the service admits when it is reached through a forwarder, since a service admits only its loopback host and configured public URL. Plaintext HTTP is admitted only for loopback and tailnet targets (`100.64.0.0/10` and `.ts.net` names); any other target requires HTTPS.
+
+This is a source capability. An environment that imports the current source can run it against any service version, and the service's own API decides which endpoints exist. An installed runtime gains the module at its next upgrade. `tests/test_operator_mcp.py` holds its protocol, boundary and paging checks.
+
 ## Delegated inquiry
 
 Codex conversations can select `response_transport: "native-text"` in their route for ordinary conversation, text or Markdown answers. The official CLI returns native prose without a JSON response wrapper; Lattice binds the final-message file to the completed native turn and constructs its storage envelope locally. This explicit profile supports fresh isolated conversation and declared web research. Structured JSON contracts use the existing structured transport. Changing transport selects a different immutable profile; existing route pins and historical responses remain intact. See [native prose transport](lattice/execution/README.md#codex-native-prose).
