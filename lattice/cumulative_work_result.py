@@ -30,13 +30,13 @@ def _check_target(work, candidate):
             raise ValueError("joined target does not retain the generation admitted by the review")
 
 
-def _result_blob(client, work):
+def read_result_block(work, read_blob):
     block = work["result_block_id"]
     sources = [row for row in work["generated_object"]["sources"] if row["ref"] == f"lattice:block/{block}"]
     if len(sources) != 1:
         raise ValueError("retained work does not uniquely bind its result block")
     digest = sources[0]["sha256"]
-    result = strict_json_loads(client.blob(digest))
+    result = strict_json_loads(read_blob(digest))
     if (not isinstance(result, dict) or result.get("contract_version") != "CumulativeWorkResult/1.0"
             or result.get("work_id") != work["work_id"] or result.get("outcome") != work["state"]
             or result.get("work_revision") != work["revision"] - 1
@@ -45,8 +45,7 @@ def _result_blob(client, work):
             or not isinstance(result.get("evidence_refs"), list)
             or any(not isinstance(ref, str) for ref in result["evidence_refs"])):
         raise ValueError("retained result does not bind the originating work and revision")
-    return {"state": "retained-result", "result_source": {"block_id": block, "sha256": digest}, "result": result,
-            "material_evidence": _material_evidence(work, result["evidence_refs"])}
+    return {"block_id": block, "sha256": digest}, result
 
 
 def _coverage(work):
@@ -57,7 +56,7 @@ def _coverage(work):
     return receipt["candidates"]
 
 
-def _material_evidence(work, refs):
+def material_evidence(work, refs):
     selected = [ref for ref in refs if ref.startswith("octopus:material:")]
     if not selected:
         return []
@@ -101,7 +100,9 @@ def read_result(client, work_id):
                 _check_target(work, candidate)
             report["path"].append({key: work[key] for key in ("work_id", "revision", "state", "current_artifact_id")})
             if work.get("result_block_id"):
-                return report | _result_blob(client, work)
+                source, result = read_result_block(work, client.blob)
+                return report | {"state": "retained-result", "result_source": source, "result": result,
+                                 "material_evidence": material_evidence(work, result["evidence_refs"])}
             resolution = work.get("resolution")
             if not resolution or resolution["mode"] != "reuse":
                 return report | {"state": "no-retained-result", "work_state": work["state"],

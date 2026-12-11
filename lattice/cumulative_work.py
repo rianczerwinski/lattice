@@ -22,12 +22,15 @@ from typing import Any, Callable
 from .canonical import canonical_bytes, generated_object, opaque_id, sha256_bytes, stamp, strict_json_loads
 from .contracts import BlockStatus, ContextBlockCreate, EdgeRelation
 from .cumulative_work_contracts import (
+    MATERIAL_VERSION_PATTERN,
     MAX_WORK_CORPUS_SOURCES,
     MAX_WORK_DISPOSITIONS,
     MAX_WORK_QUERIES,
     WORK_CORPUS_QUERY_TIMEOUT_SECONDS,
     WORK_CORPUS_SEMANTIC_TOP,
     WORK_CORPUS_DELIVERY_LIMIT,
+    WORK_EVIDENCE_PAGE_MAX,
+    WORK_EVIDENCE_PAGE_SIZE,
     cumulative_work_id,
     OctopusSearchResponseV2,
     WorkCandidateDispositionV1,
@@ -41,6 +44,7 @@ from .cumulative_work_contracts import (
     WorkReserveV1,
     WorkWaitV1,
 )
+from .cumulative_work_result import material_evidence, read_result_block
 from .store import LatticeConflict, LatticeNotFound, LatticeStore
 from . import material_corpus
 
@@ -1467,6 +1471,61 @@ class CumulativeWorkRegistry:
             })
         return {"items": items[:limit], "matched": len(items), "returned": min(len(items), limit), "truncated": len(items) > limit}
 
+    def find_material_evidence(
+        self, version_id: str, *, after: str | None = None, limit: int = WORK_EVIDENCE_PAGE_SIZE,
+    ) -> dict[str, Any]:
+        if not re.fullmatch(MATERIAL_VERSION_PATTERN, version_id):
+            raise ValueError("expected an exact Octopus material version")
+        if not 1 <= limit <= WORK_EVIDENCE_PAGE_MAX:
+            raise ValueError(f"result evidence page limit must be between 1 and {WORK_EVIDENCE_PAGE_MAX}")
+        cutoff = None
+        if after is not None:
+            source, _, sequence = after.partition(":")
+            if source != version_id or not re.fullmatch(r"[1-9][0-9]{0,18}", sequence) or int(sequence) >= 2**63:
+                raise ValueError("result evidence cursor must belong to this exact material version")
+            cutoff = int(sequence)
+        # Completed result publications are immutable. Reuse resolutions have
+        # no publication of their own. Seek backward on the existing project
+        # event index, and bound the number of opened result blobs per call.
+        before = "AND e.seq < ?" if cutoff is not None else ""
+        params = (PROJECT_ID, SUBJECT_TYPE, GENERATION_EVENT)
+        with self.store._connect(set_journal_mode=False) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            rows = conn.execute(
+                f"""SELECT e.subject_id AS work_id,e.seq,e.payload_json,a.artifact_id,a.content_sha256,a.generated_json
+                    FROM events e INDEXED BY events_project_seq
+                    LEFT JOIN artifacts a ON a.artifact_id=json_extract(e.payload_json,'$.artifact_id')
+                    WHERE e.project_id=? AND e.subject_type=? AND e.event_type=?
+                      AND json_extract(e.payload_json,'$.action')='completed' {before}
+                    ORDER BY e.seq DESC LIMIT ?""",
+                (*params, limit + 1) if cutoff is None else (*params, cutoff, limit + 1),
+            ).fetchall()
+        ref = f"octopus:material:{version_id}"
+        items = []
+        for row in rows[:limit]:
+            try:
+                current = self._decode_current(row)
+                document = current["document"]
+                if document["work_id"] != row["work_id"] or document["state"] != "completed":
+                    raise ValueError("completed publication has a different work identity or state")
+                source, result = read_result_block(document, self.store.blobs.get)
+                if ref not in result["evidence_refs"]:
+                    continue
+                work = document | {"coverage_receipt": self._read_coverage(document)}
+                items.append({
+                    "work_id": row["work_id"], "revision": document["revision"],
+                    "artifact_id": current["artifact_id"], "title": document["title"],
+                    "result_kind": result["result_kind"], "result_source": source,
+                    "evidence": material_evidence(work, [ref])[0],
+                })
+            except (LatticeConflict, KeyError, OSError, TypeError, ValueError) as error:
+                raise LatticeConflict(f"cannot verify completed result for {row['work_id']}: {error}") from error
+        return {
+            "contract_version": "CumulativeWorkMaterialEvidencePage/1.0",
+            "version_id": version_id, "items": items, "examined": min(len(rows), limit),
+            "next_after": f"{version_id}:{rows[limit - 1]['seq']}" if len(rows) > limit else None,
+        }
+
     def status(self) -> dict[str, Any]:
         with self.store._connect() as conn:
             rows = self._current_rows(conn)
@@ -1493,5 +1552,6 @@ class CumulativeWorkRegistry:
             "coverage_requires_active_search_requests": True,
             "coverage_dispute": True,
             "registry_preflight": True,
+            "material_result_evidence": True,
         }
 

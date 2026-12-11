@@ -16,7 +16,7 @@ import pytest
 
 from lattice.canonical import canonical_bytes, sha256_bytes
 from lattice.cumulative_work import CumulativeWorkRegistry
-from lattice.cumulative_work_contracts import WorkCorpusPolicyV1, WorkMaterialSourceV1, WorkProposalV1, cumulative_work_id
+from lattice.cumulative_work_contracts import WorkCorpusPolicyV1, WorkFinishV1, WorkMaterialSourceV1, WorkProposalV1, WorkRelation, cumulative_work_id
 from lattice import material_corpus
 from lattice.store import LatticeConflict
 from lattice.recovery_references import referenced_blob_digests
@@ -130,6 +130,93 @@ def test_union_keeps_material_and_conversation_identities_separate(lattice_env):
             (item['work_id'],))}
     assert targets == {('octopus-conversation', 'octopus:conversation:conversation-a'),
                        ('octopus-material', 'octopus:material:mver_' + 'a' * 64)}
+
+
+def test_material_evidence_lookup_checks_completed_citations_through_operator_routes(lattice_env, monkeypatch, capsys):
+    from fastapi.testclient import TestClient
+
+    from lattice.cli import main
+    from lattice.client import LatticeClient
+    from lattice.security import ensure_cli_token
+    from lattice.server import create_app
+
+    store = lattice_env['store']
+    registry = CumulativeWorkRegistry(store, success_search(), material_search)
+    version = 'mver_' + 'a' * 64
+    other_version = 'mver_' + 'c' * 64
+    ref = f'octopus:material:{version}'
+
+    def finish(key, refs, kind, *, outcome='completed'):
+        request = material_proposal(key).model_copy(update={'title': key, 'objective': f'Check independent evidence: {key}'})
+        item = registry.propose(request)
+        assert ref in {candidate['candidate_ref'] for candidate in item['coverage_receipt']['candidates']}
+        item = registry.reserve(item['work_id'], reserve_request(item))
+        return registry.finish(item['work_id'], WorkFinishV1(
+            expected_revision=item['revision'], lease_id=item['lease']['lease_id'], outcome=outcome,
+            result_kind=kind, summary='Retained test evidence', content='Retained result text', evidence_refs=refs,
+        ))
+
+    original = finish('original citation', [ref], 'negative-result')
+    finish('coverage only', [f'octopus:material:{other_version}'], 'result')
+    finish('failed work', [ref], 'failure', outcome='failed')
+    reuse = registry.propose(material_proposal('uses original by utility').model_copy(
+        update={'objective': 'Check independent evidence: original citation'},
+    ))
+    target = f"work:{original['work_id']}"
+    reuse = registry.reserve(reuse['work_id'], reserve_request(reuse, relations={target: WorkRelation.satisfies}))
+    assert reuse['reservation_outcome'] == 'reused'
+    token = ensure_cli_token(lattice_env['config'].operator_token)
+    host = '127.0.0.1:9010'
+    headers = {'Authorization': f'Bearer {token}'}
+    path = '/api/v1/work/evidence'
+
+    with TestClient(create_app(lattice_env['config']), base_url=f'http://{host}') as http:
+        assert http.get(path, params={'version_id': version}).status_code in (401, 403)
+        assert http.get('/api/v1/work/status', headers=headers).json()['material_result_evidence'] is True
+        first = http.get(path, headers=headers, params={'version_id': version, 'limit': 1}).json()
+        assert first['examined'] == 1 and first['items'] == [] and first['next_after']
+        cursor = first['next_after']
+        assert http.get(path, headers=headers, params={'version_id': other_version, 'after': cursor}).status_code == 422
+        assert http.get(path, headers=headers, params={'version_id': version, 'limit': 17}).status_code == 422
+
+        latest = finish('arrives between pages', [ref], 'result')
+        before = registry.list()
+        second = http.get(path, headers=headers, params={'version_id': version, 'limit': 1, 'after': cursor}).json()
+        assert second['examined'] == 1 and second['next_after'] is None
+        hit, = second['items']
+        assert hit['work_id'] == original['work_id'] and hit['result_kind'] == 'negative-result'
+        assert hit['result_source']['block_id'] == original['result_block_id']
+        assert hit['evidence'] == {'ref': ref, 'version_id': version, 'binding': 'retained-coverage',
+                                   'scope': 'canon', 'sha256': 'b' * 64}
+
+        def existing_client(*, provision_token):
+            assert provision_token is False
+            return LatticeClient(f'http://{host}', token, host)
+
+        def request(_self, method, path):
+            assert method == 'GET' and path.startswith('/api/v1/work/evidence?')
+            response = http.get(path, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        monkeypatch.setattr(LatticeClient, 'from_environment', staticmethod(existing_client))
+        monkeypatch.setattr(LatticeClient, '_request', request)
+        with pytest.raises(SystemExit) as exit_code:
+            main(['work', 'evidence', version, '--json'])
+        assert exit_code.value.code == 0
+        page = json.loads(capsys.readouterr().out)
+        assert [row['work_id'] for row in page['items']] == [latest['work_id'], original['work_id']]
+        assert page['examined'] == 3 and page['next_after'] is None
+        assert registry.list() == before
+
+        unbound = http.get(path, headers=headers, params={'version_id': other_version}).json()['items']
+        assert len(unbound) == 1 and unbound[0]['evidence']['binding'] == 'not-in-original-coverage'
+        absent = http.get(path, headers=headers, params={'version_id': 'mver_' + 'f' * 64}).json()
+        assert absent['examined'] == 3 and absent['items'] == [] and absent['next_after'] is None
+        blob = store.blobs.path_for(hit['result_source']['sha256'])
+        blob.write_bytes(blob.read_bytes() + b' ')
+        damaged = http.get(path, headers=headers, params={'version_id': version, 'after': cursor})
+        assert damaged.status_code == 409 and original['work_id'] in damaged.json()['detail']
 
 
 @pytest.mark.parametrize('fault', ['page', 'evaluation', 'semantic', 'space', 'scope', 'digest', 'counts', 'coverage', 'cap', 'malformed'])

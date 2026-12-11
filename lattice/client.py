@@ -161,6 +161,16 @@ class LatticeClient:
     def work_get(self, work_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/v1/work/{urllib.parse.quote(work_id, safe='')}")
 
+    def work_material_evidence(self, version_id: str, *, after: str | None = None) -> dict[str, Any]:
+        params = {"version_id": version_id}
+        if after is not None:
+            params["after"] = after
+        value = self._request("GET", "/api/v1/work/evidence?" + urllib.parse.urlencode(params))
+        if (not isinstance(value, dict) or value.get("contract_version") != "CumulativeWorkMaterialEvidencePage/1.0"
+                or value.get("version_id") != version_id):
+            raise LatticeClientError("result evidence page does not bind the requested material version")
+        return value
+
     def work_action(self, work_id: str, action: str, request: Any) -> dict[str, Any]:
         from .cumulative_work_contracts import (
             MAX_WORK_CORPUS_SOURCES, MAX_WORK_QUERIES, WORK_MATERIAL_COLLECTION_STEP_TIMEOUT_SECONDS,

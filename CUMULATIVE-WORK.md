@@ -257,6 +257,12 @@ With an older installed CLI, open `lattice work show WORK_ID --json`. When the w
 
 For an `octopus:material:VERSION` citation, `work result` includes the scope and digest from its original coverage when available. With an older CLI, find that binding in the original coverage receipt. If the result cites material added later, check its retained evidence declaration. Open the exact version with `octopus-materials show VERSION --scope SCOPE` and `octopus-materials open VERSION --scope SCOPE --output NEW_FILE`, using a currently authorized scope. Compare the bytes with the saved digest when one was recorded. The material reader checks current access. These reads require no new proposal, reservation or coverage query.
 
+### Find completed research from an exact source
+
+When the installed `lattice work status --json` reports `material_result_evidence`, start from a version you can open through Octopus. Run `lattice work evidence VERSION --json`, then `lattice work result WORK_ID --json` for a promising hit. The lookup verifies completed result publications and matches exact material citations. A search candidate that the result never cited is excluded. Utility reuse records resolve to their original publication, so an accepted result is listed once. A saved negative result can also cite a source.
+
+Continue with `--after NEXT_AFTER` and the same version until `next_after` is null. The page limit counts completed results examined, so a page with no citations can still have more results to check. Read errors fail the page visibly. A citation outside its original coverage is labelled `not-in-original-coverage`. Recheck current access and any original digest in Octopus before relying on evidence. This lookup answers which completed results cite the source. Use proposal preflight to assess whether a saved result satisfies a new purpose.
+
 ## Deliberately invalid fixture
 
 This review is invalid because it omits a candidate from the bound coverage receipt:

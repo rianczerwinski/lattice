@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from .cumulative_work import CumulativeWorkRegistry
 from .cumulative_work_contracts import (
+    MATERIAL_VERSION_PATTERN,
+    WORK_EVIDENCE_PAGE_MAX,
+    WORK_EVIDENCE_PAGE_SIZE,
     WorkCheckpointV1,
     WorkClaimV1,
     WorkDisputeCoverageV1,
@@ -45,6 +48,17 @@ def cumulative_work_router(store: LatticeStore) -> APIRouter:
     @router.get("/status")
     async def status():
         return await asyncio.to_thread(registry.status)
+
+    @router.get("/evidence")
+    async def find_material_evidence(
+        version_id: str = Query(pattern=MATERIAL_VERSION_PATTERN),
+        after: str | None = Query(default=None, max_length=89),
+        limit: int = Query(default=WORK_EVIDENCE_PAGE_SIZE, ge=1, le=WORK_EVIDENCE_PAGE_MAX),
+    ):
+        try:
+            return await asyncio.to_thread(registry.find_material_evidence, version_id, after=after, limit=limit)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @router.get("/{work_id}")
     async def inspect(work_id: str):

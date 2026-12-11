@@ -40,6 +40,13 @@ def _display(value, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(value, ensure_ascii=False, indent=2))
         return
+    if isinstance(value, dict) and value.get("contract_version") == "CumulativeWorkMaterialEvidencePage/1.0":
+        for item in value["items"]:
+            print(f"{item['work_id']}  [{item['result_kind']}]  {item['title']}")
+        print(f"Examined {value['examined']} completed results. Found {len(value['items'])} citations on this page.")
+        if value["next_after"] is not None:
+            print(f"More results to check. Continue with --after {value['next_after']}")
+        return
     if isinstance(value, dict) and "items" in value:
         if value.get("contract_version") == "CumulativeWorkRegistryPreflight/1.0":
             print("Saved work candidates. Corpus coverage and reservation are unchecked.")
@@ -111,6 +118,10 @@ def command(args) -> int:
         client = LatticeClient.from_environment(provision_token=False)
         _display(client.work_preflight(value, limit=args.limit), as_json=args.json)
         return 0
+    if action == "evidence":
+        client = LatticeClient.from_environment(provision_token=False)
+        _display(client.work_material_evidence(args.version_id, after=args.after), as_json=args.json)
+        return 0
     client = LatticeClient.from_environment()
     if action == "status":
         result = client.work_status()
@@ -153,6 +164,12 @@ def add_parser(subparsers) -> None:
     result.add_argument("work_id")
     result.add_argument("--json", action="store_true")
     result.set_defaults(handler=command)
+
+    evidence = actions.add_parser("evidence", help="find completed results citing an exact Octopus material version")
+    evidence.add_argument("version_id")
+    evidence.add_argument("--after", help="continue from the previous evidence page")
+    evidence.add_argument("--json", action="store_true")
+    evidence.set_defaults(handler=command)
 
     preflight = actions.add_parser("preflight", help="find prior work without collecting corpus coverage")
     preflight.add_argument("--request", required=True, help="CumulativeWorkProposal/1.0 JSON file")
