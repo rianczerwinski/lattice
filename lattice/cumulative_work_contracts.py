@@ -200,6 +200,11 @@ class OctopusSearchResponseV2(BaseModel):
         return self
 
 
+class WorkCoverageSourceV1(StrictModel):
+    work_id: str = Field(pattern=r"^work_[0-9a-f]{40}$")
+    coverage_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class WorkProposalV1(StrictModel):
     contract_version: Literal["CumulativeWorkProposal/1.0"] = "CumulativeWorkProposal/1.0"
     idempotency_key: str = Field(min_length=8, max_length=300, pattern=r"^[^\x00-\x1f\x7f]+$")
@@ -212,6 +217,14 @@ class WorkProposalV1(StrictModel):
     proposed_by: str = Field(min_length=1, max_length=500, pattern=r"^[^\x00-\x1f\x7f]+$")
     corpus: WorkCorpusPolicyV1 = Field(default_factory=WorkCorpusPolicyV1)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    reuse_coverage: WorkCoverageSourceV1 | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        result = handler(self)
+        if self.reuse_coverage is None:
+            result.pop("reuse_coverage", None)
+        return result
 
     @field_validator("search_queries", "scope_refs")
     @classmethod

@@ -1077,6 +1077,138 @@ def test_collection_age_includes_later_query_delay(lattice_env, monkeypatch):
     assert item["coverage"]["collection_started_epoch"] == 1_000_000
 
 
+@pytest.mark.parametrize('original_status', ['active', 'disputed', 'expired', 'disputed_receipt'])
+def test_followup_reuses_fresh_conversation_search_in_original_receipt(lattice_env, monkeypatch, original_status):
+    from lattice.canonical import canonical_bytes, sha256_bytes
+    from lattice.contracts import BlockStatus
+
+    clock = [1_000_000]
+    requests = []
+    monkeypatch.setattr('lattice.cumulative_work.time.time', lambda: clock[0])
+
+    def search(query, top):
+        requests.append(query)
+        request = {'query': query, 'proposal_max_results_per_query': top}
+        result = successful_search([{'conversation_id': query, 'title': query}])(query, top)
+        return {**result, 'request': request, 'request_sha256': sha256_bytes(canonical_bytes(request))}
+
+    store = lattice_env['store']
+    registry = CumulativeWorkRegistry(store, search)
+    earlier = proposal('followup-coverage-source')
+    earlier.search_queries = ['original query', 'earlier only']
+    first = registry.propose(earlier)
+    original = first['coverage_receipt']['generated_object']['sources'][1]
+    original_block = original['ref'].removeprefix('lattice:block/')
+    clock[0] += 10
+    replacement = registry.refresh(first['work_id'], expected_revision=first['revision'])
+    assert first['coverage']['sha256'] != replacement['coverage']['sha256']
+    if original_status == 'disputed':
+        store.set_block_status(original_block, BlockStatus.disputed)
+    if original_status == 'expired':
+        clock[0] += 51
+    next_task = proposal('followup-coverage-receiver', subject='later research')
+    next_task.search_queries = ['original query', 'new question']
+    next_task.corpus.max_coverage_age_seconds = 60
+    next_task = WorkProposalV1.model_validate({**next_task.model_dump(), 'reuse_coverage': {
+        'work_id': first['work_id'], 'coverage_sha256': first['coverage']['sha256'],
+    }})
+    requests.clear()
+    second = registry.propose(next_task)
+    receipt = second['coverage_receipt']
+    assert second['state'] == 'proposed' and second['lease'] is None
+    assert receipt['complete'] is True
+    if original_status in ('disputed', 'expired'):
+        assert requests == ['original query', 'new question']
+        assert 'borrowed_from' not in receipt and receipt['collection_started_epoch'] == clock[0]
+        return
+
+    assert requests == ['new question']
+    assert receipt['borrowed_from'] == {
+        'work_id': first['work_id'],
+        'coverage': {key: first['coverage'][key] for key in ('block_id', 'sha256')},
+        'observations': [{'block_id': original_block, 'sha256': original['sha256']}],
+    }
+    assert receipt['generated_object']['sources'][-1] == {
+        'ref': 'lattice:block/' + first['coverage']['block_id'],
+        'sha256': first['coverage']['sha256'], 'revision': None,
+    }
+    assert receipt['search_request_blocks'][0] == first['coverage_receipt']['search_request_blocks'][0]
+    assert receipt['collection_started_epoch'] == 1_000_000
+    assert any(candidate['work_id'] == first['work_id'] and candidate['revision'] == replacement['revision']
+               for candidate in receipt['candidates'] if candidate['source'] == 'work-registry')
+    requests.clear()
+    resumed = registry.refresh(second['work_id'], expected_revision=second['revision'], reuse_completed=True)
+    assert requests == [] and resumed['coverage_receipt']['borrowed_from'] == receipt['borrowed_from']
+    challenged = (first['coverage']['block_id'] if original_status == 'disputed_receipt'
+                  else receipt['search_request_blocks'][0]['block_id'])
+    store.set_block_status(challenged, BlockStatus.disputed)
+    with pytest.raises(LatticeConflict, match='evidence changed'):
+        registry.reserve(resumed['work_id'], reserve_request(resumed))
+    updated = registry.refresh(resumed['work_id'], expected_revision=resumed['revision'], reuse_completed=True)
+    assert requests == ['original query'] and 'borrowed_from' not in updated['coverage_receipt']
+
+
+def test_followup_refuses_an_unbound_coverage_digest_before_search(lattice_env):
+    requests = []
+
+    def search(query, top):
+        requests.append(query)
+        return successful_search()(query, top)
+
+    registry = CumulativeWorkRegistry(lattice_env['store'], search)
+    first = registry.propose(proposal('followup-wrong-source'))
+    other = registry.propose(proposal('followup-different-source'))
+    request = proposal('followup-wrong-digest').model_dump()
+    request['reuse_coverage'] = {'work_id': first['work_id'], 'coverage_sha256': other['coverage']['sha256']}
+    requests.clear()
+    with pytest.raises(LatticeConflict, match='unavailable coverage source'):
+        registry.propose(WorkProposalV1.model_validate(request))
+    assert requests == []
+
+
+def test_authenticated_proposal_reuse_uses_normal_cli_without_searching_same_query(lattice_env, tmp_path, monkeypatch, capsys):
+    from argparse import ArgumentParser
+    from lattice.canonical import canonical_bytes, sha256_bytes
+    from lattice.client import LatticeClient
+    from lattice.cumulative_work import OctopusCorpusSearch
+    from lattice.cumulative_work_cli import add_parser
+
+    requests = []
+
+    def search(self, query, top):
+        requests.append(query)
+        request = self.request_for(query, top)
+        return {**successful_search()(query, top), 'request': request,
+                'request_sha256': sha256_bytes(canonical_bytes(request))}
+
+    monkeypatch.setattr(OctopusCorpusSearch, '__call__', search)
+    token = ensure_cli_token(lattice_env['config'].operator_token)
+    headers = {'Authorization': f'Bearer {token}', 'Host': '127.0.0.1:9010'}
+    parser = ArgumentParser()
+    add_parser(parser.add_subparsers(dest='operation', required=True))
+    with TestClient(create_app(lattice_env['config']), base_url='http://127.0.0.1:9010', headers=headers) as http:
+        def local_request(self, method, path, payload=None, **_kwargs):
+            response = http.request(method, path, json=payload)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        client = LatticeClient('http://127.0.0.1:9010', token, '127.0.0.1:9010')
+        monkeypatch.setattr(LatticeClient, 'from_environment', lambda: client)
+        monkeypatch.setattr(LatticeClient, '_request', local_request)
+        first = client.work_propose(proposal('http-followup-source'))
+        request = proposal('http-followup-receiver', subject='new purpose').model_dump(mode='json')
+        request['reuse_coverage'] = {'work_id': first['work_id'], 'coverage_sha256': first['coverage']['sha256']}
+        path = tmp_path / 'followup.json'
+        path.write_text(json.dumps(request))
+        args = parser.parse_args(['work', 'propose', '--request', str(path), '--json'])
+        requests.clear()
+        assert args.handler(args) == 0
+        followup = json.loads(capsys.readouterr().out)
+        assert followup['coverage_receipt']['borrowed_from']['coverage']['sha256'] == first['coverage']['sha256']
+        assert followup['coverage_receipt']['complete'] is True and followup['lease'] is None
+        assert requests == []
+
+
 def test_cli_coverage_repair_retains_only_matching_complete_observations(lattice_env, monkeypatch, tmp_path, capsys):
     from argparse import ArgumentParser
     from lattice.canonical import canonical_bytes, sha256_bytes

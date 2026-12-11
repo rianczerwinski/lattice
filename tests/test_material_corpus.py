@@ -51,6 +51,27 @@ def material_proposal(key, *, union=False):
     return WorkProposalV1.model_validate(value)
 
 
+def test_followup_rechecks_material_scope_even_for_the_same_material_query(lattice_env):
+    searches = []
+
+    def search(query, top, source):
+        searches.append((query, source.scopes))
+        return material_search(query, top, source)
+
+    search.request_for = material_corpus.OctopusMaterialSearch.request_for
+    registry = CumulativeWorkRegistry(lattice_env['store'], material_search=search)
+    original = registry.propose(material_proposal('material-donor-scope'))
+    request = material_proposal('material-followup-scope').model_dump(mode='json')
+    request['reuse_coverage'] = {
+        'work_id': original['work_id'], 'coverage_sha256': original['coverage']['sha256'],
+    }
+    searches.clear()
+    followup = registry.propose(WorkProposalV1.model_validate(request))
+    assert searches == [(request['search_queries'][0], ['canon'])]
+    assert followup['coverage_receipt']['complete'] is True
+    assert 'borrowed_from' not in followup['coverage_receipt']
+
+
 def test_old_policy_serialization_is_unchanged_and_material_scopes_are_explicit():
     assert WorkCorpusPolicyV1().model_dump(mode='json') == {
         'sources': ['octopus'], 'required': True, 'max_results_per_query': 200, 'max_coverage_age_seconds': 3600}

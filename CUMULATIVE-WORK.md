@@ -89,6 +89,16 @@ Each coverage collection retains its request before dispatch and each completed 
 
 When `lattice work status --json` advertises `material_partial_discovery`, an exact `VECTOR_INDEX_PENDING` from the installed material client allows independently scoped lexical observations. The combined refusal and each text request and response remain in the work record. The candidates can be opened and reviewed while the proposal reports incomplete coverage. Required semantic coverage still blocks reservation. Resume an interrupted collection with the original proposal. After the vectors are available, refresh the published receipt to check the newly available coverage.
 
+### Carry forward a search for a follow-up task
+
+When `lattice work status --json` advertises `coverage_reuse_from_work`, a new proposal can name one saved coverage receipt in `reuse_coverage`. Read the earlier work with `lattice work show WORK_ID --json` and copy its `work_id` and `coverage.sha256` into that field:
+
+```json
+{"reuse_coverage":{"work_id":"WORK_ID","coverage_sha256":"SAVED_COVERAGE_SHA256"}}
+```
+
+Declare the follow-up's own purpose, queries, libraries and freshness as usual. Lattice opens the named active receipt even if its owner has since refreshed. It carries forward complete, still-fresh conversation searches whose requests and endpoint match. Changed, disputed and expired observations are collected again. Material searches use their ordinary access-checked route. The new work keeps the original observation dates and names the exact earlier receipt and observations in `coverage_receipt.borrowed_from`. Lattice still ranks the current registry and requires a separate decision about whether prior work satisfies the new utility. If a cited receipt, response or request is disputed before reservation, refresh with `reuse_completed` to retain the remaining eligible evidence.
+
 Save the complete proposal as `proposal.json`, then resolve it:
 
 ```text

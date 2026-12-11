@@ -607,6 +607,8 @@ class CumulativeWorkRegistry:
         raw_request = canonical_bytes(proposal)
         request_sha = sha256_bytes(raw_request)
         work_id = cumulative_work_id(value.idempotency_key)
+        if value.reuse_coverage is not None and value.reuse_coverage.work_id == work_id:
+            raise LatticeConflict('a follow-up proposal must name a different coverage source')
         created = False
         with self.store.transaction() as conn:
             self._ensure_project(conn)
@@ -723,18 +725,23 @@ class CumulativeWorkRegistry:
                           predecessor=current, event_payload={"coverage_dispute": dispute})
         return self.get(work_id)
 
-    def _prior_completed_observations(self, document):
-        if document['coverage'] is None:
+    def _prior_completed_observations(self, document, coverage, *, direct_only=False):
+        if coverage is None or coverage['contract_version'] != 'CumulativeWorkCoverage/3.0':
             return {}
-        coverage = self._read_coverage(document)
-        if coverage['contract_version'] != 'CumulativeWorkCoverage/3.0':
-            return {}
-        sources = coverage['generated_object']['sources']
+        sources = self._collection_sources(coverage)
         if len(sources) > 1 + 2 * MAX_WORK_CORPUS_SOURCES * MAX_WORK_QUERIES:
             raise LatticeConflict('retained coverage exceeds the declared observation limit')
         prefix = 'lattice:cumulative-work-observation/' + document['work_id'] + '/'
+        borrowed = coverage.get('borrowed_from')
+        imported = {row['block_id']: row['sha256'] for row in borrowed['observations']} if borrowed else {}
         matches = {}
         with self.store._connect() as conn:
+            source_active = True
+            if borrowed and not direct_only:
+                try:
+                    self._require_active_coverage_evidence(conn, [borrowed['coverage']])
+                except LatticeConflict:
+                    source_active = False
             for reference in sources:
                 kind, _, block_id = reference['ref'].partition('/')
                 if kind != 'lattice:block':
@@ -746,15 +753,19 @@ class CumulativeWorkRegistry:
                     AND s.status='active' ''', (block_id, PROJECT_ID)).fetchone()
                 if row is None:
                     continue
-                if not row['source_ref'].startswith(prefix) or row['content_sha256'] != reference['sha256']:
+                direct = row['source_ref'].startswith(prefix)
+                if (row['content_sha256'] != reference['sha256']
+                        or not direct and imported.get(block_id) != reference['sha256']):
                     raise LatticeConflict('retained corpus observation differs from the prior coverage binding')
+                if not direct and (direct_only or not source_active):
+                    continue
                 hints = strict_json_loads(row['transformation_json'])
                 if hints.get('http_status') == 200:
                     matches.setdefault((hints['query'], hints['request_sha256']), []).append(dict(row))
         return matches
 
-    def _borrow_observation(self, conn, rows, intent, proposal, validate, *, lexical):
-        refreshed_intent = {key: value for key, value in intent.items() if key != 'revision'}
+    def _borrow_observation(self, conn, rows, intent, proposal, validate, *, lexical, source_work):
+        refreshed_intent = {key: value for key, value in intent.items() if key not in ('revision', 'work_id')}
         for row in rows:
             status = conn.execute('SELECT status FROM block_status WHERE block_id=?', (row['block_id'],)).fetchone()
             if status is None or status['status'] != 'active':
@@ -769,8 +780,15 @@ class CumulativeWorkRegistry:
                 continue
             captured = strict_json_loads(self.store.blobs.get(fact['sha256']))
             captured_revision = captured.pop('revision', None)
-            if (type(captured_revision) is not int or not 1 <= captured_revision < intent['revision']
+            captured_work = captured.pop('work_id', None)
+            if (type(captured_revision) is not int or captured_revision < 1
                     or canonical_bytes(captured) != canonical_bytes(refreshed_intent)):
+                continue
+            if captured_work == intent['work_id']:
+                if captured_revision >= intent['revision']:
+                    continue
+            elif (source_work is None or captured_work != source_work or intent['source'] != 'octopus'
+                  or not row['source_ref'].startswith('lattice:cumulative-work-observation/' + source_work + '/')):
                 continue
             if (saved.get('query') != intent['query'] or saved.get('http_status') != 200
                     or canonical_bytes(saved.get('request')) != canonical_bytes(intent['request'])
@@ -783,8 +801,30 @@ class CumulativeWorkRegistry:
                 return saved, {'block_id': row['block_id'], 'sha256': row['content_sha256']}, epoch
         return None
 
+    def _coverage_source(self, work_id, digest):
+        """Resolve the named immutable receipt even if its owner has refreshed."""
+        with self.store._connect(set_journal_mode=False) as conn:
+            conn.execute('PRAGMA query_only=ON')
+            row = conn.execute("""SELECT e.subject_id AS work_id,e.seq,e.payload_json,
+                                         a.artifact_id,a.content_sha256,a.generated_json
+                FROM events e INDEXED BY events_subject_seq
+                LEFT JOIN artifacts a ON a.artifact_id=json_extract(e.payload_json,'$.artifact_id')
+                WHERE e.subject_type=? AND e.subject_id=? AND e.event_type=? AND e.project_id=?
+                  AND json_extract(e.payload_json,'$.action')='coverage-refreshed'
+                  AND json_extract(e.payload_json,'$.coverage_sha256')=?
+                ORDER BY e.seq DESC LIMIT 1""", (SUBJECT_TYPE, work_id, GENERATION_EVENT, PROJECT_ID, digest)).fetchone()
+            if row is None:
+                raise LatticeConflict('follow-up names an unavailable coverage source')
+            document = self._decode_current(row)['document']
+            if not document['coverage'] or document['coverage']['sha256'] != digest:
+                raise LatticeConflict('follow-up coverage source disagrees with its publication')
+            self._require_active_coverage_evidence(conn, [{
+                'block_id': document['coverage']['block_id'], 'sha256': digest,
+            }])
+            return document
+
     def _observe_search(self, work_id, expected_revision, proposal, source, query, blocked_by=None, *, lexical=False,
-                        retained_rows=None):
+                        retained_rows=None, source_work=None):
         material = not isinstance(source, str)
         searcher = self.material_search if material else self.corpus_search
         top = proposal.corpus.max_results_per_query
@@ -829,7 +869,7 @@ class CumulativeWorkRegistry:
             if retained_rows:
                 key_for_reuse = (query, sha256_bytes(canonical_bytes(request)))
                 carried = self._borrow_observation(conn, retained_rows.get(key_for_reuse, ()), intent, proposal,
-                                                   validate, lexical=lexical)
+                                                   validate, lexical=lexical, source_work=source_work)
                 if carried is not None:
                     return carried
             started = int(time.time())
@@ -864,7 +904,26 @@ class CumulativeWorkRegistry:
         if before["state"] in TERMINAL_STATES:
             raise LatticeConflict("terminal cumulative work cannot refresh its admission coverage")
         proposal = WorkProposalV1.model_validate(before["intent"])
-        retained_rows = self._prior_completed_observations(before) if reuse_completed else {}
+        prior_coverage = self._read_coverage(before) if reuse_completed and before['coverage'] else None
+        retained_rows = self._prior_completed_observations(before, prior_coverage)
+        source_work = None
+        source_coverage = None
+        source_ids = set()
+        if proposal.reuse_coverage is not None:
+            source_work = proposal.reuse_coverage.work_id
+            if before['coverage'] is None:
+                donor = self._coverage_source(source_work, proposal.reuse_coverage.coverage_sha256)
+                source_coverage = {key: donor['coverage'][key] for key in ('block_id', 'sha256')}
+                imports = self._prior_completed_observations(donor, self._read_coverage(donor), direct_only=True)
+                for key, group in imports.items():
+                    retained_rows.setdefault(key, []).extend(group)
+            elif prior_coverage is not None:
+                borrowed_from = prior_coverage.get('borrowed_from')
+                if borrowed_from is not None:
+                    source_coverage = borrowed_from['coverage']
+            source_prefix = 'lattice:cumulative-work-observation/' + source_work + '/'
+            source_ids = {row['block_id'] for group in retained_rows.values() for row in group
+                          if row['source_ref'].startswith(source_prefix)}
         # This boundary precedes every contributing observation, including slow
         # earlier queries. Publication cannot make the recovery evidence younger.
         collection_started_epoch = int(time.time())
@@ -875,7 +934,7 @@ class CumulativeWorkRegistry:
             lexical_blocked_by = None
             for query in proposal.search_queries:
                 observation = self._observe_search(work_id, expected_revision, proposal, source, query, blocked_by,
-                                                   retained_rows=retained_rows)
+                                                   retained_rows=retained_rows, source_work=source_work)
                 observations.append(observation)
                 status = observation[0].get('http_status')
                 if blocked_by is None and (status is None or status >= 500):
@@ -885,7 +944,8 @@ class CumulativeWorkRegistry:
                     lexical_fallback = True
                 if lexical_fallback and status != 200:
                     partial = self._observe_search(work_id, expected_revision, proposal, source, query,
-                                                   lexical_blocked_by, lexical=True, retained_rows=retained_rows)
+                                                   lexical_blocked_by, lexical=True, retained_rows=retained_rows,
+                                                   source_work=source_work)
                     observations.append(partial)
                     partial_status = partial[0].get('http_status')
                     if lexical_blocked_by is None and (partial_status is None or partial_status >= 500):
@@ -906,7 +966,11 @@ class CumulativeWorkRegistry:
                 raise LatticeConflict("cumulative-work revision changed while corpus coverage was being gathered")
             response_blocks = [item[1] for item in observations]
             request_blocks = [self._search_request_block(item[0]) for item in observations]
-            self._require_active_coverage_evidence(conn, [*response_blocks, *request_blocks])
+            borrowed = [block for block in response_blocks if block['block_id'] in source_ids]
+            if borrowed and source_coverage is None:
+                raise LatticeConflict('borrowed coverage observation has no source receipt')
+            self._require_active_coverage_evidence(conn, [*response_blocks, *request_blocks,
+                                                          *([source_coverage] if borrowed else [])])
             registry = self._registry_candidates(conn, document, exclude_work_id=work_id)
             registry_snapshot = {
                 "contract_version": "CumulativeWorkRegistrySnapshot/1.0",
@@ -958,6 +1022,12 @@ class CumulativeWorkRegistry:
             if reuse_completed:
                 prior_ids = {row['block_id'] for group in retained_rows.values() for row in group}
                 coverage_body['reused_observations'] = [block for block in response_blocks if block['block_id'] in prior_ids]
+            if borrowed:
+                coverage_body['borrowed_from'] = {'work_id': source_work, 'coverage': source_coverage,
+                                                 'observations': borrowed}
+            sources = [self._block_source(registry_block), *(self._block_source(block) for block in response_blocks)]
+            if borrowed:
+                sources.append(self._block_source(source_coverage))
             coverage_document = {
                 "generated_object": generated_object(
                     kind="lattice.cumulative-work-coverage",
@@ -965,7 +1035,7 @@ class CumulativeWorkRegistry:
                     schema_version=3,
                     role="snapshot",
                     subject=f"{work_id}:coverage:{document['revision'] + 1}",
-                    sources=[self._block_source(registry_block), *(self._block_source(block) for block in response_blocks)],
+                    sources=sources,
                 ),
                 **coverage_body,
             }
@@ -1010,6 +1080,8 @@ class CumulativeWorkRegistry:
             raise LatticeConflict("cumulative-work coverage receipt is malformed")
         if value.get("work_id") != document["work_id"] or sha256_bytes(raw) != coverage["sha256"]:
             raise LatticeConflict("cumulative-work coverage receipt does not bind this work item")
+        if value.get('borrowed_from'):
+            self._collection_sources(value)
         return value
 
     @staticmethod
@@ -1034,8 +1106,21 @@ class CumulativeWorkRegistry:
             raise LatticeConflict('retained search request digest does not match its original evidence')
         return True
 
-    def _reservation_evidence(self, document, coverage):
+    def _collection_sources(self, coverage):
         sources = coverage['generated_object']['sources']
+        borrowed = coverage.get('borrowed_from')
+        if not borrowed:
+            return sources
+        observation_refs = {(row['ref'], row['sha256']) for row in sources[1:-1]}
+        if (len(sources) < 3 or sources[-1] != self._block_source(borrowed['coverage'])
+                or not borrowed['observations']
+                or any((f"lattice:block/{row['block_id']}", row['sha256']) not in observation_refs
+                       for row in borrowed['observations'])):
+            raise LatticeConflict('borrowed search observations do not bind their source receipt')
+        return sources[:-1]
+
+    def _reservation_evidence(self, document, coverage):
+        sources = self._collection_sources(coverage)
         if not 1 <= len(sources) <= 1 + 2 * MAX_WORK_CORPUS_SOURCES * MAX_WORK_QUERIES:
             raise LatticeConflict("cumulative-work coverage evidence has an invalid observation count; refresh coverage")
         request_blocks = coverage.get('search_request_blocks')
@@ -1058,7 +1143,8 @@ class CumulativeWorkRegistry:
             raise LatticeConflict("cumulative-work coverage evidence has an invalid request roster; refresh coverage")
         return [
             {"block_id": document["coverage"]["block_id"], "sha256": document["coverage"]["sha256"]},
-            *({"block_id": source["ref"].removeprefix("lattice:block/"), "sha256": source["sha256"]} for source in sources),
+            *({"block_id": source["ref"].removeprefix("lattice:block/"), "sha256": source["sha256"]}
+              for source in coverage['generated_object']['sources']),
             *request_blocks,
         ]
 
@@ -1088,7 +1174,7 @@ class CumulativeWorkRegistry:
         remaining = {(canonical_bytes(source), query) for source in sources for query in intent['search_queries']}
         limit = intent['corpus']['max_results_per_query']
         try:
-            for ref in coverage['generated_object']['sources']:
+            for ref in self._collection_sources(coverage):
                 observation = strict_json_loads(self.store.blobs.get(ref['sha256']))
                 if observation.get('source') != 'octopus-materials':
                     continue
@@ -1548,6 +1634,7 @@ class CumulativeWorkRegistry:
             "material_source_selectors": ["resource", "representation"],
             "material_partial_discovery": {"mode": material_corpus.LEXICAL_MODE, "trigger": material_corpus.VECTOR_GAP},
             "coverage_reuse_complete": True,
+            "coverage_reuse_from_work": {"sources": ["octopus"]},
             "coverage_requires_active_evidence": True,
             "coverage_requires_active_search_requests": True,
             "coverage_dispute": True,
