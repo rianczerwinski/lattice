@@ -145,6 +145,19 @@ def test_legacy_submission_keeps_its_existing_durable_field_roster(lattice_env):
 
 
 @pytest.mark.oracle
+def test_guarded_operation_cannot_be_reserved_without_material_authority(lattice_env):
+    body = submission().model_dump(mode="json") | {"operation_key": "guarded-materials-model:" + "3" * 64}
+    with pytest.raises(ValueError, match="requires its retained source authority"):
+        ExecutionSubmissionV1.model_validate(body)
+    request = ExecutionSubmissionV1.model_validate(body | {
+        "material_authority": {"version_id": VERSION, "sha256": "4" * 64, "scopes": ["research"]},
+    })
+    stored = lattice_env["lattice"].seal_execution_submission(request)
+    binding = lattice_env["store"].material_dispatch_request(stored["invocation_id"])
+    assert binding["material_authority"] == request.material_authority.model_dump(mode="json")
+
+
+@pytest.mark.oracle
 def test_removing_the_stored_authority_cannot_turn_off_the_dispatch_check(lattice_env):
     original = submission().model_dump(mode="json")
     request = ExecutionSubmissionV1.model_validate(original | {

@@ -771,6 +771,7 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
             output_artifact_ids=[item["artifact_id"] for item in invocation.get("artifacts", [])],
             manifest_sha256=invocation["manifest_sha256"],
             journal_receipt=receipt,
+            material_authority=resolved["request"].get("material_authority"),
             provider_attestation={
                 "profile_id": invocation["route"].get("provider_profile_id"),
                 "provider": invocation["route"]["provider"],

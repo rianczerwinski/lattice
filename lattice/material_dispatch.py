@@ -67,9 +67,11 @@ def authorize_material_dispatch(submission: ExecutionSubmissionV1, base_url: str
         if (not isinstance(envelope, dict) or envelope.get("contract") != "MaterialProcessingRequest/1"
                 or envelope.get("scope") != details["scope"]):
             raise ValueError("retained material is not a processing request")
-        native = ExecutionSubmissionV1.model_validate(envelope["native_request"])
-        if (native.material_authority is not None
-                or native.model_dump(mode="json") != submission.model_dump(mode="json", exclude={"material_authority"})):
+        native_request = envelope["native_request"]
+        if not isinstance(native_request, dict) or "material_authority" in native_request:
+            raise ValueError("retained material already contains a launch attachment")
+        native = ExecutionSubmissionV1.model_validate(native_request | {"material_authority": authority})
+        if native.model_dump(mode="json") != submission.model_dump(mode="json"):
             raise ValueError("retained material does not bind the sealed submission")
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         raise SubscriptionInvocationFailed("material_authority_unavailable",

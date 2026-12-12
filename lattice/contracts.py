@@ -888,6 +888,9 @@ class ContextAssemblyV1(StrictModel):
         return self
 
 
+GUARDED_MATERIAL_OPERATION = "guarded-materials-model:"
+
+
 class MaterialDispatchAuthorityV1(StrictModel):
     """Exact retained Materials request a provider worker must reopen before launch."""
 
@@ -934,9 +937,12 @@ class ExecutionSubmissionV1(StrictModel):
             raise ValueError("submission context block IDs must be unique")
         if len(self.parent_invocation_ids) != len(set(self.parent_invocation_ids)):
             raise ValueError("submission parent invocation IDs must be unique")
+        guarded = self.operation_key.startswith(GUARDED_MATERIAL_OPERATION)
+        if guarded and self.material_authority is None:
+            raise ValueError("guarded material operation requires its retained source authority")
         if self.material_authority is not None and (
             self.external_project_key != "octopus.model-execution" or self.actor != "octopus.materials"
-            or not re.fullmatch(r"materials-model:[0-9a-f]{64}", self.operation_key)
+            or not re.fullmatch(r"(?:guarded-)?materials-model:[0-9a-f]{64}", self.operation_key)
             or self.context_block_ids or self.parent_invocation_ids
             or self.route.execution_profile != "compiled-fresh"
         ):
@@ -982,6 +988,14 @@ class ExecutionResultV1(StrictModel):
     manifest_sha256: str
     journal_receipt: dict[str, Any] | None = None
     provider_attestation: dict[str, Any]
+    material_authority: MaterialDispatchAuthorityV1 | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_result(self, handler):
+        body = handler(self)
+        if self.material_authority is None:
+            body.pop("material_authority", None)
+        return body
 
 
 class HistoricalExecutionFileV1(StrictModel):
