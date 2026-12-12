@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 from dataclasses import replace
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -79,6 +81,34 @@ def test_contract_mutations_require_same_origin_operator_session(lattice_env) ->
     assert evil.status_code == 403
     assert allowed.status_code == 200
     assert "access-control-allow-origin" not in allowed.headers
+
+
+@pytest.mark.oracle
+def test_slow_invocation_activity_does_not_starve_service_health(lattice_env, monkeypatch):
+    app = create_app(lattice_env['config'])
+    store = app.state.store
+    original = store.list_invocation_activity
+    entered, resume = Event(), Event()
+
+    def controlled_activity(*args, **kwargs):
+        entered.set()
+        assert resume.wait(10), 'fixture activity was never released'
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, 'list_invocation_activity', controlled_activity)
+    token = ensure_cli_token(lattice_env['config'].operator_token)
+    headers = {'authorization': f'Bearer {token}'}
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        activity = pool.submit(client.get, '/api/v1/invocation-activity?limit=20', headers=headers)
+        try:
+            assert entered.wait(5), 'activity read did not reach the blocked SQLite boundary'
+            health = pool.submit(client.get, '/api/health', headers=headers).result(timeout=4)
+            assert health.status_code == 200 and health.json()['service'] == 'lattice'
+            assert not activity.done(), 'health must complete before the activity read settles'
+        finally:
+            resume.set()
+        response = activity.result(timeout=5)
+        assert response.status_code == 200 and response.json()['items'] == []
 
 
 @pytest.mark.regression

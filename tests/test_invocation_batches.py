@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 
 import pytest
@@ -296,6 +297,70 @@ def test_invocation_activity_distinguishes_unresolved_dispatch_from_a_real_retry
     assert set(active_retry["active_attempt_ids"]) == {attempt["attempt_id"] for attempt in second_attempts}
     assert active_retry["completed_at"] is None
     assert all(member["terminal_kind"] is None and member["completed_at"] is None for member in active_retry["members"])
+
+
+@pytest.mark.oracle
+def test_activity_does_not_revisit_unrelated_project_history_per_batch(lattice_env, monkeypatch):
+    store, service = lattice_env['store'], lattice_env['lattice']
+    project = lattice_env['project']['project_id']
+    noise_count = 5000
+    with store.transaction() as connection:
+        connection.executemany('''INSERT INTO events(event_id,project_id,event_type,subject_type,subject_id,
+                                  payload_json,payload_sha256,occurred_at) VALUES (?,?,'fixture.noise','project',?,'{}',?,'20261211T190230')''',
+                               [(f'fixture-activity-noise-{index}', project, project, sha256_bytes(b'{}')) for index in range(noise_count)])
+
+    def finish_batch(index):
+        request = _preview_request(lattice_env, prompt=f'Terminal activity fixture {index}')
+        preview = service.preview_invocation_batch(request)
+        batch = service.create_invocation_batch(InvocationBatchCreateV1(
+            **request.model_dump(mode='json'), idempotency_key=f'activity-scaling-batch-{index}',
+            expected_preview_sha256=preview['preview_sha256'],
+            confirmed_reason_sha256s=[item['reason_sha256'] for item in preview['confirmation_reasons']],
+        ))
+        for ordinal, invocation_id in enumerate(batch['invocation_ids']):
+            attempt = store.create_attempt(invocation_id, f'activity-scaling-attempt-{index}-{ordinal}', 'fixture-boot', 9999999999)
+            store.finish_attempt(attempt['attempt_id'], state=AttemptState.failed, failure_kind='fixture')
+        return batch
+
+    def read_activity():
+        original = store._connect
+        ticks = 0
+
+        def progress():
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        @contextmanager
+        def measured(*args, **kwargs):
+            with original(*args, **kwargs) as connection:
+                connection.set_progress_handler(progress, 100)
+                yield connection
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, '_connect', measured)
+            snapshot = store.list_invocation_activity(project, limit=0)
+        assert snapshot['items'] == [] and snapshot['recent_has_more'] == {project: True}
+        return snapshot, ticks
+
+    for index in range(2):
+        finish_batch(index)
+    _, small = read_activity()
+    for index in range(2, 16):
+        last = finish_batch(index)
+    store.record_event(project_id=project, event_type='invocation-batch.dispatch-failed', subject_type='invocation',
+                       subject_id=last['invocation_ids'][-1], payload={'error': 'fixture dispatch event'})
+    expected_activity = store.latest_event_seq()
+    store.record_event(project_id=project, event_type='fixture.unrelated', subject_type='project', subject_id=project, payload={})
+    expected_project = store.latest_event_seq()
+    other = store.create_project(ProjectCreate(title='Different project'))['project_id']
+    store.record_event(project_id=other, event_type='invocation-batch.sealed', subject_type='invocation-batch',
+                       subject_id=last['batch_id'], payload={})
+
+    snapshot, large = read_activity()
+    assert snapshot['activity_cursors'] == {project: expected_activity}
+    assert snapshot['project_cursors'] == {project: expected_project}
+    assert large < small * 3, (small, large)
 
 
 @pytest.mark.oracle

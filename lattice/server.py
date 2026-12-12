@@ -649,7 +649,7 @@ def create_app(config: LatticeConfig | None = None) -> FastAPI:
         return store.search_project(project_id, q, limit=limit)
 
     @app.get("/api/v1/invocation-activity")
-    async def invocation_activity(project_id: str | None = None, limit: int = Query(default=20, ge=0, le=100)):
+    def invocation_activity(project_id: str | None = None, limit: int = Query(default=20, ge=0, le=100)):
         if project_id is not None:
             store.get_project(project_id)
         return store.list_invocation_activity(project_id, limit=limit)

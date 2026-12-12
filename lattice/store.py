@@ -4061,6 +4061,8 @@ class LatticeStore:
                 if conn.execute("SELECT 1 FROM projects WHERE project_id=?", (project_id,)).fetchone() is None:
                     raise LatticeNotFound(project_id)
                 snapshot_event_cursor = int(conn.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE project_id=?", (project_id,)).fetchone()[0])
+                # Read the project event index once. Each batch's own row keeps batches with no event,
+                # and filters out an event whose subject does not belong to a batch in this project.
                 summaries = [dict(row) for row in conn.execute(
                     """WITH batch_state AS (
                            SELECT b.batch_id,b.created_at,
@@ -4069,27 +4071,27 @@ class LatticeStore:
                            JOIN invocation_batch_members m USING(batch_id)
                            JOIN invocations i USING(invocation_id)
                            WHERE b.project_id=? GROUP BY b.batch_id,b.created_at
-                       ), batch_event AS (
-                           SELECT b.batch_id,COALESCE(MAX(e.seq),0) AS last_event_seq,
-                                  MIN(CASE WHEN e.event_type='invocation-batch.sealed' THEN e.seq END) AS replay_event_cursor
-                           FROM invocation_batches b
-                           LEFT JOIN events e ON e.project_id=b.project_id AND (
-                               (e.subject_type='invocation-batch' AND e.subject_id=b.batch_id) OR
-                               (e.subject_type='attempt' AND EXISTS(
-                                   SELECT 1 FROM invocation_batch_members m
-                                   JOIN attempts a USING(invocation_id)
-                                   WHERE m.batch_id=b.batch_id AND a.attempt_id=e.subject_id
-                               )) OR
-                               (e.subject_type='invocation' AND e.event_type IN ('invocation-batch.dispatch-failed','invocation-batch.recovery-failed') AND EXISTS(
-                                   SELECT 1 FROM invocation_batch_members m
-                                   WHERE m.batch_id=b.batch_id AND m.invocation_id=e.subject_id
-                               ))
+                       ), activity_rows AS (
+                           SELECT batch_id,created_at,active,NULL AS seq,NULL AS event_type FROM batch_state
+                           UNION ALL
+                           SELECT CASE e.subject_type WHEN 'invocation-batch' THEN e.subject_id ELSE m.batch_id END,
+                                  NULL,NULL,e.seq,e.event_type
+                           FROM events e INDEXED BY events_project_seq
+                           LEFT JOIN attempts a ON e.subject_type='attempt' AND a.attempt_id=e.subject_id
+                           LEFT JOIN invocation_batch_members m ON m.invocation_id=CASE
+                               WHEN e.subject_type='attempt' THEN a.invocation_id
+                               WHEN e.subject_type='invocation' THEN e.subject_id END
+                           WHERE e.project_id=? AND (
+                               e.subject_type IN ('invocation-batch','attempt') OR
+                               (e.subject_type='invocation' AND e.event_type IN ('invocation-batch.dispatch-failed','invocation-batch.recovery-failed'))
                            )
-                           WHERE b.project_id=? GROUP BY b.batch_id
                        )
-                       SELECT s.batch_id,s.created_at,s.active,e.last_event_seq,e.replay_event_cursor
-                       FROM batch_state s JOIN batch_event e USING(batch_id)
-                       ORDER BY e.last_event_seq DESC,s.batch_id DESC""",
+                       SELECT batch_id,MAX(created_at) AS created_at,MAX(active) AS active,
+                              COALESCE(MAX(seq),0) AS last_event_seq,
+                              MIN(CASE WHEN event_type='invocation-batch.sealed' THEN seq END) AS replay_event_cursor
+                       FROM activity_rows WHERE batch_id IS NOT NULL
+                       GROUP BY batch_id HAVING MAX(created_at) IS NOT NULL
+                       ORDER BY last_event_seq DESC,batch_id DESC""",
                     (project_id, project_id),
                 )]
                 active = [row for row in summaries if row["active"]]
