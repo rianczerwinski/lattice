@@ -253,6 +253,44 @@ def fault_supervisor(monkeypatch, fault, handles=None):
 
 
 @pytest.mark.oracle
+def test_status_does_not_pair_an_alive_supervisor_with_released_ownership(jobs, monkeypatch):
+    job_id = 'a' * 32
+    home = jobs.home(job_id)
+    home.mkdir()
+    worker._atomic(home / 'request.json', {'job_id': job_id, 'limits': {}})
+    worker._atomic(home / 'status.json', {'state': 'refused', 'attempt_id': None})
+    supervisor_path = home / 'supervisor.lock'
+    ownership_path = jobs.root / 'worker.lock'
+    ownership = worker._lock(ownership_path)
+    supervisor = worker._lock(supervisor_path)
+    held = worker._held
+    locks = [supervisor, ownership]
+    idle_probe = []
+
+    def release_after_supervisor_observation(path):
+        observed = held(path)
+        if path == supervisor_path and observed:
+            while locks:
+                os.close(locks.pop(0))
+        elif path == supervisor_path:
+            idle_probe.append(held(ownership_path))
+        return observed
+
+    try:
+        monkeypatch.setattr(worker, '_held', release_after_supervisor_observation)
+        during_release = jobs.status(job_id)
+        assert not locks, 'fixture must release both actual kernel locks during the sample'
+        assert during_release['supervisor_alive'] and during_release['ownership_held']
+        after_release = jobs.status(job_id)
+        assert not after_release['supervisor_alive'] and not after_release['ownership_held']
+        assert idle_probe == [True], 'an idle status sample must fence new ownership during the supervisor probe'
+        assert not held(ownership_path), 'status releases its observation descriptor'
+    finally:
+        for descriptor in locks:
+            os.close(descriptor)
+
+
+@pytest.mark.oracle
 def test_stalled_child_deadline_and_no_duplicate(jobs, tmp_path, monkeypatch):
     fault_supervisor(monkeypatch, 'stall')
     root = source(tmp_path)

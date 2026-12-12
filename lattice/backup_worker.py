@@ -14,7 +14,7 @@ from __future__ import annotations
 from .allocation_retirement import before_effect, write_route
 from .production_writer_boundary import retained_entry
 
-from contextlib import closing, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import fcntl
@@ -166,19 +166,27 @@ def _control_lock(path):
             time.sleep(0.005)
 
 
-def _held(path):
+@contextmanager
+def _observe_lease(path):
     try:
         descriptor = os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
     except FileNotFoundError:
-        return False  # Observers must not allocate previously absent controls.
+        yield False  # Observers must not allocate previously absent controls.
+        return
     try:
         try:
             fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
-            return True
-        return False
+            yield True
+        else:
+            yield False
     finally:
         os.close(descriptor)
+
+
+def _held(path):
+    with _observe_lease(path) as held:
+        return held
 
 
 def _capture_root(home, request):
@@ -648,8 +656,16 @@ class BackupWorker:
             from .finalization_tail import completed
             if completed(home,result['attempt_id']) is None:
                 result.update(state='finalizing',phase='awaiting-finalizer-tail-commit')
-        supervisor_alive = _held(home / 'supervisor.lock')
-        ownership_held = False if _owns_lease else _held(self.root / 'worker.lock')
+        if _owns_lease:
+            ownership_held = False
+            supervisor_alive = _held(home / 'supervisor.lock')
+        else:
+            # A supervisor inherits ownership and closes its own lock first.
+            # Read ownership first and hold an idle observation until the
+            # supervisor probe ends, so neither exit nor admission can mix
+            # observations into an alive-but-unowned supervisor.
+            with _observe_lease(self.root / 'worker.lock') as ownership_held:
+                supervisor_alive = _held(home / 'supervisor.lock')
         result.update(job_id=job_id, supervisor_alive=supervisor_alive,
                       ownership_held=ownership_held, request=str(home / 'request.json'))
         # A different process cannot reconstruct the supervisor's monotonic
