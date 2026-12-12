@@ -1,6 +1,8 @@
 """Native-owner reconciliation using real ledgers, leases and bounded Python children.
 
 External descriptor acquisition and the supervisor payload are labelled doubles.
+Native process-group absence, repository exclusion and ledgers remain real;
+running-OS descriptor measurement is a separate qualification obligation.
 No Restic, provider, service or capture job runs; files belong to pytest tmp_path.
 """
 from contextlib import contextmanager
@@ -9,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import sqlite3
 import subprocess
 import sys
@@ -20,6 +23,7 @@ from unittest.mock import patch
 import pytest
 
 from lattice import backup_allocation as allocation
+from lattice import backup_observation as observation
 from lattice import backup_worker as worker
 from lattice.repository_operation import OperationLease, operation
 from lattice.snapshot_index import JobResources, SnapshotResourceRefusal
@@ -55,10 +59,48 @@ class TestNativeOwners(unittest.TestCase):
             deadline=time.monotonic()+20)
 
     @contextmanager
+    def surviving_native_group(self):
+        # Reap the selected leader while one owned descendant keeps its group
+        # alive. The test runner's group may contain unrelated open-unlinked
+        # telemetry, so an empty lsof double cannot truthfully describe it.
+        child = subprocess.Popen([sys.executable, '-B', '-c',
+            'import os,sys; pid=os.fork(); '
+            'os._exit(0) if pid else None; '
+            'print(os.getpid(),os.getpgrp(),flush=True); sys.stdin.buffer.read(1)'],
+            start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        original_pid = self.pid
+        try:
+            ready, _, _ = select.select([child.stdout], [], [], 3)
+            self.assertTrue(ready, 'owned descendant did not acknowledge startup')
+            descendant, group = map(int, child.stdout.readline().split())
+            self.assertEqual(group, child.pid)
+            self.assertEqual(os.getpgid(descendant), child.pid)
+            self.assertEqual(child.wait(timeout=3), 0)
+            self.pid = child.pid
+            yield group
+        finally:
+            self.pid = original_pid
+            child.stdin.close()  # EOF also terminates the child after parent loss.
+            ready, _, _ = select.select([child.stdout], [], [], 3)
+            self.assertTrue(ready, 'owned descendant did not release its output')
+            self.assertEqual(child.stdout.read(), b'')
+            child.stdout.close()
+            self.assertEqual(child.wait(timeout=3), 0)
+
+    @contextmanager
     def observed(self, lease, **kwargs):
-        # Only external lsof acquisition is substituted. Its real parser,
-        # output files, ledger, resource sampler and process-group query run.
-        with patch.object(allocation.subprocess, 'run', self.descriptor_query):
+        # Both descriptor acquisitions agree on the deliberately empty census.
+        # Otherwise pytest's inherited unlinked capture files contradict fake
+        # lsof output before the real process-group/ownership guard is reached.
+        # Parsing, cross-checks, resource accounting and killpg(..., 0) are real.
+        def empty_descriptors(pgid, **_):
+            now = time.monotonic()
+            return dict(state='observed-open-unlinked', pgid=pgid,
+                coverage='numeric-fds-and-selected-mappings', files=[], processes=[],
+                holders=[], mapped_holders=[], mapping_measurements=[],
+                started_monotonic=now, finished_monotonic=now)
+        with patch.object(allocation.subprocess, 'run', self.descriptor_query), \
+                patch.object(observation, 'observe_group_descriptors', empty_descriptors):
             with allocation.observed_operation(self.repo,self.control,lease,
                     execution=self.execution,resources=self.resources(),
                     min_free_bytes=1,growth_bytes=16*1024**2,**kwargs) as ledger:
@@ -148,13 +190,14 @@ class TestNativeOwners(unittest.TestCase):
         self.assertEqual(len(self.native_rows()),1)
 
     def test_live_group_refuses_despite_empty_descriptor_query(self):
-        self.seed_interrupted(group=os.getpgrp())
-        with operation(self.repo) as lease:
-            snapshot=self.snapshot(lease)
-            with self.assertRaisesRegex(OSError,'still alive'):
-                with self.observed(lease,native_takeover=snapshot,attempt_id='successor-attempt'):
-                    self.fail('live native owner admitted')
-        self.assertEqual(len(self.native_rows()),1)
+        with self.surviving_native_group() as group:
+            self.seed_interrupted(group=group)
+            with operation(self.repo) as lease:
+                snapshot=self.snapshot(lease)
+                with self.assertRaisesRegex(OSError,'still alive'):
+                    with self.observed(lease,native_takeover=snapshot,attempt_id='successor-attempt'):
+                        self.fail('live native owner admitted')
+            self.assertEqual(len(self.native_rows()),1)
 
     def test_foreign_execution_attempt_baseline_and_changed_rows_refuse(self):
         self.seed_interrupted(legacy=False)
@@ -203,7 +246,12 @@ class TestNativeOwners(unittest.TestCase):
                 self.raw_output=b'p123\nf9\ntREG\ns1024\nk0\n' if fault == 'unlinked' else b''
                 self.error_output=b'planted partial query' if fault == 'stderr' else b''
                 self.query_failure=OSError('planted descriptor failure') if fault == 'unavailable' else None
-                with self.assertRaisesRegex(OSError,'open-unlinked|observation unavailable|descriptor failure'):
+                # The unlinked reference deliberately lacks device/inode
+                # identity; current parsing refuses before native measurement.
+                refusal = {'unlinked': 'native reference field unavailable/duplicate',
+                    'stderr': 'native reference census unavailable',
+                    'unavailable': 'planted descriptor failure'}[fault]
+                with self.assertRaisesRegex(OSError,refusal):
                     with self.observed(lease,native_takeover=snapshot,attempt_id='successor-attempt'):
                         self.fail('unknown/open-unlinked owner retired')
                 self.assertEqual(len(self.native_rows()),1)
@@ -250,9 +298,9 @@ class TestNativeOwners(unittest.TestCase):
             self.assertEqual(len(self.native_rows()),1)
 
     def test_normal_completion_cannot_discard_surviving_descendant_group(self):
-        with operation(self.repo) as lease, self.observed(lease) as ledger:
+        with self.surviving_native_group() as group, operation(self.repo) as lease, self.observed(lease) as ledger:
             ledger.watch(self.native_home,tree=True); self.native_home.mkdir()
-            ledger.native_started(self.pid,self.native_home,pgid=os.getpgrp())
+            ledger.native_started(self.pid,self.native_home,pgid=group)
             with self.assertRaisesRegex(OSError,'still alive'):
                 ledger.native_finished(self.pid,self.native_home)
             self.assertEqual(len(self.native_rows()),1)
