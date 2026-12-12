@@ -675,6 +675,8 @@ HISTORY_FORBIDDEN_OPERATIONS = {
                          'conversation_mutations', 'conversation_executions', 'conversation_checkpoints', 'conversation_rounds')),
 }
 
+_INTEGRITY_SCALAR_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'))
+
 
 class LatticeConflict(RuntimeError):
     pass
@@ -1281,6 +1283,16 @@ class LatticeStore:
 
     @staticmethod
     def _integrity_hash(*values: Any) -> str:
+        # The two ledger triggers emit flat arrays with one sequence integer.
+        # Compact UTF-8 JSON for these scalars is RFC 8785 JSON. Use the full
+        # canonicalizer for any other shape and for canonicalization errors.
+        if (len(values) in (9, 11) and type(values[2]) is int
+                and -(2**53 - 1) <= values[2] <= 2**53 - 1
+                and all(value is None or type(value) is str for value in values[:2] + values[3:])):
+            try:
+                return sha256_bytes(_INTEGRITY_SCALAR_ENCODER.encode(values).encode('utf-8'))
+            except UnicodeEncodeError:
+                return sha256_bytes(canonical_bytes(list(values)))
         return sha256_bytes(canonical_bytes(list(values)))
 
     @staticmethod

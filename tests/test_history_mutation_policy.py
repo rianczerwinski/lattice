@@ -4,8 +4,34 @@ import re
 import pytest
 
 from lattice import LatticeStore
-from lattice.canonical import opaque_id, stamp
+from lattice.canonical import canonical_bytes, opaque_id, sha256_bytes, stamp
 from lattice.store import CHANGE_TABLES, DDL, HISTORY_FORBIDDEN_OPERATIONS
+
+
+@pytest.mark.parametrize('payload', [None, '', ''.join(map(chr, range(32))) + '"\\/é中😀\u2028\u2029\ufeffe\u0301'])
+@pytest.mark.parametrize('stream,prefix,suffix', [
+    ('event', ('evt_id', None, 'event-type', 'subject-type', 'subject-id'), ('payload-sha', 'time')),
+    ('ledger-change', ('change-id', 'table-name', 'delete', '{"id":"a"}'), ('time',)),
+])
+def test_integrity_hash_keeps_historical_json_encoding(stream, prefix, suffix, payload):
+    values = (stream, '0' * 64, 2**53 - 1, *prefix, payload, *suffix)
+    assert LatticeStore._integrity_hash(*values) == sha256_bytes(canonical_bytes(list(values)))
+
+
+@pytest.mark.parametrize('sequence,payload', [(1.0, 'decimal'), (True, 'boolean'), (1, {'😀': 1, '\ue000': 2})])
+def test_integrity_hash_retains_canonicalizer_for_other_shapes(sequence, payload):
+    values = ('ledger-change', '0' * 64, sequence, 'change-id', 'table', 'insert', '{}', payload, 'time')
+    assert LatticeStore._integrity_hash(*values) == sha256_bytes(canonical_bytes(list(values)))
+
+
+@pytest.mark.parametrize('sequence,payload', [(2**53, 'outside the integer domain'), (1, '\ud800')])
+def test_invalid_integrity_hash_retains_canonicalizer_error(sequence, payload):
+    values = ('ledger-change', '0' * 64, sequence, 'change-id', 'table', 'insert', '{}', payload, 'time')
+    with pytest.raises(ValueError) as old:
+        canonical_bytes(list(values))
+    with pytest.raises(type(old.value)) as new:
+        LatticeStore._integrity_hash(*values)
+    assert str(new.value) == str(old.value)
 
 
 def test_history_policy_covers_every_unconditional_ddl_prohibition():
