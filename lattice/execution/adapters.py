@@ -38,6 +38,8 @@ FAILURE_KINDS = {
     "timeout",
     "malformed_output",
     "policy_refusal",
+    "material_authority_denied",
+    "material_authority_unavailable",
     "semantic_failure",
     "operator_interruption",
     "harness_failure",
@@ -1416,6 +1418,7 @@ def invoke_subscription(
     on_journal: Callable[[Path], None] | None = None,
     on_input_admitted: Callable[[int, bytes], None] | None = None,
     on_sidecar: Callable[[str, int, bytes, dict], None] | None = None,
+    before_launch: Callable[[Path], None] | None = None,
     execution_profile: str = "compiled-fresh",
     session_policy: str | None = None,
     continuation_mode: str | None = None,
@@ -1619,6 +1622,13 @@ def invoke_subscription(
         )
         if on_journal is not None:
             on_journal(journal.root)
+        if before_launch is not None:
+            try:
+                before_launch(journal.root)
+            except SubscriptionInvocationFailed as error:
+                status = "interrupted" if error.kind == "operator_interruption" else "failed"
+                finish_run_journal(journal, status, failure_kind=error.kind)
+                raise SubscriptionInvocationFailed(error.kind, str(error), journal=journal.root) from error
         try:
             result = run_native_approval(
                 command, prompt=input_text, timeout=timeout,

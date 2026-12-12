@@ -3187,6 +3187,21 @@ class LatticeStore:
         with self._connect() as conn:
             return self._get_external_submission(conn, external_project_key, operation_key)
 
+    def material_dispatch_request(self, invocation_id: str) -> dict[str, Any] | None:
+        """Resolve a guarded external operation through its unique invocation binding."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT request_json,request_sha256 FROM external_operations WHERE invocation_id=?",
+                (invocation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        encoded = row["request_json"].encode("utf-8")
+        if sha256_bytes(encoded) != row["request_sha256"]:
+            raise LatticeConflict("retained material dispatch request no longer binds its external operation")
+        request = json.loads(encoded)
+        return request if "material_authority" in request else None
+
     def _get_external_submission(self, conn: sqlite3.Connection, external_project_key: str, operation_key: str) -> dict[str, Any]:
         row = self._row(conn.execute(
             """SELECT o.*,p.project_id FROM external_operations o JOIN external_projects p USING(external_project_key)

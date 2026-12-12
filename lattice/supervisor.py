@@ -19,16 +19,18 @@ from .execution import (
     SubscriptionRouteUnavailable,
     invoke_subscription,
     require_current_adapter_qualification,
+    write_new_json,
 )
 
 from .canonical import canonical_bytes
-from .contracts import AttemptState, ExecuteRequest, OutputContractV2, execution_policy
+from .contracts import AttemptState, ExecuteRequest, ExecutionSubmissionV1, OutputContractV2, execution_policy
 from .manifest_reader import verify_and_reconstruct
 from .store import AttemptStartRefused, LatticeConflict, LatticeStore
 from .observations import ObservationStore
 from . import native_approvals
 from .execution.native_approval import NativeApprovalCallback
 from .execution.provider_evidence import initial_membership
+from .material_dispatch import authorize_material_dispatch
 
 
 MAX_RUNTIME_CONTROL_BYTES = 1024 * 1024
@@ -761,6 +763,17 @@ class ExecutionSupervisor:
 
             self._recovery_loop = asyncio.get_running_loop()
             def invoke_provider():
+                guarded_request = self.store.material_dispatch_request(invocation["invocation_id"])
+                launch_options = {}
+                if guarded_request is not None:
+                    submission = ExecutionSubmissionV1.model_validate(guarded_request)
+
+                    def check_material_authority(root):
+                        observation = authorize_material_dispatch(submission, self.store.config.octopus_base_url,
+                                                                   cancel_event=cancel)
+                        write_new_json(root / "material-dispatch-authority.json", observation)
+
+                    launch_options["before_launch"] = check_material_authority
                 return invoke_subscription(
                     adapter,
                     prompt=prompt,
@@ -780,6 +793,7 @@ class ExecutionSupervisor:
                     on_sidecar=on_sidecar,
                     **({"native_approval_callback": NativeApprovalCallback(self.store, attempt_id, owner_boot_id=self.boot_id, cancel_event=cancel)} if invocation["route"]["approval_policy"] == "on-request" else {}),
                     **execution_policy(invocation["route"]),
+                    **launch_options,
                 )
 
             payload, journal = await join_work(invoke_provider)

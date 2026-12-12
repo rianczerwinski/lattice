@@ -32,6 +32,17 @@ RENDITION_GAP = 'MATERIAL_RENDITION_GAP'
 TEXT_COVERAGE_VERSION = 2
 
 
+def resolve_materials_reader(binary=None):
+    command = binary or shutil.which('octopus-materials')
+    if command is None:
+        candidate = Path.home() / '.local/bin/octopus-materials'
+        if candidate.is_file():
+            command = str(candidate)
+    if command is None:
+        raise OSError('installed octopus-materials command is unavailable')
+    return str(command)
+
+
 def vector_gap(observation):
     response = observation.get('response')
     return (observation.get('http_status') == 503 and isinstance(response, dict)
@@ -72,13 +83,7 @@ class OctopusMaterialSearch:
                   'proposal_max_results_per_query': top, 'request': body, 'request_sha256': sha256_bytes(canonical_bytes(body)),
                   'source_ref': self.base_url + '/api/materials/v1/search'}
         try:
-            binary = self.binary or shutil.which('octopus-materials')
-            if binary is None:
-                candidate = Path.home() / '.local/bin/octopus-materials'
-                if candidate.is_file():
-                    binary = str(candidate)
-            if binary is None:
-                raise OSError('installed octopus-materials command is unavailable')
+            binary = resolve_materials_reader(self.binary)
             # The installed client owns authentication, loopback/redirect
             # refusal and response binding. Never copy its credentials here.
             with tempfile.NamedTemporaryFile('w', suffix='.json', prefix='lattice-material-query-') as request:

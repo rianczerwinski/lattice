@@ -71,6 +71,12 @@ Callers must close the transport on every path and inspect its `boundary_failure
 
 The interactive command branch uses the official stream-JSON permission channel and `default` native mode without adding tools or saved permission grants. Its parser accepts exactly one successful terminal payload, with only native session-state metadata allowed afterward. It preserves literal Unicode separators inside LF-delimited JSON and rejects injected-turn results, interrupted results, duplicate terminals, source-only answers, and nested objects that merely happen to match the response schema. Production `on-request` admission is limited to a Claude workspace session declaring exactly Bash, no pre-granted permissions, and provider-managed network policy. Installed action delivery and recovery remain separate qualification obligations; internal fixtures do not establish them.
 
+## Source-bound Materials execution
+
+An external Octopus Materials submission can bind `material_authority` to the exact retained processing request version, digest and authorized libraries. Supply that binding when first reserving a protected operation. Replays use the same recorded binding. Older submissions retain the same request identity when the field is absent.
+
+The provider worker reopens the selected request through the installed Materials reader after preparing and journaling the model invocation, just before process launch. The retained request must match the complete sealed execution. The reader checks current access to the request and its transitive inputs. An unavailable source or a refused lookup ends the attempt before launch and records a typed failure. A successful check adds a content-addressed observation to the ordinary native execution journal. The observation covers access at that launch boundary. Later delivery and reuse still require their own source checks.
+
 ## Claude system-instruction channel
 
 Claude exposes its official system-prompt file surface. Exact system instructions are written to a temporary file, journaled and hashed independently from the user-message bytes, and passed only as a file path in process arguments. Other providers reject a separate system channel until their official CLIs expose and pass qualification for an equivalent surface.

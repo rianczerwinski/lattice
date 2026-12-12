@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -887,6 +888,22 @@ class ContextAssemblyV1(StrictModel):
         return self
 
 
+class MaterialDispatchAuthorityV1(StrictModel):
+    """Exact retained Materials request a provider worker must reopen before launch."""
+
+    contract_version: Literal["MaterialDispatchAuthority/1.0"] = "MaterialDispatchAuthority/1.0"
+    version_id: str = Field(pattern=r"^mver_[0-9a-f]{64}$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    scopes: list[Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\x00-\x1f\x7f]+$")]] = Field(min_length=1, max_length=128)
+
+    @field_validator("scopes")
+    @classmethod
+    def scopes_are_unique(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("material authority scopes must be unique")
+        return value
+
+
 class ExecutionSubmissionV1(StrictModel):
     """Atomic direct-call contract shared by the service, CLI, and clients."""
 
@@ -901,6 +918,15 @@ class ExecutionSubmissionV1(StrictModel):
     route: ProviderRoute
     output_contract: OutputContractV2 = Field(default_factory=OutputContractV2)
     idempotency_key: str = Field(min_length=8, max_length=300)
+    material_authority: MaterialDispatchAuthorityV1 | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_submission(self, handler):
+        body = handler(self)
+        if self.material_authority is None:
+            # Existing external reservations hash the original field roster.
+            body.pop("material_authority", None)
+        return body
 
     @model_validator(mode="after")
     def identities_and_references_are_unique(self) -> "ExecutionSubmissionV1":
@@ -908,6 +934,13 @@ class ExecutionSubmissionV1(StrictModel):
             raise ValueError("submission context block IDs must be unique")
         if len(self.parent_invocation_ids) != len(set(self.parent_invocation_ids)):
             raise ValueError("submission parent invocation IDs must be unique")
+        if self.material_authority is not None and (
+            self.external_project_key != "octopus.model-execution" or self.actor != "octopus.materials"
+            or not re.fullmatch(r"materials-model:[0-9a-f]{64}", self.operation_key)
+            or self.context_block_ids or self.parent_invocation_ids
+            or self.route.execution_profile != "compiled-fresh"
+        ):
+            raise ValueError("material authority requires a standalone compiled Octopus Materials effect")
         return self
 
 
