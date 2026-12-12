@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="1" time="1.546" timestamp="2026-09-12T17:04:21.092695-06:00" hostname="MacBook-Pro.local"><testcase classname="tests.test_sdk_runner" name="test_cancellation_at_response_admission_stays_operator_interruption[clean-exit]" time="1.457"><failure message="Failed: DID NOT RAISE SubscriptionInvocationFailed">approval_env = {'config': LatticeConfig(data_root=PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/...d86423a2dd8762', 'title': 'Test lattice', 'purpose': 'Independent Lattice assurance', 'workflow_pack': None, ...}, ...}
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x105f91ba0&gt;
+tmp_path = PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/pytest-1078/test_cancellation_at_response_0')
+process_outcome = 'clean-exit'
+
+    @pytest.mark.asyncio
+    @pytest.mark.regression
+    @pytest.mark.parametrize("process_outcome", ["cancelled", "clean-exit"])
+    async def test_cancellation_at_response_admission_stays_operator_interruption(approval_env, monkeypatch, tmp_path, process_outcome):
+        from lattice.execution import sdk_transport
+        from lattice.execution.process import ProcessCancelled
+        import subprocess
+        attempt, approval, _, kwargs = prepare(approval_env, monkeypatch, tmp_path)
+        if process_outcome == "clean-exit":
+            bounded = sdk_transport.run_bounded
+            def completed_at_cancel_boundary(command, **options):
+                try:
+                    return bounded(command, **options)
+                except ProcessCancelled as error:
+                    # Plant the competing terminal outcome: a process can finish
+                    # before its next cancellation poll, including with valid JSON.
+                    # SDK pipes and callback admission remain real; this outcome is
+                    # controlled, not claimed as an observed native scheduling race.
+                    return subprocess.CompletedProcess(command, 0, error.stdout + raw(TERMINAL), error.stderr)
+            monkeypatch.setattr(sdk_transport, "run_bounded", completed_at_cancel_boundary)
+        task = asyncio.create_task(asyncio.to_thread(adapters.invoke_subscription, profile(), **kwargs))
+        try:
+            item = await pending(approval_env, attempt)
+            original = sdk_transport.GuardedSDKTransport.write
+            async def cancel_before_response(wire, data):
+                wire.cancel.set()
+                return await original(wire, data)
+            monkeypatch.setattr(sdk_transport.GuardedSDKTransport, "write", cancel_before_response)
+            decide(approval_env, attempt, item)
+&gt;           with pytest.raises(adapters.SubscriptionInvocationFailed) as failure:
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           Failed: DID NOT RAISE SubscriptionInvocationFailed
+
+tests/test_sdk_runner.py:289: Failed</failure></testcase></testsuite></testsuites>

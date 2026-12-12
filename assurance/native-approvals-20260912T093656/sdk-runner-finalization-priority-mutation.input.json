@@ -1,0 +1,16 @@
+{
+  "retention": "keep",
+  "mutation": "drop callback-finalization failure precedence after valid native result",
+  "source_bindings": {
+    "lattice/execution/sdk_runner.py": "7373bcf56ac98670db4ac94c911cfec58b6dac7023d35cb5048fd82002d3ecb1",
+    "tests/test_sdk_runner.py": "e3c81fe16b9d49360aaee096ba43db4937e9ebee85b26194ac93b50b34f71fe8",
+    "lattice/execution/adapters.py": "5facba5e86a91a6dd9c40ac13dc8824506343632171b912ade172ab0130d36c5",
+    "lattice/execution/native_approval.py": "1ab84ce2405d7e75cd1bc38d38a9ebc1782e4032eb0879928dd934466848660c",
+    "lattice/execution/sdk_transport.py": "6dfe43d2b368b4c7cfc3ed3c6d678b43d1ed70f1a4885e18603794b00bef939f",
+    "uv.lock": "8a837d04089c26e36c572656e428a1c3b8e81de0cb565aaa906945f4251eaf63",
+    "assurance/native-approvals-20260912T093656/sdk_runner_mutation.py": "cda47f68e3199723f4859825189524c73db53a4987ab003fd9377f9df5fe9522"
+  },
+  "selector": "/Users/rian/AXISVI/axis/chariots/lattice/tests/test_sdk_runner.py::test_final_result_cannot_hide_a_withdrawal_failure",
+  "scope": "in-memory runner mutation; pinned SDK with a synthetic Python peer and planted ledger, no native provider or production data",
+  "disposable": "pytest-owned planted database/journals; decisive evidence retained"
+}

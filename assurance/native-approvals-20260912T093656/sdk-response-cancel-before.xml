@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="1" time="1.524" timestamp="2026-09-12T17:01:13.337436-06:00" hostname="MacBook-Pro.local"><testcase classname="tests.test_sdk_runner" name="test_cancellation_at_response_admission_stays_operator_interruption" time="1.451"><failure message="AssertionError: assert 'harness_failure' == 'operator_interruption'&#10;  &#10;  - operator_interruption&#10;  + harness_failure">approval_env = {'config': LatticeConfig(data_root=PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/...0c426237bf1666', 'title': 'Test lattice', 'purpose': 'Independent Lattice assurance', 'workflow_pack': None, ...}, ...}
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x106d19810&gt;
+tmp_path = PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/pytest-1076/test_cancellation_at_response_0')
+
+    @pytest.mark.asyncio
+    @pytest.mark.regression
+    async def test_cancellation_at_response_admission_stays_operator_interruption(approval_env, monkeypatch, tmp_path):
+        from lattice.execution import sdk_transport
+        attempt, approval, _, kwargs = prepare(approval_env, monkeypatch, tmp_path)
+        task = asyncio.create_task(asyncio.to_thread(adapters.invoke_subscription, profile(), **kwargs))
+        try:
+            item = await pending(approval_env, attempt)
+            original = sdk_transport.GuardedSDKTransport.write
+            async def cancel_before_response(wire, data):
+                wire.cancel.set()
+                return await original(wire, data)
+            monkeypatch.setattr(sdk_transport.GuardedSDKTransport, "write", cancel_before_response)
+            decide(approval_env, attempt, item)
+            with pytest.raises(adapters.SubscriptionInvocationFailed) as failure:
+                await asyncio.wait_for(task, 8)
+&gt;           assert failure.value.kind == "operator_interruption"
+E           AssertionError: assert 'harness_failure' == 'operator_interruption'
+E             
+E             - operator_interruption
+E             + harness_failure
+
+tests/test_sdk_runner.py:276: AssertionError</failure></testcase></testsuite></testsuites>

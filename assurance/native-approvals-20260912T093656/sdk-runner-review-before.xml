@@ -1,0 +1,231 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="4" skipped="0" tests="4" time="3.282" timestamp="2026-09-12T16:58:26.296722-06:00" hostname="MacBook-Pro.local"><testcase classname="tests.test_sdk_runner" name="test_valid_native_framing_survives_unicode_and_post_turn_status[unicode-lines]" time="0.000"><failure message="lattice.execution.adapters.SubscriptionInvocationFailed: Invalid Claude native terminal: Unterminated string starting at: line 1 column 182 (char 181)">stdout = '{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 1, "duration_api_ms": 1, "num_turns": 1, "session_id": "planted-session", "structured_output": {"answer": "first\u2028second\u2029last"}}\n'
+schema = {'type': 'object', 'required': ['answer'], 'properties': {'answer': {'type': 'string'}}, 'additionalProperties': False}
+required_tools = ()
+
+    def parse_claude_sdk_response(stdout: str, schema: dict[str, Any], *, required_tools: tuple[str, ...] = ()) -&gt; dict[str, Any]:
+        """Select only the single final native result, never a nested source object."""
+        try:
+&gt;           messages = [_strict_json_loads(line) for line in stdout.splitlines() if line.strip()]
+                        ^^^^^^^^^^^^^^^^^^^^^^^^
+
+lattice/execution/adapters.py:983: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+lattice/execution/adapters.py:847: in _strict_json_loads
+    return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/homebrew/Cellar/python@3.14/3.14.4/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py:365: in loads
+    return cls(**kw).decode(s)
+           ^^^^^^^^^^^^^^^^^^^
+/opt/homebrew/Cellar/python@3.14/3.14.4/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py:345: in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = &lt;json.decoder.JSONDecoder object at 0x10a166ad0&gt;
+s = '{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 1, "duration_api_ms": 1, "num_turns": 1, "session_id": "planted-session", "structured_output": {"answer": "first'
+idx = 0
+
+    def raw_decode(self, s, idx=0):
+        """Decode a JSON document from ``s`` (a ``str`` beginning with
+        a JSON document) and return a 2-tuple of the Python
+        representation and the index in ``s`` where the document ended.
+    
+        This can be used to decode a JSON document from a string that may
+        have extraneous data at the end.
+    
+        """
+        try:
+&gt;           obj, end = self.scan_once(s, idx)
+                       ^^^^^^^^^^^^^^^^^^^^^^
+E           json.decoder.JSONDecodeError: Unterminated string starting at: line 1 column 182 (char 181)
+
+/opt/homebrew/Cellar/python@3.14/3.14.4/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py:361: JSONDecodeError
+
+The above exception was the direct cause of the following exception:
+
+form = 'unicode-lines'
+
+    @pytest.mark.regression
+    @pytest.mark.parametrize("form", ["unicode-lines", "idle-tail"])
+    def test_valid_native_framing_survives_unicode_and_post_turn_status(form):
+        if form == "unicode-lines":
+            answer = "first\u2028second\u2029last"
+            stream = json.dumps({**TERMINAL, "structured_output": {"answer": answer}}, ensure_ascii=False) + "\n"
+        else:
+            answer = "native terminal"
+            stream = raw(TERMINAL, {"type": "system", "subtype": "session_state_changed", "session_state": "idle"})
+&gt;       assert adapters.parse_claude_sdk_response(stream, SCHEMA) == {"answer": answer}
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_sdk_runner.py:48: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+stdout = '{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 1, "duration_api_ms": 1, "num_turns": 1, "session_id": "planted-session", "structured_output": {"answer": "first\u2028second\u2029last"}}\n'
+schema = {'type': 'object', 'required': ['answer'], 'properties': {'answer': {'type': 'string'}}, 'additionalProperties': False}
+required_tools = ()
+
+    def parse_claude_sdk_response(stdout: str, schema: dict[str, Any], *, required_tools: tuple[str, ...] = ()) -&gt; dict[str, Any]:
+        """Select only the single final native result, never a nested source object."""
+        try:
+            messages = [_strict_json_loads(line) for line in stdout.splitlines() if line.strip()]
+            if any(not isinstance(message, dict) for message in messages):
+                raise ValueError("nonobject native message")
+            results = [message for message in messages if message.get("type") == "result"]
+            if len(results) != 1 or messages[-1] is not results[0]:
+                raise ValueError("expected exactly one final native result")
+            terminal = results[0]
+            if terminal.get("is_error") is not False or terminal.get("subtype") != "success":
+                kind = classify_provider_failure(0, json.dumps(terminal.get("errors", [])), str(terminal.get("result", "")))
+                raise SubscriptionInvocationFailed(kind, "Claude native result was not successful")
+            if terminal.get("terminal_reason") not in {None, "completed"} or terminal.get("origin") not in (None, {"kind": "human"}):
+                raise ValueError("native result was interrupted or belonged to an injected turn")
+            _check_claude_research_permissions(terminal, required_tools)
+            payload = terminal.get("structured_output")
+            if payload is None:
+                payload = _strict_json_loads(terminal["result"])
+            if not isinstance(payload, dict):
+                raise ValueError("native terminal payload was not an object")
+            failure = next(_schema_validator(schema).iter_errors(payload), None)
+            if failure is not None:
+                raise ValueError(f"structured response failed its Draft 2020-12 contract: {failure.message[:500]}")
+            return payload
+        except (KeyError, TypeError, ValueError, RecursionError) as error:
+&gt;           raise SubscriptionInvocationFailed("malformed_output", f"Invalid Claude native terminal: {error}") from error
+E           lattice.execution.adapters.SubscriptionInvocationFailed: Invalid Claude native terminal: Unterminated string starting at: line 1 column 182 (char 181)
+
+lattice/execution/adapters.py:1006: SubscriptionInvocationFailed</failure></testcase><testcase classname="tests.test_sdk_runner" name="test_valid_native_framing_survives_unicode_and_post_turn_status[idle-tail]" time="0.000"><failure message="lattice.execution.adapters.SubscriptionInvocationFailed: Invalid Claude native terminal: expected exactly one final native result">stdout = '{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 1, "duration_api_ms": 1, "num_turns": 1, "...ut": {"answer": "native terminal"}}\n{"type": "system", "subtype": "session_state_changed", "session_state": "idle"}\n'
+schema = {'type': 'object', 'required': ['answer'], 'properties': {'answer': {'type': 'string'}}, 'additionalProperties': False}
+required_tools = ()
+
+    def parse_claude_sdk_response(stdout: str, schema: dict[str, Any], *, required_tools: tuple[str, ...] = ()) -&gt; dict[str, Any]:
+        """Select only the single final native result, never a nested source object."""
+        try:
+            messages = [_strict_json_loads(line) for line in stdout.splitlines() if line.strip()]
+            if any(not isinstance(message, dict) for message in messages):
+                raise ValueError("nonobject native message")
+            results = [message for message in messages if message.get("type") == "result"]
+            if len(results) != 1 or messages[-1] is not results[0]:
+&gt;               raise ValueError("expected exactly one final native result")
+E               ValueError: expected exactly one final native result
+
+lattice/execution/adapters.py:988: ValueError
+
+The above exception was the direct cause of the following exception:
+
+form = 'idle-tail'
+
+    @pytest.mark.regression
+    @pytest.mark.parametrize("form", ["unicode-lines", "idle-tail"])
+    def test_valid_native_framing_survives_unicode_and_post_turn_status(form):
+        if form == "unicode-lines":
+            answer = "first\u2028second\u2029last"
+            stream = json.dumps({**TERMINAL, "structured_output": {"answer": answer}}, ensure_ascii=False) + "\n"
+        else:
+            answer = "native terminal"
+            stream = raw(TERMINAL, {"type": "system", "subtype": "session_state_changed", "session_state": "idle"})
+&gt;       assert adapters.parse_claude_sdk_response(stream, SCHEMA) == {"answer": answer}
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_sdk_runner.py:48: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+stdout = '{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 1, "duration_api_ms": 1, "num_turns": 1, "...ut": {"answer": "native terminal"}}\n{"type": "system", "subtype": "session_state_changed", "session_state": "idle"}\n'
+schema = {'type': 'object', 'required': ['answer'], 'properties': {'answer': {'type': 'string'}}, 'additionalProperties': False}
+required_tools = ()
+
+    def parse_claude_sdk_response(stdout: str, schema: dict[str, Any], *, required_tools: tuple[str, ...] = ()) -&gt; dict[str, Any]:
+        """Select only the single final native result, never a nested source object."""
+        try:
+            messages = [_strict_json_loads(line) for line in stdout.splitlines() if line.strip()]
+            if any(not isinstance(message, dict) for message in messages):
+                raise ValueError("nonobject native message")
+            results = [message for message in messages if message.get("type") == "result"]
+            if len(results) != 1 or messages[-1] is not results[0]:
+                raise ValueError("expected exactly one final native result")
+            terminal = results[0]
+            if terminal.get("is_error") is not False or terminal.get("subtype") != "success":
+                kind = classify_provider_failure(0, json.dumps(terminal.get("errors", [])), str(terminal.get("result", "")))
+                raise SubscriptionInvocationFailed(kind, "Claude native result was not successful")
+            if terminal.get("terminal_reason") not in {None, "completed"} or terminal.get("origin") not in (None, {"kind": "human"}):
+                raise ValueError("native result was interrupted or belonged to an injected turn")
+            _check_claude_research_permissions(terminal, required_tools)
+            payload = terminal.get("structured_output")
+            if payload is None:
+                payload = _strict_json_loads(terminal["result"])
+            if not isinstance(payload, dict):
+                raise ValueError("native terminal payload was not an object")
+            failure = next(_schema_validator(schema).iter_errors(payload), None)
+            if failure is not None:
+                raise ValueError(f"structured response failed its Draft 2020-12 contract: {failure.message[:500]}")
+            return payload
+        except (KeyError, TypeError, ValueError, RecursionError) as error:
+&gt;           raise SubscriptionInvocationFailed("malformed_output", f"Invalid Claude native terminal: {error}") from error
+E           lattice.execution.adapters.SubscriptionInvocationFailed: Invalid Claude native terminal: expected exactly one final native result
+
+lattice/execution/adapters.py:1006: SubscriptionInvocationFailed</failure></testcase><testcase classname="tests.test_sdk_runner" name="test_permission_response_write_failure_is_not_operator_cancellation[journal]" time="1.403"><failure message="AssertionError: assert 'operator_interruption' == 'harness_failure'&#10;  &#10;  - harness_failure&#10;  + operator_interruption">approval_env = {'config': LatticeConfig(data_root=PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/...99e78a7338df27', 'title': 'Test lattice', 'purpose': 'Independent Lattice assurance', 'workflow_pack': None, ...}, ...}
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x10a4e5940&gt;
+tmp_path = PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/pytest-1074/test_permission_response_write0')
+fault = 'journal'
+
+    @pytest.mark.asyncio
+    @pytest.mark.regression
+    @pytest.mark.parametrize("fault", ["journal", "input-limit"])
+    async def test_permission_response_write_failure_is_not_operator_cancellation(approval_env, monkeypatch, tmp_path, fault):
+        from lattice.execution import sdk_transport
+        attempt, approval, _, kwargs = prepare(approval_env, monkeypatch, tmp_path)
+        task = asyncio.create_task(asyncio.to_thread(adapters.invoke_subscription, profile(), **kwargs))
+        try:
+            item = await pending(approval_env, attempt)
+            if fault == "journal":
+                def broken_write(*args, **kwargs):
+                    raise OSError("planted permission response journal failure")
+                monkeypatch.setattr(sdk_transport, "write_all", broken_write)
+            else:
+                original_write = sdk_transport.GuardedSDKTransport.write
+                async def cap_before_response(wire, data):
+                    wire.max_input_bytes = wire._accepted_bytes
+                    return await original_write(wire, data)
+                monkeypatch.setattr(sdk_transport.GuardedSDKTransport, "write", cap_before_response)
+            decide(approval_env, attempt, item)
+            with pytest.raises(adapters.SubscriptionInvocationFailed) as failure:
+                await asyncio.wait_for(task, 8)
+&gt;           assert failure.value.kind == "harness_failure"
+E           AssertionError: assert 'operator_interruption' == 'harness_failure'
+E             
+E             - harness_failure
+E             + operator_interruption
+
+tests/test_sdk_runner.py:251: AssertionError</failure></testcase><testcase classname="tests.test_sdk_runner" name="test_permission_response_write_failure_is_not_operator_cancellation[input-limit]" time="1.761"><failure message="AssertionError: assert 'operator_interruption' == 'harness_failure'&#10;  &#10;  - harness_failure&#10;  + operator_interruption">approval_env = {'config': LatticeConfig(data_root=PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/...d9d0a17c40df72', 'title': 'Test lattice', 'purpose': 'Independent Lattice assurance', 'workflow_pack': None, ...}, ...}
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x10a2cfe30&gt;
+tmp_path = PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/pytest-1074/test_permission_response_write1')
+fault = 'input-limit'
+
+    @pytest.mark.asyncio
+    @pytest.mark.regression
+    @pytest.mark.parametrize("fault", ["journal", "input-limit"])
+    async def test_permission_response_write_failure_is_not_operator_cancellation(approval_env, monkeypatch, tmp_path, fault):
+        from lattice.execution import sdk_transport
+        attempt, approval, _, kwargs = prepare(approval_env, monkeypatch, tmp_path)
+        task = asyncio.create_task(asyncio.to_thread(adapters.invoke_subscription, profile(), **kwargs))
+        try:
+            item = await pending(approval_env, attempt)
+            if fault == "journal":
+                def broken_write(*args, **kwargs):
+                    raise OSError("planted permission response journal failure")
+                monkeypatch.setattr(sdk_transport, "write_all", broken_write)
+            else:
+                original_write = sdk_transport.GuardedSDKTransport.write
+                async def cap_before_response(wire, data):
+                    wire.max_input_bytes = wire._accepted_bytes
+                    return await original_write(wire, data)
+                monkeypatch.setattr(sdk_transport.GuardedSDKTransport, "write", cap_before_response)
+            decide(approval_env, attempt, item)
+            with pytest.raises(adapters.SubscriptionInvocationFailed) as failure:
+                await asyncio.wait_for(task, 8)
+&gt;           assert failure.value.kind == "harness_failure"
+E           AssertionError: assert 'operator_interruption' == 'harness_failure'
+E             
+E             - harness_failure
+E             + operator_interruption
+
+tests/test_sdk_runner.py:251: AssertionError</failure></testcase></testsuite></testsuites>

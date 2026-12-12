@@ -1,0 +1,26 @@
+........................................................................ [ 11%]
+........................................................................ [ 22%]
+................F....................................................... [ 33%]
+........................................................................ [ 44%]
+........................................................................ [ 55%]
+........................................................................ [ 66%]
+........................................................................ [ 77%]
+........................................................................ [ 88%]
+........................................................................ [ 99%]
+......                                                                   [100%]
+=================================== FAILURES ===================================
+___________ test_parent_death_watchdog_kills_provider_process_group ____________
+tests/test_execution_kernel.py:220: in test_parent_death_watchdog_kills_provider_process_group
+    assert started.exists()
+E   AssertionError: assert False
+E    +  where False = exists()
+E    +    where exists = PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/pytest-1085/test_parent_death_watchdog_kil0/started').exists
+=============================== warnings summary ===============================
+tests/test_project_search.py::test_search_api_is_operator_bound
+  /Users/rian/AXISVI/axis/chariots/lattice/.venv/lib/python3.14/site-packages/starlette/testclient.py:455: DeprecationWarning: Setting per-request cookies=<...> is being deprecated, because the expected behaviour on cookie persistence is ambiguous. Set cookies directly on the client instance instead.
+    return super().request(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_execution_kernel.py::test_parent_death_watchdog_kills_provider_process_group
+1 failed, 653 passed, 1 warning in 579.17s (0:09:39)

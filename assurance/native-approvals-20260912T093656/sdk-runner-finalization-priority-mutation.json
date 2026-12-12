@@ -1,0 +1,33 @@
+{
+  "source_bindings": {
+    "lattice/execution/sdk_runner.py": "7373bcf56ac98670db4ac94c911cfec58b6dac7023d35cb5048fd82002d3ecb1",
+    "tests/test_sdk_runner.py": "e3c81fe16b9d49360aaee096ba43db4937e9ebee85b26194ac93b50b34f71fe8",
+    "lattice/execution/adapters.py": "5facba5e86a91a6dd9c40ac13dc8824506343632171b912ade172ab0130d36c5",
+    "lattice/execution/native_approval.py": "1ab84ce2405d7e75cd1bc38d38a9ebc1782e4032eb0879928dd934466848660c",
+    "lattice/execution/sdk_transport.py": "6dfe43d2b368b4c7cfc3ed3c6d678b43d1ed70f1a4885e18603794b00bef939f",
+    "uv.lock": "8a837d04089c26e36c572656e428a1c3b8e81de0cb565aaa906945f4251eaf63",
+    "assurance/native-approvals-20260912T093656/sdk_runner_mutation.py": "cda47f68e3199723f4859825189524c73db53a4987ab003fd9377f9df5fe9522"
+  },
+  "pytest_exit_code": 1,
+  "rejected_at_intended_assertion": true,
+  "reports": [
+    {
+      "nodeid": "tests/test_sdk_runner.py::test_final_result_cannot_hide_a_withdrawal_failure",
+      "when": "setup",
+      "outcome": "passed",
+      "detail": null
+    },
+    {
+      "nodeid": "tests/test_sdk_runner.py::test_final_result_cannot_hide_a_withdrawal_failure",
+      "when": "call",
+      "outcome": "failed",
+      "detail": "approval_env = {'config': LatticeConfig(data_root=PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/...023c8d37d8338d', 'title': 'Test lattice', 'purpose': 'Independent Lattice assurance', 'workflow_pack': None, ...}, ...}\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x109d39e00>\ntmp_path = PosixPath('/private/var/folders/0p/hbttw0xn1gzcjc5l23_sy7sc0000gn/T/pytest-of-rian/pytest-1083/test_final_result_cannot_hide_0')\n\n    @pytest.mark.asyncio\n    @pytest.mark.regression\n    async def test_final_result_cannot_hide_a_withdrawal_failure(approval_env, monkeypatch, tmp_path):\n        attempt, approval, flag, kwargs = prepare(approval_env, monkeypatch, tmp_path, \"pending-result\")\n        task = asyncio.create_task(asyncio.to_thread(adapters.invoke_subscription, profile(), **kwargs))\n        try:\n            await pending(approval_env, attempt)\n            def broken_withdraw(*args, **kwargs):\n                raise OSError(\"planted withdrawal failure after native result\")\n            monkeypatch.setattr(ledger, \"withdraw\", broken_withdraw)\n            flag.touch()\n            with pytest.raises(adapters.SubscriptionInvocationFailed) as failure:\n                await asyncio.wait_for(task, 8)\n>           assert failure.value.kind == \"harness_failure\"\nE           AssertionError: assert 'operator_interruption' == 'harness_failure'\nE             \nE             - harness_failure\nE             + operator_interruption\n\ntests/test_sdk_runner.py:190: AssertionError"
+    },
+    {
+      "nodeid": "tests/test_sdk_runner.py::test_final_result_cannot_hide_a_withdrawal_failure",
+      "when": "teardown",
+      "outcome": "passed",
+      "detail": null
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "kind": "local-test-run-input",
+  "retention": "keep",
+  "prepared_at": "20260912T230626",
+  "scope": "Full source suite for gated production SDK approval wiring",
+  "baseline_revision": "28974dac742eb01b1b1e5ec34432d6de86d2a70c",
+  "changed_runtime_inputs": {
+    "lattice/execution/sdk_runner.py": "7373bcf56ac98670db4ac94c911cfec58b6dac7023d35cb5048fd82002d3ecb1",
+    "lattice/execution/sdk_transport.py": "6dfe43d2b368b4c7cfc3ed3c6d678b43d1ed70f1a4885e18603794b00bef939f",
+    "lattice/execution/adapters.py": "5facba5e86a91a6dd9c40ac13dc8824506343632171b912ade172ab0130d36c5",
+    "lattice/supervisor.py": "ab812bf6b616b52bcbb8ab18c8959fa5cd3b92fbe279400fc024ea7f10b3aaae",
+    "tests/test_sdk_runner.py": "e3c81fe16b9d49360aaee096ba43db4937e9ebee85b26194ac93b50b34f71fe8",
+    "tests/test_sdk_transport.py": "cee7acbdaba9aa378a080d60d096d6ef6ece5a0b3690b34e99242c48a6b405fd"
+  },
+  "dependency_lock_sha256": "8a837d04089c26e36c572656e428a1c3b8e81de0cb565aaa906945f4251eaf63",
+  "command": [
+    ".venv/bin/python",
+    "-m",
+    "pytest",
+    "-q",
+    "--tb=short",
+    "--junitxml=assurance/native-approvals-20260912T093656/sdk-runner-full-source.xml"
+  ],
+  "cwd": "/Users/rian/AXISVI/axis/chariots/lattice",
+  "environment": {
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONUNBUFFERED": "1"
+  },
+  "operation": "sdk-runner-full-source",
+  "status_ref": "sdk-runner-full-source/status.json",
+  "output_ref": "sdk-runner-full-source/log",
+  "admission": "Local tests and planted processes only. No native model/tool calls, production data changes, or network route.",
+  "prior_measurement_seconds": 531.38,
+  "unit": "One full source-suite invocation. Retain incremental output and terminal result; interruption requires a new observation identity.",
+  "pass_action": "Retain source evidence for the gated integration; qualify native enforcement and installed routing separately.",
+  "fail_action": "Preserve first failures and remediate before a successor.",
+  "proof_limit": "Does not enable or qualify native approval, delivery, same-user credential isolation, or English semantic decisions."
+}
